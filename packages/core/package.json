@@ -8,7 +8,11 @@
     "./products": "./src/products/index.ts",
     "./csv": "./src/csv/index.ts",
     "./csv/parse": "./src/csv/parse.ts",
-    "./tenants": "./src/tenants/index.ts"
+    "./tenants": "./src/tenants/index.ts",
+    "./embeddings": "./src/embeddings/index.ts",
+    "./ingest": "./src/ingest/index.ts",
+    "./knowledge": "./src/knowledge/index.ts",
+    "./queue": "./src/queue.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
@@ -17,7 +21,14 @@
   "dependencies": {
     "@chaty/db": "workspace:*",
     "drizzle-orm": "0.45.2",
-    "zod": "4.4.3"
+    "zod": "4.4.3",
+    "@mozilla/readability": "0.6.0",
+    "linkedom": "0.18.13",
+    "unpdf": "1.6.2",
+    "js-tiktoken": "1.0.21",
+    "fast-xml-parser": "5.9.3",
+    "robots-parser": "3.0.1",
+    "pg-boss": "12.25.1"
   },
   "devDependencies": {
     "tsx": "4.23.0",

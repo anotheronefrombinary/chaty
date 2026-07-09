@@ -1,0 +1,16 @@
+# LiteLLM proxy config — SPEC §1/§5.4.
+# Requires a provider API key in the environment (OPENAI_API_KEY etc.) — see .env.
+# Week 2: embeddings only. Week 3 adds chat models + per-tenant virtual keys/budgets.
+
+model_list:
+  - model_name: text-embedding-3-small
+    litellm_params:
+      model: openai/text-embedding-3-small
+      api_key: os.environ/OPENAI_API_KEY
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+
+litellm_settings:
+  num_retries: 2
+  request_timeout: 30

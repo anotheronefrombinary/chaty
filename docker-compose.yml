@@ -22,8 +22,21 @@ services:
       retries: 10
     shm_size: 256mb
 
-  # litellm: added in week 3 (agent milestone) — config placeholder in infra/litellm/
-  # web + worker join compose for production deploy at the end of week 1
+  litellm:
+    image: ghcr.io/berriai/litellm:v1.91.1
+    restart: unless-stopped
+    command: ["--config", "/config.yaml", "--port", "4000"]
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    ports:
+      - "127.0.0.1:4000:4000"   # localhost only
+    volumes:
+      - ./infra/litellm/config.yaml:/config.yaml:ro
+    profiles: ["llm"]           # start with: docker compose --profile llm up -d
+                                # (kept off until a provider API key lands in .env)
+
+  # web + worker run as systemd units (infra/systemd/) behind nginx in production
 
 volumes:
   pgdata:
