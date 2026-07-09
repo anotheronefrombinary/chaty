@@ -1,0 +1,21 @@
+[Unit]
+Description=chaty worker (pg-boss queues)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/var/chaty/apps/worker
+EnvironmentFile=/var/chaty/.env
+Environment=NODE_ENV=production
+Environment=HOME=/root
+ExecStart=/usr/bin/pnpm --filter @chaty/worker start
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/var/chaty
+
+[Install]
+WantedBy=multi-user.target
