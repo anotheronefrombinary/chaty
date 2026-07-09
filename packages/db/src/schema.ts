@@ -95,6 +95,10 @@ export const tenantMembers = pgTable(
   },
   (t) => [
     primaryKey({ columns: [t.tenantId, t.userId] }),
+    // One tenant per user in v1 (SPEC §12 scopes out multi-workspace roles).
+    // Also the backstop against the concurrent-bootstrap double-provision race:
+    // two racing first-bootstrap calls collide here instead of creating two tenants.
+    uniqueIndex("tenant_members_user_idx").on(t.userId),
     tenantIsolation(),
   ],
 );

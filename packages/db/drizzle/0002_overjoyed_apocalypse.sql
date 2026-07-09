@@ -1,0 +1,1 @@
+CREATE UNIQUE INDEX "tenant_members_user_idx" ON "tenant_members" USING btree ("user_id");
