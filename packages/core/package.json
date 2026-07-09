@@ -1,0 +1,24 @@
+{
+  "name": "@chaty/core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./products": "./src/products/index.ts",
+    "./csv": "./src/csv/index.ts",
+    "./tenants": "./src/tenants/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@chaty/db": "workspace:*",
+    "zod": "4.4.3"
+  },
+  "devDependencies": {
+    "tsx": "4.23.0",
+    "vitest": "4.1.10"
+  }
+}

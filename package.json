@@ -1,0 +1,19 @@
+{
+  "name": "chaty",
+  "private": true,
+  "packageManager": "pnpm@11.10.0",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "dev": "pnpm --filter @chaty/web dev",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "test:isolation": "pnpm --filter @chaty/isolation-tests test",
+    "db:generate": "pnpm --filter @chaty/db generate",
+    "db:migrate": "pnpm --filter @chaty/db migrate",
+    "db:seed": "pnpm --filter @chaty/db seed"
+  },
+  "devDependencies": {
+    "typescript": "7.0.2"
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "name": "@chaty/isolation-tests",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@chaty/core": "workspace:*",
+    "@chaty/db": "workspace:*",
+    "pg": "8.22.0",
+    "zod": "4.4.3"
+  },
+  "devDependencies": {
+    "@types/pg": "8.20.0",
+    "dotenv": "17.4.2",
+    "tsx": "4.23.0",
+    "vitest": "4.1.10"
+  }
+}
