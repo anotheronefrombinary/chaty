@@ -8,7 +8,7 @@ Multi-tenant AI customer-support/sales SaaS. **The spec is `docs/SPEC.md` (v1.1,
 |---|---|---|
 | Node | 24 LTS (host: 24.18) | |
 | pnpm | 11.10.0 | workspace monorepo |
-| TypeScript | 7.0.2 | native compiler; if a tool breaks on TS7, pin 5.9.3 and record why here |
+| TypeScript | 5.9.3 (pinned down from 7.0.2) | TS7's native compiler cannot be loaded by `next build`'s type-check worker (crashes; Next then auto-installs a stray `typescript` into apps/web). Pinned 2026-07-09 by the integrator; with 5.9.3 the in-build check runs normally. Re-try TS7 when Next supports the native compiler API. |
 | Next.js | 16.2.10 (App Router) | apps/web |
 | React | 19.2.7 | |
 | Tailwind | 4.3.2 (via @tailwindcss/postcss) | CSS-first config, no tailwind.config.js |

@@ -1,0 +1,115 @@
+# chaty CI — schema, typecheck, and the cross-tenant isolation gate (SPEC §10 week 1).
+#
+# The postgres service mirrors docker-compose.yml (pgvector/pgvector:0.8.3-pg18,
+# chaty_admin as the bootstrap superuser); the "Create DB roles" step replays
+# infra/postgres/init/01-roles-and-dbs.sh inline because service containers
+# cannot mount init scripts. Passwords here are throwaway values for an
+# ephemeral, job-local database — they are not secrets.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    env:
+      POSTGRES_PASSWORD: ci-admin-password
+      CHATY_APP_DB_PASSWORD: ci-app-password
+      CHATY_OPS_DB_PASSWORD: ci-ops-password
+
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.3-pg18
+        env:
+          POSTGRES_USER: chaty_admin
+          POSTGRES_PASSWORD: ci-admin-password
+          POSTGRES_DB: chaty
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U chaty_admin -d chaty"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # pnpm version comes from the root package.json "packageManager" field.
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Create DB roles + test database (mirrors infra/postgres/init/01-roles-and-dbs.sh)
+        env:
+          PGPASSWORD: ${{ env.POSTGRES_PASSWORD }}
+        run: |
+          psql -h 127.0.0.1 -p 5432 -U chaty_admin -d chaty -v ON_ERROR_STOP=1 <<EOSQL
+            CREATE ROLE chaty_app LOGIN PASSWORD '${CHATY_APP_DB_PASSWORD}';
+            CREATE ROLE chaty_ops LOGIN PASSWORD '${CHATY_OPS_DB_PASSWORD}' BYPASSRLS;
+            GRANT CONNECT ON DATABASE chaty TO chaty_app, chaty_ops;
+            GRANT USAGE ON SCHEMA public TO chaty_app, chaty_ops;
+            ALTER DEFAULT PRIVILEGES FOR ROLE chaty_admin IN SCHEMA public
+              GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO chaty_app, chaty_ops;
+            ALTER DEFAULT PRIVILEGES FOR ROLE chaty_admin IN SCHEMA public
+              GRANT USAGE, SELECT ON SEQUENCES TO chaty_app, chaty_ops;
+            CREATE EXTENSION IF NOT EXISTS vector;
+            CREATE EXTENSION IF NOT EXISTS pg_trgm;
+            CREATE DATABASE chaty_test;
+          EOSQL
+          psql -h 127.0.0.1 -p 5432 -U chaty_admin -d chaty_test -v ON_ERROR_STOP=1 <<EOSQL
+            GRANT CONNECT ON DATABASE chaty_test TO chaty_app, chaty_ops;
+            GRANT USAGE ON SCHEMA public TO chaty_app, chaty_ops;
+            ALTER DEFAULT PRIVILEGES FOR ROLE chaty_admin IN SCHEMA public
+              GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO chaty_app, chaty_ops;
+            ALTER DEFAULT PRIVILEGES FOR ROLE chaty_admin IN SCHEMA public
+              GRANT USAGE, SELECT ON SEQUENCES TO chaty_app, chaty_ops;
+            CREATE EXTENSION IF NOT EXISTS vector;
+            CREATE EXTENSION IF NOT EXISTS pg_trgm;
+          EOSQL
+
+      - name: Write .env (job-local throwaway credentials)
+        run: |
+          cat > .env <<EOF
+          POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+          CHATY_APP_DB_PASSWORD=${CHATY_APP_DB_PASSWORD}
+          CHATY_OPS_DB_PASSWORD=${CHATY_OPS_DB_PASSWORD}
+          DATABASE_URL=postgres://chaty_app:${CHATY_APP_DB_PASSWORD}@127.0.0.1:5432/chaty
+          DATABASE_URL_ADMIN=postgres://chaty_admin:${POSTGRES_PASSWORD}@127.0.0.1:5432/chaty
+          DATABASE_URL_OPS=postgres://chaty_ops:${CHATY_OPS_DB_PASSWORD}@127.0.0.1:5432/chaty
+          DATABASE_URL_TEST=postgres://chaty_admin:${POSTGRES_PASSWORD}@127.0.0.1:5432/chaty_test
+          BETTER_AUTH_SECRET=ci-only-better-auth-secret-0000000000000000
+          BETTER_AUTH_URL=http://localhost:3000
+          ANON_TOKEN_SECRET=ci-only-anon-token-secret-0000000000000000
+          NODE_ENV=test
+          EOF
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Migrate dev database
+        run: pnpm --filter @chaty/db migrate
+
+      - name: Migrate test database
+        run: pnpm --filter @chaty/db migrate -- --test
+
+      - name: Seed dev database
+        run: pnpm --filter @chaty/db seed
+
+      - name: Typecheck (all packages)
+        run: pnpm -r typecheck
+
+      - name: Test (all packages, includes the isolation gate)
+        run: pnpm -r test

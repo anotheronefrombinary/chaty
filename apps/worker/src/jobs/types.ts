@@ -1,0 +1,93 @@
+/**
+ * Typed job payloads for every chaty queue (SPEC §14.5).
+ *
+ * Producers (web app routes, schedulers, other jobs) must send payloads that
+ * satisfy these schemas, and every handler re-validates at the boundary with
+ * zod before touching the payload — a malformed job fails loudly (and
+ * eventually dead-letters) instead of silently corrupting tenant data.
+ *
+ * Payloads carry ids, never bodies: the webhook queue in particular reads the
+ * event body from the `webhook_events` table (§14.5 transactional rule), so
+ * nothing sensitive ever lives inside pg-boss job rows or these logs.
+ */
+import { z } from "zod";
+
+/** The five job classes of SPEC §14.5 — one pg-boss queue per class. */
+export const QUEUES = {
+  ingest: "ingest",
+  sync: "sync",
+  webhook: "webhook",
+  analysis: "analysis",
+  rollup: "rollup",
+} as const;
+
+export type QueueName = (typeof QUEUES)[keyof typeof QUEUES];
+
+/**
+ * Shared dead-letter queue (SPEC §14.5: "Retries ×5 exponential, then a
+ * dead-letter row plus alert"). Exhausted jobs from all five queues land
+ * here with their original payload; a concurrency-1 worker turns each row
+ * into a structured error-level alert log.
+ */
+export const DEAD_LETTER_QUEUE = "dead_letter";
+
+/**
+ * ingest — one job per document: fetch/crawl → chunk → embed → store
+ * (SPEC §7.1; crawl+chunk+embed are ONE job per §14.5). Enqueued by
+ * POST /api/admin/documents, the :id/refresh route, and the weekly re-crawl.
+ * Per-tenant work: the implementation runs inside withTenant(tenantId) on
+ * the RLS-bound app role — never the ops role (SPEC §3 item 3).
+ */
+export const ingestPayloadSchema = z.strictObject({
+  tenantId: z.uuid(),
+  documentId: z.uuid(),
+});
+export type IngestPayload = z.output<typeof ingestPayloadSchema>;
+
+/**
+ * sync — one full mark-and-sweep catalog sync for one connection
+ * (SPEC §11.2). Enqueued nightly per active connection and by "Sync now".
+ * Per-tenant work: runs inside withTenant(tenantId).
+ */
+export const syncPayloadSchema = z.strictObject({
+  tenantId: z.uuid(),
+  connectionId: z.uuid(),
+  platform: z.enum(["woocommerce", "shopify", "cscart"]),
+  trigger: z.enum(["nightly", "manual"]),
+});
+export type SyncPayload = z.output<typeof syncPayloadSchema>;
+
+/**
+ * webhook — processing of a previously persisted provider event. Per SPEC
+ * §14.5 the `webhook_events` row and this job are inserted in the SAME
+ * transaction (pg-boss is plain Postgres) and the HTTP 200 returns only
+ * after commit — so the payload carries only the identity of the row; the
+ * handler loads the body from `webhook_events`, never from the job itself.
+ */
+export const webhookPayloadSchema = z.strictObject({
+  provider: z.enum(["stripe", "telegram", "meta", "woocommerce", "shopify"]),
+  eventId: z.string().min(1),
+});
+export type WebhookPayload = z.output<typeof webhookPayloadSchema>;
+
+/**
+ * analysis — idle-conversation analysis (SPEC §11.4): summarize, mark
+ * resolution, extract durable memory. Per-tenant work: runs inside
+ * withTenant(tenantId).
+ */
+export const analysisPayloadSchema = z.strictObject({
+  tenantId: z.uuid(),
+  conversationId: z.uuid(),
+});
+export type AnalysisPayload = z.output<typeof analysisPayloadSchema>;
+
+/**
+ * rollup — nightly cross-tenant credit reconciliation (SPEC §5.6).
+ * `trigger` distinguishes the 03:00 UTC cron run from ad-hoc manual runs
+ * (enqueueRollup); scheduled jobs may arrive with an empty payload, hence
+ * the default.
+ */
+export const rollupPayloadSchema = z.strictObject({
+  trigger: z.enum(["cron", "manual"]).default("cron"),
+});
+export type RollupPayload = z.output<typeof rollupPayloadSchema>;

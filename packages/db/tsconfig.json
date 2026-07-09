@@ -1,0 +1,17 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    // Bundler resolution (extensionless relative imports): this package is
+    // bundled raw by Next/Turbopack, which cannot re-map NodeNext ".js"
+    // specifiers onto .ts sources. Runtime entrypoints run under tsx.
+    "module": "preserve",
+    "moduleResolution": "bundler",
+    "noEmit": true,
+    "typeRoots": [
+      "./node_modules/@types",
+      "../../node_modules/.pnpm/node_modules/@types"
+    ],
+    "types": ["node"]
+  },
+  "include": ["src", "drizzle.config.ts"]
+}

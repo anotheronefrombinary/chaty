@@ -1,0 +1,16 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    // @chaty/db ships raw TS with extensionless relative imports (bundler
+    // resolution), so this suite must type-check it the same way.
+    "module": "preserve",
+    "moduleResolution": "bundler",
+    "noEmit": true,
+    "typeRoots": [
+      "./node_modules/@types",
+      "../../node_modules/.pnpm/node_modules/@types"
+    ],
+    "types": ["node"]
+  },
+  "include": ["*.ts"]
+}

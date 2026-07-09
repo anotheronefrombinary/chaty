@@ -1,0 +1,413 @@
+/**
+ * SPEC §3 DDL (v1.1) + §16.1 business_facts — implemented verbatim.
+ *
+ * Iron rules (SPEC §3 / CLAUDE.md):
+ *  - Every tenant-owned table carries tenant_id — including child tables
+ *    (messages, handoffs) — and gets an RLS policy keyed to the
+ *    per-transaction GUC `app.tenant_id`. ENABLE ROW LEVEL SECURITY is
+ *    emitted by drizzle-kit from the pgPolicy definitions below;
+ *    FORCE ROW LEVEL SECURITY is applied by the hand-written migration
+ *    (drizzle 0.45 / kit 0.31 has no FORCE support).
+ *  - Money is numeric(12,2) — surfaced as strings, never floats.
+ *  - `currency` has NO default anywhere: every write path must stamp it
+ *    (v1.1: nothing silently becomes USD).
+ */
+import { sql } from "drizzle-orm";
+import {
+  bigint,
+  boolean,
+  customType,
+  index,
+  integer,
+  jsonb,
+  numeric,
+  pgPolicy,
+  pgTable,
+  primaryKey,
+  text,
+  timestamp,
+  uniqueIndex,
+  uuid,
+  vector,
+} from "drizzle-orm/pg-core";
+import { user } from "./auth-schema";
+
+/**
+ * Embedding dimensions — the single source of truth (SPEC §3: parameterize;
+ * dims = whatever model the §17.1 benchmark freezes; bge-m3 is 1024).
+ * Do not hardcode 1536 anywhere else. Changing this requires a migration
+ * that rebuilds chunks.embedding and its HNSW index.
+ */
+export const EMBEDDING_DIMS = 1536;
+
+/** Postgres tsvector — used only for generated, stored search columns. */
+const tsvector = customType<{ data: string }>({
+  dataType() {
+    return "tsvector";
+  },
+});
+
+/** SPEC §3 RLS policy — identical USING and WITH CHECK on every tenant-owned table. */
+const tenantIsolation = () =>
+  pgPolicy("tenant_isolation", {
+    as: "permissive",
+    for: "all",
+    using: sql`tenant_id = current_setting('app.tenant_id')::uuid`,
+    withCheck: sql`tenant_id = current_setting('app.tenant_id')::uuid`,
+  });
+
+export const tenants = pgTable("tenants", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  name: text("name").notNull(),
+  slug: text("slug").unique().notNull(),
+  /** pk_live_xxx, used by the widget */
+  publicKey: text("public_key").unique().notNull(),
+  /** LiteLLM virtual key for this tenant */
+  litellmKey: text("litellm_key"),
+  /** cached; credit_ledger is the source of truth */
+  creditBalance: integer("credit_balance").notNull().default(0),
+  /** §17.3 kill switch; widget degrades to contact form */
+  agentPaused: boolean("agent_paused").notNull().default(false),
+  /**
+   * brand color, welcome msg, tone, default currency, handoff_email,
+   * model override (allowlisted, §5.4), language hints
+   */
+  settings: jsonb("settings").notNull().default(sql`'{}'::jsonb`),
+  createdAt: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+});
+// Note: tenants itself is the tenant root — it has no tenant_id column and no
+// RLS policy (the widget/auth paths must resolve a tenant by public_key/slug
+// before any GUC exists).
+
+export const tenantMembers = pgTable(
+  "tenant_members",
+  {
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    // better-auth user id (text) — supersedes SPEC §3 users(id uuid)
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    role: text("role").notNull().default("owner"),
+  },
+  (t) => [
+    primaryKey({ columns: [t.tenantId, t.userId] }),
+    tenantIsolation(),
+  ],
+);
+
+export const products = pgTable(
+  "products",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    description: text("description"),
+    brand: text("brand"),
+    category: text("category"),
+    /** simple | variable */
+    productType: text("product_type").notNull().default("simple"),
+    /** [{"name":"Size","values":["S","M","L"]},{"name":"Color","values":["Red","Black"]}] */
+    options: jsonb("options").notNull().default(sql`'[]'::jsonb`),
+    /**
+     * descriptive + custom fields; keys AND values normalized on ingest
+     * (§11.2): {"material":"leather","gender":"men","warranty":"2y"}
+     */
+    attributes: jsonb("attributes").notNull().default(sql`'{}'::jsonb`),
+    imageUrl: text("image_url"),
+    url: text("url"),
+    active: boolean("active").notNull().default(true),
+    /** manual | csv | woocommerce | shopify | cscart */
+    source: text("source").notNull().default("manual"),
+    externalId: text("external_id"),
+    /** denormalized from active variants on write/sync; range-FILTERING only, never displayed (§4) */
+    priceMin: numeric("price_min", { precision: 12, scale: 2 }),
+    priceMax: numeric("price_max", { precision: 12, scale: 2 }),
+    /** stamped by every write path (§11.2) — no default: nothing silently becomes USD */
+    currency: text("currency").notNull(),
+    search: tsvector("search").generatedAlwaysAs(
+      sql`to_tsvector('simple', coalesce(name,'') || ' ' || coalesce(brand,'') || ' ' || coalesce(description,'') || ' ' || coalesce(category,''))`,
+    ),
+    /** sync mark-and-sweep stamp (§11.2) */
+    lastSeenAt: timestamp("last_seen_at", { withTimezone: true }),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    index("products_tenant_idx").on(t.tenantId).where(sql`active`),
+    index("products_search_idx").using("gin", t.search),
+    index("products_name_trgm").using("gin", t.name.op("gin_trgm_ops")),
+    index("products_attrs_idx").using("gin", t.attributes.op("jsonb_path_ops")),
+    uniqueIndex("products_external_idx")
+      .on(t.tenantId, t.source, t.externalId)
+      .where(sql`external_id is not null`),
+    tenantIsolation(),
+  ],
+);
+
+// Invariant (SPEC §3): every product has ≥1 variant. Simple products get one
+// default variant (empty option_values). Price and stock live ONLY on
+// variants. Enforced by the createProduct/updateProduct service
+// (packages/core), which inserts the default '{}' variant in the same
+// transaction and recomputes price_min/price_max from active variants on
+// every variant write.
+export const productVariants = pgTable(
+  "product_variants",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    productId: uuid("product_id")
+      .notNull()
+      .references(() => products.id, { onDelete: "cascade" }),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    sku: text("sku"),
+    /** {"Size":"M","Color":"Red"}; {} for the default variant of simple products */
+    optionValues: jsonb("option_values").notNull().default(sql`'{}'::jsonb`),
+    price: numeric("price", { precision: 12, scale: 2 }).notNull(),
+    /** pre-sale price when discounted */
+    compareAtPrice: numeric("compare_at_price", { precision: 12, scale: 2 }),
+    /** stamped by the write path (§11.2); no silent USD */
+    currency: text("currency").notNull(),
+    /** in_stock | out_of_stock | unknown */
+    stockStatus: text("stock_status").notNull().default("unknown"),
+    stockQty: integer("stock_qty"),
+    imageUrl: text("image_url"),
+    externalId: text("external_id"),
+    active: boolean("active").notNull().default(true),
+    /** sync mark-and-sweep stamp (§11.2) */
+    lastSeenAt: timestamp("last_seen_at", { withTimezone: true }),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    index("variants_product_idx").on(t.productId).where(sql`active`),
+    index("variants_tenant_idx").on(t.tenantId),
+    index("variants_options_idx").using(
+      "gin",
+      t.optionValues.op("jsonb_path_ops"),
+    ),
+    uniqueIndex("variants_external_idx")
+      .on(t.productId, t.externalId)
+      .where(sql`external_id is not null`),
+    tenantIsolation(),
+  ],
+);
+
+export const documents = pgTable(
+  "documents",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    /** url | pdf | text | faq */
+    type: text("type").notNull(),
+    title: text("title"),
+    sourceUrl: text("source_url"),
+    /** pending | syncing | synced | failed */
+    status: text("status").notNull().default("pending"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [tenantIsolation()],
+);
+
+export const chunks = pgTable(
+  "chunks",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    documentId: uuid("document_id")
+      .notNull()
+      .references(() => documents.id, { onDelete: "cascade" }),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    content: text("content").notNull(),
+    /** dims frozen by the §17.1 benchmark — see EMBEDDING_DIMS */
+    embedding: vector("embedding", { dimensions: EMBEDDING_DIMS }),
+    tokenCount: integer("token_count"),
+    metadata: jsonb("metadata").notNull().default(sql`'{}'::jsonb`),
+    search: tsvector("search").generatedAlwaysAs(
+      sql`to_tsvector('simple', content)`,
+    ),
+  },
+  (t) => [
+    index("chunks_tenant_idx").on(t.tenantId),
+    index("chunks_search_idx").using("gin", t.search),
+    // pgvector 0.8+: hnsw.iterative_scan = 'relaxed_order' is set at the
+    // database level in the hand-written RLS/FORCE migration so
+    // tenant-filtered scans keep recall as tenant count grows.
+    index("chunks_embedding_idx").using(
+      "hnsw",
+      t.embedding.op("vector_cosine_ops"),
+    ),
+    tenantIsolation(),
+  ],
+);
+
+export const endUsers = pgTable(
+  "end_users",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    /** claim inside the server-minted signed token (§17.2/§14.1) */
+    anonId: text("anon_id").notNull(),
+    email: text("email"),
+    name: text("name"),
+    /** ≤150-token rolling summary (§14.3); wiped on delete */
+    memorySummary: text("memory_summary"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("end_users_tenant_anon_idx").on(t.tenantId, t.anonId),
+    tenantIsolation(),
+  ],
+);
+
+export const conversations = pgTable(
+  "conversations",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    /** cascade: GDPR erasure (§14.6) */
+    endUserId: uuid("end_user_id").references(() => endUsers.id, {
+      onDelete: "cascade",
+    }),
+    channel: text("channel").notNull().default("widget"),
+    /** ai | human | handoff | closed */
+    status: text("status").notNull().default("ai"),
+    /** set on human takeover (§11.4) — better-auth user id (text) */
+    assignedUserId: text("assigned_user_id").references(() => user.id, {
+      onDelete: "set null",
+    }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [tenantIsolation()],
+);
+
+export const messages = pgTable(
+  "messages",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    /** child table still carries tenant_id — reading PII must never require a join to be safe */
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    conversationId: uuid("conversation_id")
+      .notNull()
+      .references(() => conversations.id, { onDelete: "cascade" }),
+    /** user | assistant | tool */
+    role: text("role").notNull(),
+    content: text("content"),
+    toolCalls: jsonb("tool_calls"),
+    /** §14.2; excluded from client analytics */
+    isPlayground: boolean("is_playground").notNull().default(false),
+    inputTokens: integer("input_tokens"),
+    outputTokens: integer("output_tokens"),
+    costUsd: numeric("cost_usd", { precision: 10, scale: 6 }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    index("messages_conv_idx").on(t.conversationId, t.createdAt),
+    index("messages_tenant_idx").on(t.tenantId, t.createdAt),
+    tenantIsolation(),
+  ],
+);
+
+export const creditLedger = pgTable(
+  "credit_ledger",
+  {
+    id: bigint("id", { mode: "number" })
+      .generatedAlwaysAsIdentity()
+      .primaryKey(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    /** +500 purchase, -1 ai_reply */
+    delta: integer("delta").notNull(),
+    /** purchase | ai_reply | adjustment | refund | expiry */
+    reason: text("reason").notNull(),
+    /** reply_id (= assistant message id, minted at reservation, §4) or stripe session id */
+    ref: text("ref"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    index("ledger_tenant_idx").on(t.tenantId, t.createdAt),
+    // The idempotency §5.2 promises: a retried Stripe webhook cannot
+    // double-credit. Partial on purpose — ai_reply refs are per-reply, and a
+    // refund may share its reply's ref.
+    uniqueIndex("ledger_purchase_ref")
+      .on(t.ref)
+      .where(sql`reason = 'purchase'`),
+    tenantIsolation(),
+  ],
+);
+
+export const handoffs = pgTable(
+  "handoffs",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    /** child table still carries tenant_id (v1.1) */
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    conversationId: uuid("conversation_id")
+      .notNull()
+      .references(() => conversations.id, { onDelete: "cascade" }),
+    reason: text("reason"),
+    contactEmail: text("contact_email"),
+    contactPhone: text("contact_phone"),
+    notifiedAt: timestamp("notified_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [tenantIsolation()],
+);
+
+/**
+ * SPEC §16.1 — the truth boundary. The most-asked questions (hours, address,
+ * phone, payment methods, delivery zones and fees) never depend on RAG over
+ * prose; `get_business_facts` returns these verbatim and `compute_delivery`
+ * resolves zones in code.
+ */
+export const businessFacts = pgTable(
+  "business_facts",
+  {
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    /** working_hours | address | phone | payment_methods | delivery_zones | custom:* */
+    key: text("key").notNull(),
+    /** delivery_zones: [{zone:"City center", fee:5, days:"1-2"}] */
+    value: jsonb("value").notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.tenantId, t.key] }),
+    tenantIsolation(),
+  ],
+);

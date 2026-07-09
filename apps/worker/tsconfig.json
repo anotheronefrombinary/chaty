@@ -1,0 +1,19 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    // @chaty/db and @chaty/core ship raw TS with extensionless relative
+    // imports (bundler resolution), so every consumer type-checking their
+    // sources must use bundler resolution too. The worker starts via tsx.
+    "module": "preserve",
+    "moduleResolution": "bundler",
+    "outDir": "dist",
+    "rootDir": "src",
+    "typeRoots": [
+      "./node_modules/@types",
+      "../../node_modules/.pnpm/node_modules/@types"
+    ],
+    "types": ["node"]
+  },
+  "include": ["src"],
+  "exclude": ["src/**/*.test.ts"]
+}

@@ -7,6 +7,7 @@
     ".": "./src/index.ts",
     "./products": "./src/products/index.ts",
     "./csv": "./src/csv/index.ts",
+    "./csv/parse": "./src/csv/parse.ts",
     "./tenants": "./src/tenants/index.ts"
   },
   "scripts": {
@@ -15,6 +16,7 @@
   },
   "dependencies": {
     "@chaty/db": "workspace:*",
+    "drizzle-orm": "0.45.2",
     "zod": "4.4.3"
   },
   "devDependencies": {
