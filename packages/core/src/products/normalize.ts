@@ -107,6 +107,34 @@ export function escapeLikePattern(term: string): string {
   return term.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
 
+/**
+ * SPEC §4 recall-first product search: customer text → OR + prefix tsquery
+ * ("red summer dress" → "red:* | summer:* | dress:*").
+ *
+ * plainto_tsquery would AND every token — "red summer dress" demands all
+ * three verbatim, so "crimson maxi dress" matches nothing. OR + :* keeps any
+ * shared token matching, and ranking (blended ts_rank + word_similarity)
+ * sorts the strong hits up.
+ *
+ * Sanitization: strips the tsquery metacharacters & | ! ( ) : * ' < > - per
+ * SPEC — implemented as a whitelist (any char that is not a Unicode letter or
+ * digit becomes a token break), which also neutralizes the rest of tsquery's
+ * syntax surface (commas, quotes, backslashes …) so to_tsquery can never
+ * throw on user input. Unicode-preserving: Georgian/etc. tokens survive.
+ *
+ * Returns null when nothing survives — the caller then rides the
+ * word_similarity arm alone (§4).
+ */
+export function orPrefixTsquery(query: string): string | null {
+  const tokens = query
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim()
+    .split(/\s+/u)
+    .filter((token) => token !== "");
+  if (tokens.length === 0) return null;
+  return tokens.map((token) => `${token}:*`).join(" | ");
+}
+
 /** Narrow an unknown jsonb value to a string→string record (drops the rest). */
 export function toStringRecord(value: unknown): Record<string, string> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {

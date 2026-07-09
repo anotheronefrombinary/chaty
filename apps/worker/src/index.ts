@@ -22,9 +22,10 @@
 import { closePools } from "@chaty/db";
 import { PgBoss } from "pg-boss";
 import { loadEnv, requireEnv } from "./env.js";
+import { INGEST_RECRAWL_CRON, setIngestEnqueuer } from "./jobs/ingest.js";
 import { queueRegistry } from "./jobs/registry.js";
 import { ROLLUP_CRON } from "./jobs/rollup.js";
-import { QUEUES, type RollupPayload } from "./jobs/types.js";
+import { QUEUES, type IngestPayload, type RollupPayload } from "./jobs/types.js";
 import { errorFields, log } from "./log.js";
 
 /** Grace window for in-flight jobs on SIGTERM/SIGINT before a hard stop. */
@@ -122,12 +123,26 @@ async function main(): Promise<void> {
     tz: "UTC",
   });
 
+  // Weekly url re-crawl (SPEC §7.1) Mondays 04:00 UTC: a marker job on the
+  // ingest queue whose handler fans out per-document jobs — it needs this
+  // boss instance's send() to do so (jobs/ingest.ts).
+  setIngestEnqueuer((payload) => boss.send(QUEUES.ingest, payload));
+  await boss.schedule(
+    QUEUES.ingest,
+    INGEST_RECRAWL_CRON,
+    { trigger: "recrawl" } satisfies IngestPayload,
+    { tz: "UTC" },
+  );
+
   log.info("chaty worker up", {
     queues: queueRegistry.map((q) => ({
       name: q.name,
       concurrency: q.workOptions.localConcurrency ?? 1,
     })),
-    schedules: [{ queue: QUEUES.rollup, cron: ROLLUP_CRON, tz: "UTC" }],
+    schedules: [
+      { queue: QUEUES.rollup, cron: ROLLUP_CRON, tz: "UTC" },
+      { queue: QUEUES.ingest, cron: INGEST_RECRAWL_CRON, tz: "UTC" },
+    ],
     pgbossSchemaVersion: await boss.schemaVersion(),
     node: process.version,
     pid: process.pid,

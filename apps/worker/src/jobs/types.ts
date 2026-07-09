@@ -37,12 +37,25 @@ export const DEAD_LETTER_QUEUE = "dead_letter";
  * POST /api/admin/documents, the :id/refresh route, and the weekly re-crawl.
  * Per-tenant work: the implementation runs inside withTenant(tenantId) on
  * the RLS-bound app role — never the ops role (SPEC §3 item 3).
+ *
+ * Two shapes on one queue:
+ *  - { tenantId, documentId } — ingest one document (the payload contract
+ *    producers were written against — @chaty/core/queue sendJob mirrors it);
+ *  - { trigger: "recrawl" }   — the weekly cron marker (SPEC §7.1 "URL
+ *    documents re-crawl weekly"): fan out one per-document job for every
+ *    synced url document across tenants (jobs/ingest.ts).
  */
-export const ingestPayloadSchema = z.strictObject({
-  tenantId: z.uuid(),
-  documentId: z.uuid(),
-});
+export const ingestPayloadSchema = z.union([
+  z.strictObject({
+    tenantId: z.uuid(),
+    documentId: z.uuid(),
+  }),
+  z.strictObject({
+    trigger: z.literal("recrawl"),
+  }),
+]);
 export type IngestPayload = z.output<typeof ingestPayloadSchema>;
+export type IngestDocumentPayload = Extract<IngestPayload, { documentId: string }>;
 
 /**
  * sync — one full mark-and-sweep catalog sync for one connection

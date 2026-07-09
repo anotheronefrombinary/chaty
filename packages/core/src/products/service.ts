@@ -24,13 +24,14 @@ import {
   type TenantTx,
 } from "@chaty/db";
 import { z } from "zod";
+import { syncProductPointerBestEffort } from "../ingest/pointer";
 import { CoreError, translateDbError } from "./errors";
 import {
   canonicalOptionSignature,
-  escapeLikePattern,
   normalizeAttributes,
   normalizeOptions,
   normalizeOptionValues,
+  orPrefixTsquery,
   toStringRecord,
 } from "./normalize";
 import { drizzleOperators, type Operators, type SqlExpr } from "./operators";
@@ -241,13 +242,16 @@ async function fetchProductWithVariants(
 /**
  * Create a product with its variants in one transaction. Input is validated
  * against createProductInputSchema (pass raw/unknown data safely).
+ *
+ * After the transaction commits, the SPEC §7.1 product pointer chunk is
+ * synced (direct best-effort call — see ingest/pointer.ts for the choice).
  */
 export async function createProduct(
   tenantId: string,
   rawInput: unknown,
 ): Promise<ProductWithVariants> {
   const input = createProductInputSchema.parse(rawInput);
-  return withTenant(tenantId, async (tx) => {
+  const created = await withTenant(tenantId, async (tx) => {
     const ops = drizzleOperators(tx);
     const currency = await getTenantCurrency(tx, tenantId);
     const seenSignatures = new Set<string>();
@@ -312,6 +316,11 @@ export async function createProduct(
     }
     return full;
   });
+  // Post-commit on purpose: pointer sync opens its own withTenant transactions
+  // (a different connection would not see the uncommitted product) and calls
+  // the embedding API, which must never run under an open transaction.
+  await syncProductPointerBestEffort(tenantId, [created.id]);
+  return created;
 }
 
 /**
@@ -466,7 +475,7 @@ export async function updateProduct(
 ): Promise<ProductWithVariants | null> {
   if (!isUuid(productId)) return null;
   const patch = updateProductInputSchema.parse(rawPatch);
-  return withTenant(tenantId, async (tx) => {
+  const updated = await withTenant(tenantId, async (tx) => {
     const ops = drizzleOperators(tx);
     const { and, eq } = ops;
     const existingRows = await tx
@@ -512,6 +521,13 @@ export async function updateProduct(
     await recomputePriceRange(tx, ops, tenantId, productId);
     return fetchProductWithVariants(tx, ops, tenantId, productId);
   });
+  // SPEC §7.1: pointer chunk regenerated on name/description/category/url
+  // change (the content-hash skip makes irrelevant patches free) and dropped
+  // when active flips off. Post-commit + best-effort — see createProduct.
+  if (updated !== null) {
+    await syncProductPointerBestEffort(tenantId, [productId]);
+  }
+  return updated;
 }
 
 /**
@@ -524,7 +540,7 @@ export async function deactivateProduct(
   productId: string,
 ): Promise<ProductWithVariants | null> {
   if (!isUuid(productId)) return null;
-  return withTenant(tenantId, async (tx) => {
+  const deactivated = await withTenant(tenantId, async (tx) => {
     const ops = drizzleOperators(tx);
     const { and, eq } = ops;
     const updated = await tx
@@ -535,6 +551,12 @@ export async function deactivateProduct(
     if (updated.length === 0) return null;
     return fetchProductWithVariants(tx, ops, tenantId, productId);
   });
+  // SPEC §7.1: "deleted when it deactivates — otherwise dead products keep
+  // surfacing forever". Post-commit + best-effort — see createProduct.
+  if (deactivated !== null) {
+    await syncProductPointerBestEffort(tenantId, [productId]);
+  }
+  return deactivated;
 }
 
 export async function getProduct(
@@ -549,9 +571,28 @@ export async function getProduct(
 }
 
 /**
- * Admin product list: name search (ILIKE, week 1 — §4 tsquery search lands
- * week 2), active filter, pagination. Variants are attached so the UI derives
- * displayed prices from them (price_min/max are filter-only, never shown).
+ * Admin product list: recall-first search (SPEC §4, landed week 2 — replaces
+ * the week-1 ILIKE), active/stock filters, pagination. Variants are attached
+ * so the UI derives displayed prices from them (price_min/max are
+ * filter-only, never shown).
+ *
+ * Search shape (§4 verbatim):
+ *  - WHERE: OR + prefix tsquery on the generated `search` tsvector
+ *    (orPrefixTsquery; null → the sql`false` arm) OR
+ *    word_similarity(p.name, query) > 0.3 — NEEDLE FIRST: the short product
+ *    NAME is matched inside the long customer phrase (word_similarity(a,b)
+ *    scans a's trigrams over extents of b). The 0.3 threshold is explicit in
+ *    the WHERE (function form) — no reliance on the pg_trgm
+ *    similarity_threshold/word_similarity_threshold GUCs, which only drive
+ *    the % / <% operators we deliberately don't use.
+ *  - ORDER: blended coalesce(ts_rank,0) + word_similarity DESC, not
+ *    lexicographic — a strong fuzzy-only hit (misspelled exact name,
+ *    ts_rank 0) must outrank five weak one-token prefix matches.
+ *  - inStockOnly=true mirrors §4's EXISTS variant guard with the stock
+ *    filter. When the flag is absent the guard is NOT applied: this is the
+ *    ADMIN list, and un-priceable products (zero active variants) must stay
+ *    visible to be fixable. The customer-facing search_products tool (§4,
+ *    week 3) applies the EXISTS guard unconditionally.
  */
 export async function listProducts(
   tenantId: string,
@@ -560,18 +601,41 @@ export async function listProducts(
   const query = listProductsQuerySchema.parse(rawQuery);
   return withTenant(tenantId, async (tx) => {
     const ops = drizzleOperators(tx);
-    const { and, eq, ilike, inArray, sql } = ops;
+    const { and, eq, inArray, sql } = ops;
 
     const clauses: SqlExpr[] = [eq(products.tenantId, tenantId)];
     if (query.active !== undefined) {
       clauses.push(eq(products.active, query.active));
     }
+    const tsq = query.search === undefined ? null : orPrefixTsquery(query.search);
     if (query.search !== undefined) {
       clauses.push(
-        ilike(products.name, `%${escapeLikePattern(query.search)}%`),
+        sql`(${
+          tsq !== null
+            ? sql`${products.search} @@ to_tsquery('simple', ${tsq})`
+            : sql`false`
+        } or word_similarity(${products.name}, ${query.search}) > 0.3)`,
       );
     }
+    if (query.inStockOnly === true) {
+      clauses.push(sql`exists (
+        select 1 from product_variants v
+         where v.product_id = ${products.id}
+           and v.tenant_id = ${tenantId}
+           and v.active
+           and v.stock_status = 'in_stock')`);
+    }
     const where = and(...clauses);
+
+    // Blended relevance rank for search (ts_rank NULL-safe when tsq is null:
+    // to_tsquery('simple', NULL) → NULL → coalesce 0, riding word_similarity
+    // alone); recency order otherwise. Stable tiebreak either way.
+    const order =
+      query.search !== undefined
+        ? sql`coalesce(ts_rank(${products.search}, to_tsquery('simple', ${tsq})), 0)
+               + word_similarity(${products.name}, ${query.search}) desc,
+              ${products.updatedAt} desc, ${products.id} asc`
+        : sql`${products.updatedAt} desc, ${products.id} asc`;
 
     const countRows = await tx
       .select({ total: sql<number>`count(*)::int` })
@@ -583,7 +647,7 @@ export async function listProducts(
       .select()
       .from(products)
       .where(where)
-      .orderBy(sql`${products.updatedAt} desc, ${products.id} asc`)
+      .orderBy(order)
       .limit(query.pageSize)
       .offset((query.page - 1) * query.pageSize);
 

@@ -98,8 +98,8 @@ async function seedTenant(t: SeededTenant, embeddingSeed: number): Promise<void>
       [t.documentId, t.tenantId, `Seed doc ${t.label}`],
     );
     await client.query(
-      `insert into chunks (id, document_id, tenant_id, content, embedding, token_count)
-       values ($1, $2, $3, $4, $5, 42)`,
+      `insert into chunks (id, document_id, tenant_id, content, content_hash, embedding, token_count)
+       values ($1, $2, $3, $4, md5($4), $5, 42)`,
       [
         t.chunkId,
         t.documentId,

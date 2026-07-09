@@ -125,9 +125,12 @@ describe("importProducts", () => {
       material: "suede",
       material_display: "Suede",
     });
-    // catalog did not grow
+    // catalog did not grow — count the Boot rows, not the result set: since
+    // the week-2 §4 recall upgrade, the marker token also surfaces `Tee ${marker}`
     const after = await listProducts(tenantId, { search: `Boot ${marker}` });
-    expect(after.total).toBe(1);
+    expect(
+      after.items.filter((p) => p.name.startsWith(`Boot ${marker}`)),
+    ).toHaveLength(1);
   });
 
   it("a duplicate external_id inside one file updates the first occurrence", async () => {

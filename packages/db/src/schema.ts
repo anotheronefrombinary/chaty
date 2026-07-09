@@ -99,7 +99,32 @@ export const tenantMembers = pgTable(
     // Also the backstop against the concurrent-bootstrap double-provision race:
     // two racing first-bootstrap calls collide here instead of creating two tenants.
     uniqueIndex("tenant_members_user_idx").on(t.userId),
-    tenantIsolation(),
+    // NULL-SAFE variant of the shared tenant_isolation policy — this table
+    // only. Permissive policies OR together at evaluation time, so the
+    // membership-discovery SELECT below (withUser: app.user_id set,
+    // app.tenant_id NOT set) must not blow up evaluating this policy's
+    // current_setting. missing_ok + nullif make an unset/empty GUC read as
+    // NULL: `tenant_id = NULL` is never true, so isolation stays fail-closed —
+    // but the no-GUC failure mode for THIS table is "0 rows", not "error"
+    // (pinned in tests/isolation). Every other tenant-owned table keeps the
+    // erroring tenantIsolation() helper on purpose.
+    pgPolicy("tenant_isolation", {
+      as: "permissive",
+      for: "all",
+      using: sql`tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid`,
+      withCheck: sql`tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid`,
+    }),
+    // Membership discovery (auth-hardening backlog): a session user may SELECT
+    // exactly their own membership rows under the app.user_id GUC set by
+    // @chaty/db withUser — the pre-tenant lookup no longer touches the
+    // BYPASSRLS ops pool. SELECT-only: it grants no INSERT/UPDATE/DELETE
+    // (writes still require the tenant GUC via the policy above). The GUC
+    // value always comes from the server-side session, never client input.
+    pgPolicy("tenant_members_self_select", {
+      as: "permissive",
+      for: "select",
+      using: sql`user_id = current_setting('app.user_id', true)`,
+    }),
   ],
 );
 
@@ -212,12 +237,23 @@ export const documents = pgTable(
     tenantId: uuid("tenant_id")
       .notNull()
       .references(() => tenants.id, { onDelete: "cascade" }),
-    /** url | pdf | text | faq */
+    /**
+     * url | pdf | text | faq | catalog
+     * 'catalog' is the synthetic per-tenant document that product pointer
+     * chunks hang off (SPEC §7.1) — one per tenant, owned by the catalog
+     * write path, never listed as user content.
+     */
     type: text("type").notNull(),
     title: text("title"),
     sourceUrl: text("source_url"),
+    /** uploaded-PDF path under UPLOADS_DIR (server-generated, never client-supplied; §7.1) */
+    storagePath: text("storage_path"),
     /** pending | syncing | synced | failed */
     status: text("status").notNull().default("pending"),
+    /** failure hint shown to the admin when status = 'failed' (SPEC §7.1, e.g. scanned PDF → "no extractable text — OCR not supported in v1") */
+    error: text("error"),
+    /** stamp of the last successful ingest/re-sync (§7.1 weekly re-crawl + manual Refresh bookkeeping) */
+    lastSyncedAt: timestamp("last_synced_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -236,6 +272,12 @@ export const chunks = pgTable(
       .notNull()
       .references(() => tenants.id, { onDelete: "cascade" }),
     content: text("content").notNull(),
+    /**
+     * hash of `content` (hex) — SPEC §7.1: on re-sync, chunks whose hash is
+     * already present for the document are skipped, so refreshes cost ~zero
+     * embedding spend. Computed by the ingestion pipeline, never null.
+     */
+    contentHash: text("content_hash").notNull(),
     /** dims frozen by the §17.1 benchmark — see EMBEDDING_DIMS */
     embedding: vector("embedding", { dimensions: EMBEDDING_DIMS }),
     tokenCount: integer("token_count"),
@@ -246,6 +288,9 @@ export const chunks = pgTable(
   },
   (t) => [
     index("chunks_tenant_idx").on(t.tenantId),
+    // §7.1 skip-unchanged re-sync: "does this document already have a chunk
+    // with this hash?" must be an index hit.
+    index("chunks_doc_hash_idx").on(t.documentId, t.contentHash),
     index("chunks_search_idx").using("gin", t.search),
     // pgvector 0.8+: hnsw.iterative_scan = 'relaxed_order' is set at the
     // database level in the hand-written RLS/FORCE migration so

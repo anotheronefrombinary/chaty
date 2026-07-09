@@ -121,6 +121,23 @@ for (const table of tenantTables) {
     });
 
     it("no GUC → statement errors (fail-closed, never returns rows)", async () => {
+      if (table === "tenant_members") {
+        // PINNED POLICY DIFFERENCE: tenant_members' tenant_isolation policy is
+        // null-safe (missing_ok + nullif) so the app.user_id membership
+        // discovery (withUser) can evaluate it without app.tenant_id set —
+        // permissive policies OR together, so an erroring branch would break
+        // the discovery SELECT. Fail-closed here means ZERO ROWS, not an
+        // error: with neither GUC set, both policy branches read NULL and no
+        // row is ever visible. (membership.test.ts covers the user-GUC side.)
+        const res = await freshAppClient.query(
+          `select tenant_id from ${quoteIdent(table)}`,
+        );
+        expect(
+          res.rows,
+          "GUC-less select on tenant_members must return zero rows",
+        ).toEqual([]);
+        return;
+      }
       let caught: unknown;
       try {
         await freshAppClient.query(`select tenant_id from ${quoteIdent(table)}`);

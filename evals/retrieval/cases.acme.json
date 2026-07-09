@@ -1,0 +1,102 @@
+{
+  "$comment": "Retrieval eval set v0 (SPEC §7.4) for the synthetic 'acme' tenant. JSON on purpose — no yaml dependency. Under EMBEDDINGS_PROVIDER=fake the vec arm only matches byte-identical text, so answerable cases are designed for the fts arm (plainto_tsquery on 'simple' ANDs every token and does NOT stem — queries use exact word forms present in one chunk) plus one exact-text vec-arm case. Re-balance toward paraphrase cases when real embeddings land (§17.1).",
+  "tenantSlug": "eval-retrieval-acme",
+  "corpus": [
+    {
+      "title": "Shipping & Delivery",
+      "url": "https://acme.example/shipping",
+      "chunks": [
+        "Shipping & Delivery — We deliver across Georgia. Delivery to Tbilisi takes 1-2 business days and costs 5 GEL.",
+        "Shipping & Delivery — Delivery to Batumi and Kutaisi takes 2-3 business days and costs 8 GEL.",
+        "Shipping & Delivery — Orders over 150 GEL ship free anywhere in Georgia."
+      ]
+    },
+    {
+      "title": "Returns & Refunds",
+      "url": "https://acme.example/returns",
+      "chunks": [
+        "Returns & Refunds — You can return any item within 30 days of delivery for a full refund.",
+        "Returns & Refunds — Refunds are processed to the original payment method within 5 business days.",
+        "Returns & Refunds — Sale items marked final sale cannot be returned or exchanged."
+      ]
+    },
+    {
+      "title": "Payments",
+      "url": "https://acme.example/payments",
+      "chunks": [
+        "Payments — We accept Visa, Mastercard and American Express cards, plus Apple Pay.",
+        "Payments — Cash on delivery is available for orders under 200 GEL."
+      ]
+    },
+    {
+      "title": "About Acme",
+      "url": "https://acme.example/about",
+      "chunks": [
+        "About Acme — Acme Store was founded in Tbilisi in 2018 and has 3 physical shops.",
+        "About Acme — Our support team answers weekdays from 10:00 to 19:00."
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "id": "shipping-tbilisi",
+      "query": "delivery Tbilisi",
+      "expect": { "documentTitle": "Shipping & Delivery", "contentSubstring": "Tbilisi" }
+    },
+    {
+      "id": "shipping-batumi",
+      "query": "Batumi delivery days",
+      "expect": { "documentTitle": "Shipping & Delivery", "contentSubstring": "Batumi" }
+    },
+    {
+      "id": "free-shipping",
+      "query": "ship free Georgia",
+      "expect": { "documentTitle": "Shipping & Delivery", "contentSubstring": "ship free" }
+    },
+    {
+      "id": "return-window",
+      "query": "return within 30 days",
+      "expect": { "documentTitle": "Returns & Refunds", "contentSubstring": "30 days" }
+    },
+    {
+      "id": "refund-method",
+      "query": "refunds original payment method",
+      "expect": { "documentTitle": "Returns & Refunds", "contentSubstring": "original payment method" }
+    },
+    {
+      "id": "final-sale",
+      "query": "final sale returned",
+      "expect": { "documentTitle": "Returns & Refunds", "contentSubstring": "final sale" }
+    },
+    {
+      "id": "cash-on-delivery",
+      "query": "cash on delivery",
+      "expect": { "documentTitle": "Payments", "contentSubstring": "Cash on delivery" }
+    },
+    {
+      "id": "apple-pay",
+      "query": "Apple Pay",
+      "expect": { "documentTitle": "Payments", "contentSubstring": "Apple Pay" }
+    },
+    {
+      "id": "founded",
+      "query": "founded Tbilisi 2018",
+      "expect": { "documentTitle": "About Acme", "contentSubstring": "founded" }
+    },
+    {
+      "id": "support-hours-exact-text-vec-arm",
+      "query": "About Acme — Our support team answers weekdays from 10:00 to 19:00.",
+      "expect": { "documentTitle": "About Acme", "contentSubstring": "support team" }
+    },
+    {
+      "id": "trap-crypto",
+      "query": "bitcoin cryptocurrency payment accepted",
+      "expect": { "found": false }
+    },
+    {
+      "id": "trap-loyalty",
+      "query": "loyalty points program balance",
+      "expect": { "found": false }
+    }
+  ]
+}

@@ -79,6 +79,9 @@ export function dangerouslyCrossTenantDb(): Db {
 
 const tenantIdSchema = z.uuid();
 
+/** better-auth user ids are opaque text (not UUIDs) — bound the shape, parameterization does the rest. */
+const userIdSchema = z.string().min(1).max(255);
+
 /**
  * The only sanctioned query path for tenant-owned data (SPEC §3 item 2).
  *
@@ -102,6 +105,41 @@ export async function withTenant<T>(
   return getAppDb().transaction(async (tx) => {
     await tx.execute(
       sql`select set_config('app.tenant_id', ${parsed.data}, true)`,
+    );
+    return fn(tx);
+  });
+}
+
+/**
+ * Pre-tenant membership discovery — the ONLY sanctioned use of the
+ * `app.user_id` GUC (auth-hardening backlog; replaces the old BYPASSRLS
+ * ops-pool discovery read).
+ *
+ * Opens a transaction on the RLS-bound app pool and sets `app.user_id`
+ * transaction-locally via parameterized set_config. The single policy keyed
+ * on this GUC is tenant_members' SELECT-only `tenant_members_self_select`
+ * (USING user_id = current_setting('app.user_id', true)), so inside withUser
+ * the caller can read exactly its own membership rows and nothing else:
+ * every other tenant-owned table still fails closed without app.tenant_id,
+ * and writes to tenant_members still require the tenant GUC.
+ *
+ * `userId` must be the server-side session user id — never client input.
+ * Callers must re-verify each discovered tenant under withTenant(candidate)
+ * before trusting it (see @chaty/core resolveTenantForUser).
+ */
+export async function withUser<T>(
+  userId: string,
+  fn: (tx: TenantTx) => Promise<T>,
+): Promise<T> {
+  const parsed = userIdSchema.safeParse(userId);
+  if (!parsed.success) {
+    throw new Error(
+      `withUser: userId must be a non-empty string (≤255 chars), received ${JSON.stringify(userId)}`,
+    );
+  }
+  return getAppDb().transaction(async (tx) => {
+    await tx.execute(
+      sql`select set_config('app.user_id', ${parsed.data}, true)`,
     );
     return fn(tx);
   });

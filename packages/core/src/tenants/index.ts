@@ -13,12 +13,7 @@
  * the one UPDATE is expressed as a PK-targeted upsert, which needs no
  * operator imports either.
  */
-import {
-  dangerouslyCrossTenantDb,
-  tenantMembers,
-  tenants,
-  withTenant,
-} from "@chaty/db";
+import { tenantMembers, tenants, withTenant, withUser } from "@chaty/db";
 import { z } from "zod";
 
 export type Tenant = typeof tenants.$inferSelect;
@@ -210,35 +205,33 @@ export interface TenantMembership {
 /**
  * Resolve which tenant a session user belongs to.
  *
- * tenant_members carries FORCED RLS keyed on app.tenant_id, and this lookup is
- * the one place in the request path that is inherently PRE-tenant: we cannot
- * set the GUC before we know the tenant. chaty_app with no GUC fails closed
- * (verified by the db package's RLS smoke test), so discovery cannot run on
- * the app pool at all. Two-step design keeps this contained:
+ * This lookup is the one place in the request path that is inherently
+ * PRE-tenant: we cannot set app.tenant_id before we know the tenant. It runs
+ * entirely as the RLS-bound chaty_app role — no BYPASSRLS anywhere:
  *
- *  1. DISCOVERY (non-authoritative): one SELECT of candidate tenant_ids on the
- *     BYPASSRLS ops handle, filtered by the session-derived user_id — never by
- *     any client-supplied value. Nothing from this read is returned to callers.
+ *  1. DISCOVERY (non-authoritative): withUser(uid) sets the app.user_id GUC
+ *     transaction-locally; tenant_members' SELECT-only
+ *     `tenant_members_self_select` policy (USING user_id =
+ *     current_setting('app.user_id', true)) makes exactly the caller's own
+ *     membership rows visible. `uid` is the session-derived user id — never
+ *     any client-supplied value. Nothing from this read is returned to
+ *     callers.
  *  2. VERIFICATION (authoritative): each candidate is re-checked INSIDE
- *     withTenant(candidateId) under full RLS; only the RLS-visible membership
- *     row (joined to its tenants row) is returned.
- *
- * This is a deliberate, narrow exception to "ops never in request paths"
- * (CLAUDE.md rule 3) — flagged in the build report with the proper fix: a
- * second RLS policy on tenant_members (USING user_id =
- * current_setting('app.user_id')) would let discovery run on the app pool;
- * adopt it in packages/db and delete step 1 here.
+ *     withTenant(candidateId) under the tenant GUC; only the RLS-visible
+ *     membership row (joined to its tenants row) is returned.
  */
 export async function resolveTenantForUser(
   userId: string,
 ): Promise<TenantMembership | null> {
   const uid = userIdSchema.parse(userId);
 
-  const candidates = await dangerouslyCrossTenantDb().query.tenantMembers.findMany({
-    columns: { tenantId: true },
-    where: (members, { eq }) => eq(members.userId, uid),
-    orderBy: (members, { asc }) => [asc(members.tenantId)],
-  });
+  const candidates = await withUser(uid, (tx) =>
+    tx.query.tenantMembers.findMany({
+      columns: { tenantId: true },
+      where: (members, { eq }) => eq(members.userId, uid),
+      orderBy: (members, { asc }) => [asc(members.tenantId)],
+    }),
+  );
 
   for (const candidate of candidates) {
     const membership = await withTenant(candidate.tenantId, async (tx) => {

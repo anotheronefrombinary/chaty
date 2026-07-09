@@ -22,6 +22,13 @@
       "when": 1783630540326,
       "tag": "0002_overjoyed_apocalypse",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1783632560944,
+      "tag": "0003_sharp_celestials",
+      "breakpoints": true
     }
   ]
 }

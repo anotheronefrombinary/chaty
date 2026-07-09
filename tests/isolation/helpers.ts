@@ -107,6 +107,32 @@ export async function withGuc<T>(
 }
 
 /**
+ * Raw-pg mirror of @chaty/db's withUser: one pinned client, one transaction,
+ * parameterized set_config('app.user_id', $1, true) — and NO app.tenant_id.
+ * Exercises the membership-discovery policy exactly as the app pool sees it.
+ * Always rolls back; `userId` deliberately unvalidated (probes the SQL layer).
+ */
+export async function withUserGuc<T>(
+  pool: pg.Pool,
+  userId: string,
+  fn: (client: pg.PoolClient) => Promise<T>,
+): Promise<T> {
+  const client = await pool.connect();
+  try {
+    await client.query("begin");
+    await client.query("select set_config('app.user_id', $1, true)", [userId]);
+    return await fn(client);
+  } finally {
+    try {
+      await client.query("rollback");
+    } catch {
+      // connection already dead — release below handles it
+    }
+    client.release();
+  }
+}
+
+/**
  * Walks err.cause chains (drizzle 0.45 wraps pg errors in DrizzleQueryError)
  * and returns the first Postgres SQLSTATE found, or undefined.
  */

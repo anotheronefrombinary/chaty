@@ -1,0 +1,168 @@
+/**
+ * searchKnowledge — SPEC §7.2 stages 2+3: hybrid retrieval with RRF fusion,
+ * a vec-CTE distance floor, and the confidence gate on ABSOLUTE signals.
+ *
+ * This is what the agent's `search_knowledge` tool delegates to (§4). The
+ * gate contract is load-bearing: §16.6 and the prompt rules depend on
+ * `{ found: false }` — the agent never sees weak matches dressed up as facts.
+ *
+ * Stage 1 (query rewriting) is NOT here — it is the chat handler's single
+ * pre-call (`classifyAndRewrite`, §4/§16.2, week 3); callers pass the
+ * already-rewritten query.
+ *
+ * Isolation: the one SQL statement runs inside withTenant (RLS-bound app
+ * role) and keeps hand-written `tenant_id = $tid` predicates in both CTEs
+ * and the outer select as belt-and-suspenders (iron rule 4).
+ */
+import { withTenant } from "@chaty/db";
+import { sql } from "drizzle-orm";
+import { z } from "zod";
+import { estimateTokens, getEmbeddingClient, toVec } from "../embeddings/index";
+import { getKnowledgeSearchConfig, type KnowledgeSearchConfig } from "./config";
+
+export interface KnowledgeChunk {
+  content: string;
+  document_id: string;
+  /** documents.title — null for untitled sources */
+  title: string | null;
+  /** documents.source_url — source attribution (§7.3) */
+  url: string | null;
+  /** RRF fused score — ORDERING only, never thresholded (§7.2 stage 3) */
+  score: number;
+  /** absolute cosine similarity (1 - distance); null = not a vec-arm survivor */
+  sim: number | null;
+  /** absolute ts_rank; null = not an fts-arm survivor */
+  trank: number | null;
+}
+
+export type SearchKnowledgeResult =
+  | { found: false }
+  | { found: true; chunks: KnowledgeChunk[] };
+
+const querySchema = z.string().trim().min(1).max(2000);
+
+/**
+ * Row contract for the §7.2 SQL below. node-postgres returns float8/real as
+ * JS numbers but NUMERIC as strings — the RRF score expression
+ * (1.0/(60+rnk)) is numeric division, so `score` is coerced here rather than
+ * casting in SQL (keeps the statement the SPEC shape verbatim).
+ */
+const rowSchema = z.object({
+  id: z.uuid(),
+  content: z.string(),
+  document_id: z.uuid(),
+  title: z.string().nullable(),
+  url: z.string().nullable(),
+  sim: z.number().nullable(),
+  trank: z.number().nullable(),
+  score: z.coerce.number(),
+  best_sim: z.number().nullable(),
+  best_trank: z.number().nullable(),
+});
+
+/**
+ * Hybrid search over this tenant's `chunks` (SPEC §7.2 stage 2) followed by
+ * the confidence gate (stage 3).
+ *
+ * Gate semantics: `found: false` when BOTH absolute signals miss their
+ * thresholds — max(vec.sim) < simThreshold AND max(fts.trank) < ftsThreshold.
+ * The RRF sum is never thresholded: it encodes rank position only (top fused
+ * score is ~1/61–2/61 for ANY non-empty corpus), so it cannot separate an
+ * answerable paraphrase from a hopeless question. It is used solely to ORDER
+ * the survivors.
+ *
+ * `found: true` returns at most maxChunks chunks, tail-truncated to
+ * ~maxContextTokens estimated tokens (chunk CONTENT is never cut).
+ */
+export async function searchKnowledge(
+  tenantId: string,
+  query: string,
+  config: KnowledgeSearchConfig = getKnowledgeSearchConfig(),
+): Promise<SearchKnowledgeResult> {
+  const q = querySchema.parse(query);
+
+  // Embed the query with the platform-wide client (§7.1: one sticky model).
+  // NOTE: under EMBEDDINGS_PROVIDER=fake the vec arm only "works" for
+  // byte-identical text (sim 1.0) — the fts arm carries retrieval until the
+  // litellm provider key lands (config.ts header).
+  const client = getEmbeddingClient();
+  const [qvecRaw] = await client.embedBatch([q]);
+  if (!qvecRaw) {
+    throw new Error("searchKnowledge: embedding client returned no vector for the query");
+  }
+  const qvec = toVec(qvecRaw);
+
+  const result = await withTenant(tenantId, (tx) =>
+    // SPEC §7.2 SQL verbatim, three deliberate additions:
+    //  - `${qvec}::vector` casts (toVec contract; removes operator-inference doubt),
+    //  - best_sim/best_trank scalar subqueries: the stage-3 gate must read the
+    //    TRUE arm maxima over the 20-row CTEs — with LIMIT 8 the #1 vec row can
+    //    (rarely) be fused out of the returned page, and reading maxima off the
+    //    returned rows would then under-gate,
+    //  - c.tenant_id belt-and-suspenders in the outer select (iron rule 4; the
+    //    CTEs already carry theirs, RLS enforces all three).
+    tx.execute(sql`
+      with vec as (
+        select id, 1 - (embedding <=> ${qvec}::vector) as sim,
+               row_number() over (order by embedding <=> ${qvec}::vector) rnk
+        from chunks
+        where tenant_id = ${tenantId}
+          and (embedding <=> ${qvec}::vector) < ${config.maxDistance}
+        order by embedding <=> ${qvec}::vector limit 20
+      ),
+      fts as (
+        select id, ts_rank(search, plainto_tsquery('simple', ${q})) as trank,
+               row_number() over (order by ts_rank(search, plainto_tsquery('simple', ${q})) desc) rnk
+        from chunks
+        where tenant_id = ${tenantId} and search @@ plainto_tsquery('simple', ${q})
+        order by ts_rank(search, plainto_tsquery('simple', ${q})) desc
+        limit 20
+      )
+      select c.id, c.content, c.metadata,
+             c.document_id, d.title, d.source_url as url,
+             vec.sim, fts.trank,
+             coalesce(1.0/(60+vec.rnk),0) + coalesce(1.0/(60+fts.rnk),0) as score,
+             (select max(sim) from vec) as best_sim,
+             (select max(trank) from fts) as best_trank
+      from chunks c
+      left join documents d on d.id = c.document_id
+      left join vec on vec.id = c.id
+      left join fts on fts.id = c.id
+      where c.tenant_id = ${tenantId}
+        and (vec.id is not null or fts.id is not null)
+      order by score desc
+      limit ${config.maxChunks}
+    `),
+  );
+
+  const rows = z.array(rowSchema).parse(result.rows);
+  if (rows.length === 0) return { found: false };
+
+  // Stage 3 — confidence gate on ABSOLUTE signals (never the RRF sum).
+  const bestSim = rows[0]?.best_sim ?? null;
+  const bestTrank = rows[0]?.best_trank ?? null;
+  const vecConfident = bestSim !== null && bestSim >= config.simThreshold;
+  const ftsConfident = bestTrank !== null && bestTrank >= config.ftsThreshold;
+  if (!vecConfident && !ftsConfident) return { found: false };
+
+  // Context budget: keep fused order, truncate the TAIL of the chunk list at
+  // ~maxContextTokens (js-tiktoken estimate). The first chunk always ships —
+  // found:true with zero chunks would break the §4 tool contract.
+  const chunks: KnowledgeChunk[] = [];
+  let budget = config.maxContextTokens;
+  for (const row of rows) {
+    const tokens = estimateTokens(row.content);
+    if (chunks.length > 0 && tokens > budget) break;
+    budget -= tokens;
+    chunks.push({
+      content: row.content,
+      document_id: row.document_id,
+      title: row.title,
+      url: row.url,
+      score: row.score,
+      sim: row.sim,
+      trank: row.trank,
+    });
+  }
+  return { found: true, chunks };
+}

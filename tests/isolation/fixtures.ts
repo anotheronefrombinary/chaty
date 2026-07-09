@@ -110,11 +110,15 @@ export const TABLE_FIXTURES: Record<string, TableFixture> = {
   },
   chunks: {
     pk: ["id"],
-    row: (t) => ({
-      tenant_id: t.tenantId,
-      document_id: t.documentId,
-      content: `fixture chunk ${nonce()}`,
-    }),
+    row: (t) => {
+      const content = `fixture chunk ${nonce()}`;
+      return {
+        tenant_id: t.tenantId,
+        document_id: t.documentId,
+        content,
+        content_hash: `fixture-hash-${nonce()}`,
+      };
+    },
   },
   end_users: {
     pk: ["id"],

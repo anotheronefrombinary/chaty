@@ -51,9 +51,11 @@ export interface TenantContext {
 
 /**
  * Verified session + RLS-verified tenant membership, or GuardError(401/403).
- * The membership row is re-checked under the tenant's own RLS context inside
+ * Membership discovery runs on the RLS-bound app pool under the app.user_id
+ * GUC (withUser + tenant_members' SELECT-only self policy — no BYPASSRLS),
+ * and each candidate is re-checked under the tenant's own RLS context inside
  * resolveTenantForUser — see @chaty/core/tenants for the discovery/verify
- * split and its documented ops-pool exception.
+ * split.
  */
 export async function requireTenant(): Promise<TenantContext> {
   const { user, session } = await requireSession();

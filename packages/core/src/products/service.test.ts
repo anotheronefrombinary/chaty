@@ -308,7 +308,10 @@ describe("tenant isolation (belt-and-suspenders check on top of the RLS suite)",
 });
 
 describe("listProducts", () => {
-  it("filters by name (ILIKE, escaped), by active, and paginates", async () => {
+  // Week-2 note: `search` moved from ILIKE to the SPEC §4 recall-first hybrid
+  // (OR+prefix tsquery / word_similarity, blended rank), so the week-1
+  // exact-substring assertions were amended to the new recall semantics.
+  it("searches by name (§4 hybrid), filters by active, and paginates", async () => {
     const marker = randomUUID().slice(0, 8);
     const a = await createProduct(tenantId, {
       name: `Red Runner ${marker}`,
@@ -320,13 +323,19 @@ describe("listProducts", () => {
     });
 
     const bySearch = await listProducts(tenantId, { search: `red runner ${marker}` });
-    expect(bySearch.total).toBe(1);
+    const names = bySearch.items.map((item) => item.name);
+    // Recall-first: ANY shared token matches ("Blue Walker" shares the
+    // marker token) — week-1 ILIKE would have returned only the exact hit.
+    expect(names).toContain(`Red Runner ${marker}`);
+    expect(names).toContain(`Blue Walker ${marker}`);
+    // …but the blended ts_rank + word_similarity ORDER puts the full match first.
     expect(bySearch.items[0]!.name).toBe(`Red Runner ${marker}`);
     expect(bySearch.items[0]!.variants).toHaveLength(1);
 
-    // LIKE metacharacters match literally, not as wildcards
+    // tsquery metacharacters are STRIPPED (never a syntax error, never a
+    // wildcard): '%marker' degrades to the bare marker token.
     const wildcard = await listProducts(tenantId, { search: `%${marker}` });
-    expect(wildcard.total).toBe(0);
+    expect(wildcard.total).toBe(2);
 
     await deactivateProduct(tenantId, a.id);
     const activeOnly = await listProducts(tenantId, {

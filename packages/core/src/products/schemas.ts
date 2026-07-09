@@ -195,12 +195,21 @@ export type ParsedUpdateProductInput = z.output<
 
 /**
  * List parameters — accepts native types (service callers) AND query-string
- * values (routes): active "true"/"false", page/pageSize numeric strings.
- * Week 1 search is ILIKE on name; full tsquery search lands week 2 (§4).
+ * values (routes): active/inStockOnly "true"/"false", page/pageSize numeric
+ * strings. `search` is the SPEC §4 recall-first hybrid (OR+prefix tsquery OR
+ * word_similarity > 0.3, blended rank — landed week 2, replacing the week-1
+ * ILIKE). `inStockOnly=true` mirrors §4's EXISTS variant guard with the
+ * stock filter applied.
  */
 export const listProductsQuerySchema = z.object({
   search: z.string().trim().min(1).max(200).optional(),
   active: z
+    .union([
+      z.boolean(),
+      z.enum(["true", "false"]).transform((v) => v === "true"),
+    ])
+    .optional(),
+  inStockOnly: z
     .union([
       z.boolean(),
       z.enum(["true", "false"]).transform((v) => v === "true"),
