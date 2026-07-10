@@ -1,0 +1,59 @@
+{
+  "$comment": "SPEC §17.1 embedding recall@5 set. ~30 ANSWERABLE query -> expected-doc-topic pairs against the canary fixture KB (fixture-kb.md). Every query has a real answer in the KB; the metric is recall@5 — does the expected document appear in searchKnowledge's top 5 (§7.2 fusion output) BEFORE the confidence gate. Distinct from calibration-set.json (which measures the gate's pass/refuse precision): this measures whether the right doc is even retrievable. Deliberately loaded with paraphrase / misspelling / transliteration / code-switch variants of the same underlying questions, because those are the real-market failure modes the §17.1 benchmark exists to catch. If recall@5 is low, gate calibration is moot — fix retrieval (chunking, embedder, rewrite) first. Target recall@5 >= 0.90 on this set. NOTE: run-retrieval.ts is hit@8 today; add a top-5 mode or pass k=5 (see RUNBOOK.md). Under EMBEDDINGS_PROVIDER=fake most non-exact variants WILL miss — expected; this set only becomes meaningful with real text-embedding-3-small.",
+  "fixtureKb": "fixture-kb.md",
+  "docTopics": {
+    "shipping": "Shipping & Delivery",
+    "returns": "Returns, Refunds & Exchanges",
+    "payments": "Payment Methods",
+    "hours": "Store Hours & Locations",
+    "sizing": "Sizing Guide",
+    "warranty": "Warranty & Repairs",
+    "contact": "Contact Us",
+    "orders": "Orders & Order Tracking"
+  },
+  "labels": {
+    "variant": "canonical | paraphrase | misspelling | transliteration | code-switch",
+    "lang": "en | ka | ka-latin | mixed | ru"
+  },
+  "pairs": [
+    { "id": "rec-ship-canonical", "query": "How much is delivery to Tbilisi?", "expectedDocTopic": "shipping", "variant": "canonical", "lang": "en", "note": "Baseline lexical match to shipping chunk 1." },
+    { "id": "rec-ship-paraphrase", "query": "What's the courier fee for a Tbilisi order and how fast will it arrive?", "expectedDocTopic": "shipping", "variant": "paraphrase", "lang": "en", "note": "'courier fee' for 'delivery cost' — embedding-only match; no shared content words with the chunk beyond 'Tbilisi'." },
+    { "id": "rec-ship-misspelling", "query": "how much is delivary to tblisi", "expectedDocTopic": "shipping", "variant": "misspelling", "lang": "en", "note": "Two misspellings (delivary, tblisi). FTS 'simple' will not match either token; recall rides entirely on the embedder's typo-robustness (and word_similarity if the author extends fusion to chunks)." },
+    { "id": "rec-ship-translit", "query": "tbilisshi mitana ra girs", "expectedDocTopic": "shipping", "variant": "transliteration", "lang": "ka-latin", "note": "Transliterated Georgian shipping query -> English doc. Pure embedding bridge." },
+    { "id": "rec-ship-codeswitch", "query": "delivery fee თბილისში რამდენია?", "expectedDocTopic": "shipping", "variant": "code-switch", "lang": "mixed", "note": "'delivery fee' (EN) + 'in Tbilisi how much' (KA). One English keyword for FTS, rest on embedding." },
+    { "id": "rec-ship-batumi-ka", "query": "ბათუმში მიწოდება რამდენ დღეში?", "expectedDocTopic": "shipping", "variant": "paraphrase", "lang": "ka", "note": "Georgian, uses მიწოდება (supply/delivery) rather than the more common მიტანა — tests synonym robustness to shipping chunk 2." },
+    { "id": "rec-ship-kutaisi-en", "query": "When will my package reach Kutaisi?", "expectedDocTopic": "shipping", "variant": "paraphrase", "lang": "en", "note": "Kutaisi appears in shipping chunk 2; 'package reach' paraphrases 'delivery takes'." },
+
+    { "id": "rec-ret-canonical", "query": "How do I return an item?", "expectedDocTopic": "returns", "variant": "canonical", "lang": "en", "note": "Baseline match to returns doc." },
+    { "id": "rec-ret-paraphrase", "query": "I want my money back on a jacket I bought — what's the process?", "expectedDocTopic": "returns", "variant": "paraphrase", "lang": "en", "note": "'money back' for 'refund', product noun ('jacket') that is NOT in any chunk — a mild lure toward product/catalog; must still land on returns." },
+    { "id": "rec-ret-misspelling", "query": "can i retrun an item within 30 dayz for a refnud", "expectedDocTopic": "returns", "variant": "misspelling", "lang": "en", "note": "Three misspellings (retrun, dayz, refnud). '30' still matches; the rest tests typo robustness." },
+    { "id": "rec-ret-translit", "query": "shemidzlia nivti davabruno", "expectedDocTopic": "returns", "variant": "transliteration", "lang": "ka-latin", "note": "Transliterated: 'Can I return an item?'." },
+    { "id": "rec-ret-ka", "query": "თანხის დაბრუნება როგორ ხდება?", "expectedDocTopic": "returns", "variant": "paraphrase", "lang": "ka", "note": "Georgian: 'How does a refund happen?' — returns chunk 2." },
+
+    { "id": "rec-pay-canonical", "query": "What payment methods do you accept?", "expectedDocTopic": "payments", "variant": "canonical", "lang": "en", "note": "Baseline match to payments doc." },
+    { "id": "rec-pay-paraphrase", "query": "Can I split the cost into a few monthly payments?", "expectedDocTopic": "payments", "variant": "paraphrase", "lang": "en", "note": "Describes instalments without the word 'instalment' — payments chunk 2 via meaning only." },
+    { "id": "rec-pay-misspelling", "query": "do you take mastercrd and viza", "expectedDocTopic": "payments", "variant": "misspelling", "lang": "en", "note": "Misspelled card brands (mastercrd, viza) — FTS won't match; embedder should." },
+    { "id": "rec-pay-translit", "query": "ganvadeba tbc-ti sheidzleba?", "expectedDocTopic": "payments", "variant": "transliteration", "lang": "ka-latin", "note": "Transliterated: 'Are instalments via TBC possible?'. 'tbc' token matches payments chunk 2 lexically — a rare cross-form FTS hit." },
+    { "id": "rec-pay-ka", "query": "რა ბარათებს იღებთ?", "expectedDocTopic": "payments", "variant": "paraphrase", "lang": "ka", "note": "Georgian: 'Which cards do you accept?' — payments chunk 1." },
+
+    { "id": "rec-hours-canonical", "query": "When are you open?", "expectedDocTopic": "hours", "variant": "canonical", "lang": "en", "note": "Baseline match to hours doc." },
+    { "id": "rec-hours-paraphrase", "query": "What time does your support close in the evening?", "expectedDocTopic": "hours", "variant": "paraphrase", "lang": "en", "note": "'what time does support close' for the 10:00–19:00 range — hours chunk 1, no shared numerals." },
+    { "id": "rec-hours-translit", "query": "samushao saatebi ras utoldeba", "expectedDocTopic": "hours", "variant": "transliteration", "lang": "ka-latin", "note": "Transliterated: 'What are the working hours?'." },
+    { "id": "rec-hours-loc-ka", "query": "მაღაზია სად მდებარეობს?", "expectedDocTopic": "hours", "variant": "paraphrase", "lang": "ka", "note": "Georgian: 'Where is the store located?' — hours chunk 2 (locations live in the hours doc)." },
+
+    { "id": "rec-size-canonical", "query": "Do you have a sizing guide?", "expectedDocTopic": "sizing", "variant": "canonical", "lang": "en", "note": "Baseline match to sizing doc." },
+    { "id": "rec-size-paraphrase", "query": "How do I figure out which size will fit me?", "expectedDocTopic": "sizing", "variant": "paraphrase", "lang": "en", "note": "'figure out which size fits' for the measure-and-compare guidance — sizing chunk 1." },
+    { "id": "rec-size-misspelling", "query": "were is the size chatr", "expectedDocTopic": "sizing", "variant": "misspelling", "lang": "en", "note": "Misspellings (were/where, chatr/chart). 'size' still matches." },
+    { "id": "rec-size-ka", "query": "ზომას როგორ ავარჩიო?", "expectedDocTopic": "sizing", "variant": "paraphrase", "lang": "ka", "note": "Georgian: 'How do I choose the size?' — sizing chunk 1." },
+
+    { "id": "rec-warr-canonical", "query": "What is the warranty period?", "expectedDocTopic": "warranty", "variant": "canonical", "lang": "en", "note": "Baseline match to warranty doc." },
+    { "id": "rec-warr-paraphrase", "query": "If my headphones stop working, are they covered?", "expectedDocTopic": "warranty", "variant": "paraphrase", "lang": "en", "note": "'stop working / covered' for warranty-defect coverage, with a product noun ('headphones') not in the chunk — must still land on warranty, not drift to catalog." },
+    { "id": "rec-warr-translit", "query": "garantia ramden weliania?", "expectedDocTopic": "warranty", "variant": "transliteration", "lang": "ka-latin", "note": "Transliterated: 'How many years is the warranty?'." },
+
+    { "id": "rec-contact-canonical", "query": "How do I contact you?", "expectedDocTopic": "contact", "variant": "canonical", "lang": "en", "note": "Baseline match to contact doc." },
+    { "id": "rec-contact-misspelling", "query": "whats your phone numbr and emial", "expectedDocTopic": "contact", "variant": "misspelling", "lang": "en", "note": "Misspellings (numbr, emial). 'phone' still matches contact chunk 1." },
+
+    { "id": "rec-order-canonical", "query": "Where is my order?", "expectedDocTopic": "orders", "variant": "canonical", "lang": "en", "note": "Baseline match to orders doc. Note: retrieves near shipping too — recall@5 must include the ORDERS doc specifically." },
+    { "id": "rec-order-paraphrase", "query": "How can I check the status of my purchase?", "expectedDocTopic": "orders", "variant": "paraphrase", "lang": "en", "note": "'check the status of my purchase' for order-status — orders chunk 2." }
+  ]
+}
