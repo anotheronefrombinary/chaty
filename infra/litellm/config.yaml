@@ -1,16 +1,30 @@
 # LiteLLM proxy config — SPEC §1/§5.4.
-# Requires a provider API key in the environment (OPENAI_API_KEY etc.) — see .env.
-# Week 2: embeddings only. Week 3 adds chat models + per-tenant virtual keys/budgets.
+# Requires a provider API key in the environment (OPENAI_API_KEY) — see .env.
+# Embeddings (§7.1) + chat models (§4/§16.7). Per-tenant virtual keys with model
+# allowlists + budgets are minted via the admin API at tenant creation (§5.4).
 
 model_list:
+  # --- embeddings (sticky choice; dims frozen at EMBEDDING_DIMS=1536, §3/§7.1) ---
   - model_name: text-embedding-3-small
     litellm_params:
       model: openai/text-embedding-3-small
+      api_key: os.environ/OPENAI_API_KEY
+
+  # --- chat (default = the cheap tier; matches DEFAULT_MODEL / MODEL_ALLOWLIST in .env) ---
+  - model_name: gpt-4o-mini
+    litellm_params:
+      model: openai/gpt-4o-mini
+      api_key: os.environ/OPENAI_API_KEY
+  - model_name: gpt-4o                # allowlisted escalation tier (§17.1 router escalation)
+    litellm_params:
+      model: openai/gpt-4o
       api_key: os.environ/OPENAI_API_KEY
 
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
 
 litellm_settings:
-  num_retries: 2
+  num_retries: 2                      # §14.5 reliability
   request_timeout: 30
+  drop_params: true                   # tolerate provider param differences on model swap
+  set_verbose: false                  # never log prompt/response bodies (PII, §14.6)
