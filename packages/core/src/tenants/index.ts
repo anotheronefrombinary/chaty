@@ -130,6 +130,65 @@ function isUniqueViolation(error: unknown): boolean {
 const PROVISION_ATTEMPTS = 5;
 
 /**
+ * Options for tenant creation.
+ *
+ * `provisionKey` is a dependency-injected PORT for LiteLLM virtual-key
+ * provisioning (SPEC §5.4). @chaty/core cannot import @chaty/agent (no such
+ * dependency, and it would invert the layering), so the composition root — the
+ * signup route — injects @chaty/agent's `ensureTenantKey` here:
+ *
+ *   createTenantForUser(uid, input, { provisionKey: ensureTenantKey })
+ *
+ * Contract: called best-effort AFTER the tenant row commits; it must NEVER throw
+ * (it fails closed to null). Returns the tenant's virtual key, or null when the
+ * litellm provider isn't active / the proxy is unreachable (the current keyless
+ * state). A returned key is stored on tenants.litellm_key via withTenant here; a
+ * null leaves the column null and the agent fails closed until a key lands.
+ * Omitting it (the default) preserves the pre-provisioning behavior exactly.
+ */
+export interface CreateTenantOptions {
+  provisionKey?: (tenantId: string) => Promise<string | null>;
+}
+
+/**
+ * Best-effort: provision the tenant's LiteLLM virtual key and persist it on the
+ * tenant row. Isolated from the creation transaction so a provisioning failure
+ * (or a slow/unreachable proxy) can never roll back or block signup (§5.4).
+ * Never throws; returns the tenant, updated with the key when one was obtained.
+ */
+async function provisionTenantKeyBestEffort(
+  tenant: Tenant,
+  options: CreateTenantOptions,
+): Promise<Tenant> {
+  if (!options.provisionKey) return tenant;
+  try {
+    const key = await options.provisionKey(tenant.id);
+    if (!key) return tenant;
+    const stored = await withTenant(tenant.id, async (tx) => {
+      // PK-targeted upsert (same shape as updateTenantProfile): the INSERT arm
+      // never runs — the id conflict always fires — and DO UPDATE touches only
+      // litellm_key. No drizzle operator import needed.
+      const [row] = await tx
+        .insert(tenants)
+        .values({
+          id: tenant.id,
+          name: tenant.name,
+          slug: tenant.slug,
+          publicKey: tenant.publicKey,
+          settings: tenant.settings,
+        })
+        .onConflictDoUpdate({ target: tenants.id, set: { litellmKey: key } })
+        .returning();
+      return row ?? null;
+    });
+    return stored ?? tenant;
+  } catch {
+    // Best-effort: a provisioning/persistence failure must never fail signup.
+    return tenant;
+  }
+}
+
+/**
  * Provision a brand-new tenant for a signed-up user: tenants row + owner
  * tenant_members row, atomically.
  *
@@ -152,6 +211,7 @@ const PROVISION_ATTEMPTS = 5;
 export async function createTenantForUser(
   userId: string,
   input: CreateTenantInput,
+  options: CreateTenantOptions = {},
 ): Promise<Tenant> {
   const uid = userIdSchema.parse(userId);
   const { name, currency } = createTenantInputSchema.parse(input);
@@ -163,8 +223,8 @@ export async function createTenantForUser(
     const slug = attempt === 0 ? baseSlug : `${baseSlug}-${randomHex(3)}`;
     const publicKey = `pk_live_${randomHex(24)}`;
     try {
-      return await withTenant(id, async (tx) => {
-        const [tenant] = await tx
+      const tenant = await withTenant(id, async (tx) => {
+        const [created] = await tx
           .insert(tenants)
           .values({
             id,
@@ -175,14 +235,16 @@ export async function createTenantForUser(
             settings: { currency } satisfies TenantSettings,
           })
           .returning();
-        if (!tenant) {
+        if (!created) {
           throw new Error("createTenantForUser: tenants INSERT returned no row");
         }
         await tx
           .insert(tenantMembers)
           .values({ tenantId: id, userId: uid, role: "owner" });
-        return tenant;
+        return created;
       });
+      // Post-insert, best-effort (§5.4): a LiteLLM key failure never blocks signup.
+      return await provisionTenantKeyBestEffort(tenant, options);
     } catch (error) {
       if (isUniqueViolation(error)) {
         lastError = error;

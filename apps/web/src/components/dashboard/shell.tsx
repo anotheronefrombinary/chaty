@@ -6,6 +6,7 @@ import { usePathname, useRouter } from "next/navigation";
 import type { Route } from "next";
 import {
   BookOpen,
+  Bot,
   CreditCard,
   FlaskConical,
   LayoutDashboard,
@@ -51,16 +52,25 @@ const NAV_ITEMS: NavItem[] = [
     icon: MessagesSquare,
   },
   { href: "/playground" as Route, label: "Playground", icon: FlaskConical },
+  { href: "/settings/agent" as Route, label: "Agent", icon: Bot },
   { href: "/billing" as Route, label: "Billing", icon: CreditCard },
   { href: "/settings" as Route, label: "Settings", icon: Settings },
 ];
 
 function SidebarNav() {
   const pathname = usePathname();
+  // Longest matching prefix wins, so /settings/agent highlights "Agent" alone
+  // and not also "Settings" (/settings is a prefix of it).
+  const activeHref = NAV_ITEMS.reduce<string | null>((best, { href }) => {
+    if (pathname === href || pathname.startsWith(`${href}/`)) {
+      if (best === null || href.length > best.length) return href;
+    }
+    return best;
+  }, null);
   return (
     <nav className="flex flex-1 flex-col gap-1 p-3">
       {NAV_ITEMS.map(({ href, label, icon: Icon }) => {
-        const active = pathname === href || pathname.startsWith(`${href}/`);
+        const active = href === activeHref;
         return (
           <Link
             key={href}

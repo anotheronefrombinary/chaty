@@ -1,0 +1,349 @@
+/**
+ * The public widget endpoints (SPEC §4 chat loop, §5 credits, §14.1 protection
+ * order, §14.4 handoff, §17.3 kill switch).
+ *
+ * These functions ARE the endpoints — the route files under app/v1/** are
+ * one-liners that call them. Each takes a Request and injectable deps (runAgent,
+ * Notifier, rate limiter, Turnstile verifier, env) so the abuse gate, the atomic
+ * reservation, and the refund path are unit-testable without a real model.
+ *
+ * §14.1 middleware ORDER on /v1/chat:
+ *   resolve tenant by public_key → agent_paused kill switch (§17.3) →
+ *   origin/allowed_domains (weak hint) → verifyAnonToken → rate-limit
+ *   (anonId 20/h → challenge; IP 60/h; tenant 2000/day) → resolve/own conversation
+ *   → ATOMIC credit reservation → runAgent → refund on model error.
+ */
+import { runAgent, ModelKeyMissingError, type RunAgentInput, type AgentRun } from "@chaty/agent";
+import {
+  renewAnonToken,
+  signAnonToken,
+  verifyAnonToken,
+  type Notifier,
+} from "@chaty/core";
+import { z } from "zod";
+import {
+  DAY_MS,
+  GENERIC_UNAVAILABLE,
+  HOUR_MS,
+  LIMITS,
+  OFFLINE_FALLBACK,
+} from "./constants";
+import { isBudgetExceeded } from "./budget";
+import { saveOfflineContact } from "./contact";
+import {
+  getRecentHistory,
+  resolveConversation,
+  saveAssistantMessage,
+  saveUserMessage,
+} from "./conversation";
+import { clientIp, jsonWithOutcome, withOutcomeHeader } from "./http";
+import {
+  createHandoffNotifier,
+  notifyLowCreditsThrottled,
+  resolveNotifier,
+} from "./notify";
+import { checkOrigin, readAllowedDomains } from "./origin";
+import { rateLimiter, type RateLimiter } from "./rate-limit";
+import { reserveCredit, refundCredit } from "./reservation";
+import { getTenantByPublicKey, type PublicTenant } from "./tenant";
+import { turnstileConfigured, verifyTurnstile } from "./turnstile";
+
+// ---------------------------------------------------------------------------
+// Dependency injection (defaults = the real wiring)
+// ---------------------------------------------------------------------------
+
+export interface WidgetDeps {
+  runAgent: (input: RunAgentInput) => Promise<AgentRun>;
+  notifier: Notifier;
+  rateLimiter: RateLimiter;
+  verifyTurnstile: typeof verifyTurnstile;
+  env: Record<string, string | undefined>;
+}
+
+function withDefaults(deps?: Partial<WidgetDeps>): WidgetDeps {
+  return {
+    runAgent: deps?.runAgent ?? runAgent,
+    notifier: deps?.notifier ?? resolveNotifier(),
+    rateLimiter: deps?.rateLimiter ?? rateLimiter,
+    verifyTurnstile: deps?.verifyTurnstile ?? verifyTurnstile,
+    env: deps?.env ?? process.env,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Request schemas (zod v4 — validated at the boundary, iron rule 5)
+// ---------------------------------------------------------------------------
+
+const publicKeyField = z.string().min(1).max(128);
+const anonTokenField = z.string().min(1).max(512);
+const optionalContact = z.string().trim().min(1).max(200).optional();
+
+const chatBodySchema = z.object({
+  publicKey: publicKeyField,
+  conversationId: z.string().min(1).max(64).optional(),
+  anonToken: anonTokenField,
+  message: z.string().trim().min(1).max(4000),
+  turnstileToken: z.string().min(1).max(4096).optional(),
+});
+
+const anonTokenBodySchema = z.object({
+  publicKey: publicKeyField,
+  /** Present → renewal (preserves anonId, no fresh Turnstile — §17.2). */
+  anonToken: z.string().min(1).max(512).optional(),
+  turnstileToken: z.string().min(1).max(4096).optional(),
+});
+
+const contactBodySchema = z.object({
+  publicKey: publicKeyField,
+  anonToken: anonTokenField,
+  conversationId: z.string().min(1).max(64).optional(),
+  reason: z.string().trim().min(1).max(500).optional(),
+  email: optionalContact,
+  phone: optionalContact,
+  message: z.string().trim().min(1).max(4000).optional(),
+});
+
+async function parseJson<T>(req: Request, schema: z.ZodType<T>): Promise<T | null> {
+  let raw: unknown;
+  try {
+    raw = await req.json();
+  } catch {
+    return null;
+  }
+  const parsed = schema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
+
+function numSetting(settings: Record<string, unknown>, key: string, fallback: number): number {
+  const raw = settings[key];
+  return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : fallback;
+}
+
+/** Structured ops-alert line (§5.4 / §14.7). Real routing to platform Telegram is a follow-up. */
+function alertOps(event: string, fields: Record<string, unknown>): void {
+  console.error(JSON.stringify({ level: "error", source: "chaty.ops", event, ...fields }));
+}
+
+// ---------------------------------------------------------------------------
+// POST /v1/chat
+// ---------------------------------------------------------------------------
+
+export async function handleChat(req: Request, depsInput?: Partial<WidgetDeps>): Promise<Response> {
+  const deps = withDefaults(depsInput);
+  const body = await parseJson(req, chatBodySchema);
+  if (!body) return jsonWithOutcome({ error: "bad_request" }, 400, "error");
+
+  // 1. resolve tenant by public_key (pre-tenant read, like the auth path).
+  const tenant = await getTenantByPublicKey(body.publicKey);
+  if (!tenant) return jsonWithOutcome({ error: "unknown_tenant" }, 401, "error");
+
+  // §17.3 kill switch — degrade to the contact form before spending anything.
+  if (tenant.agentPaused) {
+    return jsonWithOutcome({ fallback: OFFLINE_FALLBACK }, 200, "fallback");
+  }
+
+  // 2. origin / allowed_domains (weak hint; the token + caps are the real gate).
+  const allowedDomains = readAllowedDomains(tenant.settings);
+  const originOk = checkOrigin(
+    { origin: req.headers.get("origin"), referer: req.headers.get("referer") },
+    allowedDomains,
+  );
+  if (!originOk) return jsonWithOutcome({ error: "forbidden_origin" }, 403, "error");
+
+  // 3. verify the signed anon token (never a raw client id).
+  const claim = verifyAnonToken(tenant.id, body.anonToken);
+  if (!claim) return jsonWithOutcome({ error: "bad_token" }, 401, "error");
+  const anonId = claim.anonId;
+
+  // 4/5. rate limits: anonId 20/h (→ challenge), IP 60/h, tenant 2000/day.
+  const ip = clientIp(req.headers);
+  const ipLimit = numSetting(tenant.settings, "rate_limit_ip_per_hour", LIMITS.chatIpPerHour);
+  const tenantLimit = numSetting(tenant.settings, "rate_limit_tenant_per_day", LIMITS.chatTenantPerDay);
+
+  const anonHit = deps.rateLimiter.hit(`chat:anon:${tenant.id}:${anonId}`, LIMITS.chatAnonPerHour, HOUR_MS);
+  if (!anonHit.allowed) {
+    // §14.1 step 6: a fresh, verified Turnstile token lets this request through.
+    const solved = await deps.verifyTurnstile(body.turnstileToken, { remoteIp: ip, env: deps.env });
+    if (!(solved && !!body.turnstileToken)) {
+      return jsonWithOutcome({ challenge: true }, 429, "challenge");
+    }
+  }
+  const ipHit = deps.rateLimiter.hit(`chat:ip:${ip}`, ipLimit, HOUR_MS);
+  if (!ipHit.allowed) return jsonWithOutcome({ error: "rate_limited" }, 429, "rate_limited");
+  const tenantHit = deps.rateLimiter.hit(`chat:tenant:${tenant.id}`, tenantLimit, DAY_MS);
+  if (!tenantHit.allowed) return jsonWithOutcome({ error: "rate_limited" }, 429, "rate_limited");
+
+  // resolve/create the conversation bound to the token's anonId (403 on foreign).
+  const resolved = await resolveConversation(tenant.id, anonId, body.conversationId);
+  if (resolved.kind === "foreign") {
+    return jsonWithOutcome({ error: "forbidden_conversation" }, 403, "error");
+  }
+  const convo = resolved.conversation;
+
+  // status != 'ai' → human/handoff: queue to the inbox, no agent, no credit (§11.4).
+  if (convo.status !== "ai") {
+    await saveUserMessage(tenant.id, convo.id, body.message);
+    return jsonWithOutcome({ queued: true, conversationId: convo.id }, 200, "queued");
+  }
+
+  // ATOMIC reservation BEFORE the model call (§4/§5.3).
+  const replyId = crypto.randomUUID();
+  const reservation = await reserveCredit(tenant.id, replyId);
+  if (!reservation.reserved) {
+    await notifyLowCreditsThrottled(deps.notifier, deps.rateLimiter, tenant, "zero");
+    return jsonWithOutcome({ fallback: OFFLINE_FALLBACK, conversationId: convo.id }, 200, "fallback");
+  }
+  // Owner heads-up the moment the last credit is spent (§5.5), throttled 1/day.
+  if (reservation.balance === 0) {
+    await notifyLowCreditsThrottled(deps.notifier, deps.rateLimiter, tenant, "zero");
+  }
+
+  const handoffNotifier = createHandoffNotifier(deps.notifier, { env: deps.env });
+
+  let run: AgentRun;
+  try {
+    // History (prior turns) BEFORE saving the current message, then save it —
+    // all inside the try so ANY failure before a reply lands refunds the credit.
+    const history = await getRecentHistory(tenant.id, convo.id, 12);
+    await saveUserMessage(tenant.id, convo.id, body.message);
+    run = await deps.runAgent({
+      tenant: {
+        id: tenant.id,
+        name: tenant.name,
+        litellmKey: tenant.litellmKey,
+        settings: tenant.settings,
+      },
+      conversation: { id: convo.id },
+      history,
+      message: body.message,
+      mode: "widget",
+      notifier: handoffNotifier,
+    });
+  } catch (err) {
+    // No reply landed → compensate the reservation (§4/§5.3).
+    await refundCredit(tenant.id, replyId).catch((e) =>
+      alertOps("refund_failed", { tenantId: tenant.id, replyId, error: String(e) }),
+    );
+    // §5.4: a budget hit is an OPS event, NEVER the zero-balance fallback — the
+    // tenant has credits; the customer sees a generic "try again".
+    if (isBudgetExceeded(err)) {
+      alertOps("litellm_budget_exceeded", { tenantId: tenant.id, conversationId: convo.id });
+    } else if (err instanceof ModelKeyMissingError) {
+      alertOps("model_key_missing", { tenantId: tenant.id, modelId: err.modelId });
+    } else {
+      console.error("chat model error", { tenantId: tenant.id, conversationId: convo.id, err });
+    }
+    return jsonWithOutcome(
+      { error: "temporarily_unavailable", message: GENERIC_UNAVAILABLE, conversationId: convo.id },
+      503,
+      "error",
+    );
+  }
+
+  // Reply landed and was vetted (§16.4) → persist BEFORE streaming, so the charge
+  // stands even if the client disconnects mid-replay (consumeStream equivalent).
+  // Best-effort: the charge (the ledger ai_reply row) is already the billing
+  // source of truth, so a transcript-insert hiccup must not fail a vetted reply.
+  try {
+    await saveAssistantMessage(tenant.id, convo.id, {
+      replyId,
+      text: run.buffered.text,
+      toolCalls: run.debug.toolCalls,
+      inputTokens: run.usage.inputTokens,
+      outputTokens: run.usage.outputTokens,
+    });
+  } catch (e) {
+    alertOps("assistant_persist_failed", { tenantId: tenant.id, replyId, error: String(e) });
+  }
+
+  const streamRes = run.toUIMessageStreamResponse();
+  const out = withOutcomeHeader(streamRes, "served");
+  out.headers.set("X-Chaty-Conversation-Id", convo.id);
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// POST /v1/anon-token
+// ---------------------------------------------------------------------------
+
+export async function handleAnonToken(req: Request, depsInput?: Partial<WidgetDeps>): Promise<Response> {
+  const deps = withDefaults(depsInput);
+  const body = await parseJson(req, anonTokenBodySchema);
+  if (!body) return jsonWithOutcome({ error: "bad_request" }, 400, "error");
+
+  const tenant = await getTenantByPublicKey(body.publicKey);
+  if (!tenant) return jsonWithOutcome({ error: "unknown_tenant" }, 401, "error");
+
+  const ip = clientIp(req.headers);
+  const mintHit = deps.rateLimiter.hit(`mint:ip:${ip}`, LIMITS.mintIpPerHour, HOUR_MS);
+  if (!mintHit.allowed) return jsonWithOutcome({ error: "rate_limited" }, 429, "rate_limited");
+
+  // Renewal (§17.2): a token within its grace window re-mints the SAME anonId,
+  // no fresh Turnstile — so returning-customer identity/memory survives expiry.
+  if (body.anonToken) {
+    const renewed = renewAnonToken(tenant.id, body.anonToken);
+    if (renewed) return jsonWithOutcome({ anonToken: renewed.token }, 200, "served");
+    // otherwise fall through to a fresh, Turnstile-gated mint
+  }
+
+  // Fresh mint — Turnstile-gated server-side when TURNSTILE_SECRET_KEY is set.
+  if (turnstileConfigured(deps.env)) {
+    const ok = await deps.verifyTurnstile(body.turnstileToken, { remoteIp: ip, env: deps.env });
+    if (!ok) return jsonWithOutcome({ error: "turnstile_failed", challenge: true }, 403, "challenge");
+  }
+
+  const anonToken = signAnonToken(tenant.id);
+  return jsonWithOutcome({ anonToken }, 200, "served");
+}
+
+// ---------------------------------------------------------------------------
+// POST /v1/handoff/contact
+// ---------------------------------------------------------------------------
+
+export async function handleContact(req: Request, depsInput?: Partial<WidgetDeps>): Promise<Response> {
+  const deps = withDefaults(depsInput);
+  const body = await parseJson(req, contactBodySchema);
+  if (!body) return jsonWithOutcome({ error: "bad_request" }, 400, "error");
+
+  const tenant = await getTenantByPublicKey(body.publicKey);
+  if (!tenant) return jsonWithOutcome({ error: "unknown_tenant" }, 401, "error");
+
+  const claim = verifyAnonToken(tenant.id, body.anonToken);
+  if (!claim) return jsonWithOutcome({ error: "bad_token" }, 401, "error");
+  const anonId = claim.anonId;
+
+  const ip = clientIp(req.headers);
+  const hit = deps.rateLimiter.hit(`contact:anon:${tenant.id}:${anonId}`, LIMITS.contactAnonPerHour, HOUR_MS);
+  if (!hit.allowed) return jsonWithOutcome({ error: "rate_limited" }, 429, "rate_limited");
+
+  if (!body.email && !body.phone) {
+    return jsonWithOutcome({ error: "contact_required" }, 400, "error");
+  }
+
+  const resolved = await resolveConversation(tenant.id, anonId, body.conversationId);
+  if (resolved.kind === "foreign") {
+    return jsonWithOutcome({ error: "forbidden_conversation" }, 403, "error");
+  }
+  const conversationId = resolved.conversation.id;
+  const reason = body.reason ?? "offline_contact";
+
+  await saveOfflineContact(tenant.id, anonId, {
+    conversationId,
+    reason,
+    email: body.email,
+    phone: body.phone,
+    message: body.message,
+  });
+
+  // Owner alert with the §14.4 last-lines + deep link (best-effort).
+  const handoffNotifier = createHandoffNotifier(deps.notifier, { env: deps.env });
+  await handoffNotifier.notify({
+    tenantId: tenant.id,
+    conversationId,
+    reason,
+    ...(body.email ? { contactEmail: body.email } : {}),
+    ...(body.phone ? { contactPhone: body.phone } : {}),
+  });
+
+  return jsonWithOutcome({ ok: true, conversationId }, 200, "served");
+}

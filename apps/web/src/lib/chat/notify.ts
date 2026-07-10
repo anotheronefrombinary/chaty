@@ -1,0 +1,88 @@
+/**
+ * Wiring between the agent's handoff port and the @chaty/core Notifier (SPEC
+ * §14.4, §5.5).
+ *
+ * The agent's request_human_handoff tool calls a HandoffNotifier.notify(notice)
+ * with only { tenantId, conversationId, reason, contact? }. §14.4 wants the
+ * owner alert to carry the customer's last three lines plus a deep link into the
+ * admin conversation — enrichment that needs a DB read and the app's base URL,
+ * both of which live here, not in the agent. So this adapter fetches the lines,
+ * builds the link, and forwards a full HandoffAlert to the injected Notifier.
+ *
+ * Everything here is best-effort: a notification failure must never break a
+ * customer reply (the tool already try/catches; this is defense in depth).
+ */
+import type { HandoffNotifier } from "@chaty/agent";
+import {
+  LoggingNotifier,
+  type LowCreditsAlert,
+  type Notifier,
+} from "@chaty/core";
+import type { RateLimiter } from "./rate-limit";
+import { DAY_MS } from "./constants";
+import { getLastLines } from "./conversation";
+import type { PublicTenant } from "./tenant";
+
+/** Admin base URL for §14.4 deep links. */
+export function adminBaseUrl(env: Record<string, string | undefined> = process.env): string {
+  const raw = env.ADMIN_BASE_URL ?? env.BETTER_AUTH_URL ?? "http://localhost:3000";
+  return raw.replace(/\/+$/, "");
+}
+
+/** The default owner Notifier until the §17.4 email provider lands. */
+export function resolveNotifier(): Notifier {
+  return new LoggingNotifier();
+}
+
+/**
+ * Adapt a core Notifier to the agent's HandoffNotifier port, enriching each
+ * handoff with the §14.4 last-three-lines + admin deep link.
+ */
+export function createHandoffNotifier(
+  core: Notifier,
+  opts: { env?: Record<string, string | undefined> } = {},
+): HandoffNotifier {
+  const base = adminBaseUrl(opts.env);
+  return {
+    async notify(notice) {
+      try {
+        const lastLines = await getLastLines(notice.tenantId, notice.conversationId, 3);
+        await core.handoff({
+          tenantId: notice.tenantId,
+          conversationId: notice.conversationId,
+          reason: notice.reason,
+          ...(notice.contactEmail ? { contactEmail: notice.contactEmail } : {}),
+          ...(notice.contactPhone ? { contactPhone: notice.contactPhone } : {}),
+          lastLines,
+          deepLink: `${base}/conversations/${notice.conversationId}`,
+        });
+      } catch {
+        /* best-effort: never break the reply on a notify failure */
+      }
+    },
+  };
+}
+
+/**
+ * Fire the §5.5 low-credit owner alert, throttled to at most one per day per
+ * tenant via the rate-limit store. Best-effort.
+ */
+export async function notifyLowCreditsThrottled(
+  core: Notifier,
+  rateLimiter: RateLimiter,
+  tenant: Pick<PublicTenant, "id" | "name" | "creditBalance">,
+  kind: LowCreditsAlert["kind"] = "zero",
+): Promise<void> {
+  const { allowed } = rateLimiter.hit(`lowcredits:${tenant.id}`, 1, DAY_MS);
+  if (!allowed) return; // already alerted today
+  try {
+    await core.lowCredits({
+      tenantId: tenant.id,
+      tenantName: tenant.name,
+      creditBalance: tenant.creditBalance,
+      kind,
+    });
+  } catch {
+    /* best-effort */
+  }
+}

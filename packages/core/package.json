@@ -12,6 +12,10 @@
     "./embeddings": "./src/embeddings/index.ts",
     "./ingest": "./src/ingest/index.ts",
     "./knowledge": "./src/knowledge/index.ts",
+    "./documents": "./src/documents/index.ts",
+    "./facts": "./src/facts/index.ts",
+    "./anon-token": "./src/anon-token/index.ts",
+    "./notify": "./src/notify/index.ts",
     "./queue": "./src/queue.ts"
   },
   "scripts": {

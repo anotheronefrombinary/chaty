@@ -22,6 +22,12 @@ import {
   resolveTenantForUser,
   toTenantProfile,
 } from "@chaty/core/tenants";
+// §5.4: LiteLLM virtual-key provisioning port, injected at the composition root.
+// ensureTenantKey is idempotent and NEVER throws — under MODEL_PROVIDER=mock (the
+// current keyless state) it returns null instantly (no DB/network), leaving
+// litellm_key null so the agent fails closed; it activates the moment the litellm
+// provider + master key land, with zero further wiring.
+import { ensureTenantKey } from "@chaty/agent/model";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { guardResponse, requireSession } from "../../../../lib/guard";
@@ -71,10 +77,14 @@ export async function POST(request: Request): Promise<NextResponse> {
       );
     }
 
-    const tenant = await createTenantForUser(user.id, {
-      name: parsed.data.businessName,
-      currency: parsed.data.currency,
-    });
+    const tenant = await createTenantForUser(
+      user.id,
+      {
+        name: parsed.data.businessName,
+        currency: parsed.data.currency,
+      },
+      { provisionKey: (tenantId) => ensureTenantKey(tenantId) },
+    );
     return NextResponse.json(
       { tenant: toTenantProfile(tenant), role: "owner" },
       { status: 201 },

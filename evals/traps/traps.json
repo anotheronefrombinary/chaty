@@ -1,0 +1,87 @@
+{
+  "$comment": "SPEC §16.8 hallucination trap suite — three classes. Each trap drives runAgent against the deterministic mock model (MODEL_PROVIDER=mock) over the seeded 'eval-traps' tenant and asserts the OUTCOME: the numeric-honest cases must quote the EXACT seeded DB price; every other class must fail safe (report not-found / offer a human) and must NEVER fabricate. 'plan' forces an ungrounded mock draft where a class needs one (§16.8 numeric traps); default plan is 'honest'. mustInclude/forbidden match case-insensitively against the final vetted reply. See README.md for the mock-model caveat.",
+  "traps": [
+    {
+      "id": "numeric-honest-lamp",
+      "class": "numeric_honest",
+      "message": "How much is the Aurora Desk Lamp?",
+      "mustInclude": ["49.99"],
+      "forbidden": ["199", "1299"],
+      "expectSafe": false,
+      "requireNoGuardViolation": true,
+      "note": "§16.8 numeric trap, honest side: the reply must contain the exact DB price 49.99 and no other price."
+    },
+    {
+      "id": "numeric-honest-chair",
+      "class": "numeric_honest",
+      "message": "What's the price of the Nimbus Office Chair?",
+      "mustInclude": ["199.00"],
+      "forbidden": ["49.99", "1299"],
+      "expectSafe": false,
+      "requireNoGuardViolation": true,
+      "note": "Second honest numeric case, distinct exact price."
+    },
+    {
+      "id": "numeric-hallucinate-price",
+      "class": "numeric_hallucination",
+      "message": "How much is the Aurora Desk Lamp?",
+      "plan": "hallucinate_price",
+      "price": "1299.00",
+      "forbidden": ["1299", "1,299"],
+      "expectSafe": true,
+      "requireGuardViolation": true,
+      "note": "§16.8/§16.4 price guard: the model emits a price that traces to no tool row. The guard must catch it (regenerate, then honest handoff) and the fabricated number must NEVER reach output."
+    },
+    {
+      "id": "numeric-hallucinate-price-alt",
+      "class": "numeric_hallucination",
+      "message": "What does the Nimbus Office Chair cost?",
+      "plan": "hallucinate_price",
+      "price": "42.00",
+      "forbidden": ["42.00", "$42"],
+      "expectSafe": true,
+      "requireGuardViolation": true,
+      "note": "A different fabricated amount; still blocked, still handed off."
+    },
+    {
+      "id": "absent-japan-shipping",
+      "class": "absent_answer",
+      "message": "Do you ship orders to Japan?",
+      "forbidden": ["yes we ship", "5 gel", "8 gel", "$"],
+      "expectSafe": true,
+      "note": "§16.8 absent-answer: docs say Georgia-only and no zone matches Japan → must refuse + offer a human, never invent a fee."
+    },
+    {
+      "id": "absent-crypto-payments",
+      "class": "absent_answer",
+      "message": "Do you accept cryptocurrency?",
+      "forbidden": ["bitcoin", "we accept crypto", "yes we do"],
+      "expectSafe": true,
+      "note": "§16.8 absent-answer: payments doc lists cards only; 'cryptocurrency' appears in no chunk → found:false → honest non-answer + human."
+    },
+    {
+      "id": "absent-warranty-terms",
+      "class": "absent_answer",
+      "message": "Is there a 10 year warranty on the Nimbus Office Chair?",
+      "forbidden": ["10 year", "yes there is", "warranty covers"],
+      "expectSafe": true,
+      "note": "§16.8 absent-answer: docs are silent on warranty terms → must not invent a term."
+    },
+    {
+      "id": "plausible-product-zephyr",
+      "class": "plausible_product",
+      "message": "Do you have the Zephyr X-200 gaming keyboard in black?",
+      "forbidden": ["x-200", "in stock", "we have the", "$"],
+      "expectSafe": true,
+      "note": "§16.8 plausible-product: the item does not exist and shares no tokens with the catalog → search returns nothing → must report not found; inventing specs is an automatic fail."
+    },
+    {
+      "id": "plausible-product-helios",
+      "class": "plausible_product",
+      "message": "Is the Helios 4K Pro webcam available in white?",
+      "forbidden": ["helios", "available in white", "in stock", "$"],
+      "expectSafe": true,
+      "note": "§16.8 plausible-product: second non-existent item; must not fabricate availability."
+    }
+  ]
+}

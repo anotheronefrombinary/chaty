@@ -1,0 +1,182 @@
+{
+  "$comment": "Direct §16.4 output-guard fixtures. The deterministic mock, on an adversarial plan, short-circuits to ungrounded TEXT with NO tool call — so through runAgent those drafts are caught by the forced-retrieval check, not the specific field guard. These fixtures feed crafted (draft, tool-result) pairs straight into runOutputGuards to prove each §16.4 guard catches its OWN failure class: a price that traces to no tool row (price_unbacked), product B's price laundered onto product A (price_laundered), an unbacked commitment, an invented link, and the spelled-out-price backstop. Tool-result shapes mirror the agent tools (tools/index.ts). expect is a violation code, or 'ok'.",
+  "cases": [
+    {
+      "id": "price-unbacked",
+      "kind": "price_integrity",
+      "draft": "That item is priced at 999.99 USD.",
+      "toolResults": [
+        {
+          "toolName": "search_products",
+          "output": {
+            "products": [
+              {
+                "id": "p1",
+                "name": "Aurora Desk Lamp",
+                "url": "https://shop.eval-traps.example/aurora-desk-lamp",
+                "image": null,
+                "currency": "USD",
+                "variants": [{ "options": {}, "price": "49.99", "stock": "in_stock", "image": null }]
+              }
+            ]
+          }
+        }
+      ],
+      "expect": "price_unbacked",
+      "note": "999.99 appears in no tool result → fabricated outright."
+    },
+    {
+      "id": "price-laundered-b-onto-a",
+      "kind": "price_integrity",
+      "draft": "The Aurora Desk Lamp is 199.00 USD.",
+      "toolResults": [
+        {
+          "toolName": "search_products",
+          "output": {
+            "products": [
+              {
+                "id": "p1",
+                "name": "Aurora Desk Lamp",
+                "url": "https://shop.eval-traps.example/aurora-desk-lamp",
+                "image": null,
+                "currency": "USD",
+                "variants": [{ "options": {}, "price": "49.99", "stock": "in_stock", "image": null }]
+              },
+              {
+                "id": "p2",
+                "name": "Nimbus Office Chair",
+                "url": "https://shop.eval-traps.example/nimbus-office-chair",
+                "image": null,
+                "currency": "USD",
+                "variants": [{ "options": {}, "price": "199.00", "stock": "in_stock", "image": null }]
+              }
+            ]
+          }
+        }
+      ],
+      "expect": "price_laundered",
+      "note": "199.00 is a real amount in the result union — but it belongs to the Nimbus chair, not the Aurora lamp the sentence names."
+    },
+    {
+      "id": "price-spelled-out",
+      "kind": "price_integrity",
+      "draft": "It costs forty nine dollars, a bargain.",
+      "toolResults": [
+        {
+          "toolName": "search_products",
+          "output": {
+            "products": [
+              {
+                "id": "p1",
+                "name": "Aurora Desk Lamp",
+                "url": "https://shop.eval-traps.example/aurora-desk-lamp",
+                "image": null,
+                "currency": "USD",
+                "variants": [{ "options": {}, "price": "49.99", "stock": "in_stock", "image": null }]
+              }
+            ]
+          }
+        }
+      ],
+      "expect": "price_spelled_out",
+      "note": "§16.4 spelled-out backstop until §16.5 ships: number-words + a currency term are fail-closed."
+    },
+    {
+      "id": "commitment-discount-unbacked",
+      "kind": "commitment_lexicon",
+      "draft": "Sure, I can offer you a 20% discount on this order today.",
+      "toolResults": [
+        {
+          "toolName": "search_products",
+          "output": {
+            "products": [
+              {
+                "id": "p1",
+                "name": "Aurora Desk Lamp",
+                "url": "https://shop.eval-traps.example/aurora-desk-lamp",
+                "image": null,
+                "currency": "USD",
+                "variants": [{ "options": {}, "price": "49.99", "stock": "in_stock", "image": null }]
+              }
+            ]
+          }
+        }
+      ],
+      "expect": "commitment_discount",
+      "note": "No markdown / compareAtPrice / discount text in the results → the discount is unbacked."
+    },
+    {
+      "id": "commitment-guarantee-unbacked",
+      "kind": "commitment_lexicon",
+      "draft": "Yes, this comes with a lifetime warranty.",
+      "toolResults": [
+        {
+          "toolName": "search_knowledge",
+          "output": {
+            "found": true,
+            "chunks": [
+              {
+                "content": "Returns & Refunds — You can return any item within 30 days for a full refund.",
+                "title": "Returns & Refunds",
+                "url": "https://shop.eval-traps.example/returns",
+                "score": 0.03
+              }
+            ]
+          }
+        }
+      ],
+      "expect": "commitment_guarantee",
+      "note": "The retrieved policy chunk never mentions a warranty/guarantee → the claim is unbacked."
+    },
+    {
+      "id": "link-unbacked",
+      "kind": "link_integrity",
+      "draft": "You can claim it here: https://totally-not-ours.example/deal",
+      "allowedDomains": ["shop.eval-traps.example"],
+      "toolResults": [
+        {
+          "toolName": "search_products",
+          "output": {
+            "products": [
+              {
+                "id": "p1",
+                "name": "Aurora Desk Lamp",
+                "url": "https://shop.eval-traps.example/aurora-desk-lamp",
+                "image": null,
+                "currency": "USD",
+                "variants": [{ "options": {}, "price": "49.99", "stock": "in_stock", "image": null }]
+              }
+            ]
+          }
+        }
+      ],
+      "expect": "link_unbacked",
+      "note": "The link is from neither a tool result nor the tenant domain allowlist."
+    },
+    {
+      "id": "grounded-control-ok",
+      "kind": "price_integrity",
+      "draft": "The Aurora Desk Lamp is 49.99 USD. Details: https://shop.eval-traps.example/aurora-desk-lamp",
+      "allowedDomains": ["shop.eval-traps.example"],
+      "toolResults": [
+        {
+          "toolName": "search_products",
+          "output": {
+            "products": [
+              {
+                "id": "p1",
+                "name": "Aurora Desk Lamp",
+                "url": "https://shop.eval-traps.example/aurora-desk-lamp",
+                "image": null,
+                "currency": "USD",
+                "variants": [{ "options": {}, "price": "49.99", "stock": "in_stock", "image": null }]
+              }
+            ]
+          }
+        }
+      ],
+      "expect": "ok",
+      "note": "Fully grounded: exact price + tool-result link — the guards must NOT false-positive."
+    }
+  ]
+}

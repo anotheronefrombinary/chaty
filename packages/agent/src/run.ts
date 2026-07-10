@@ -1,0 +1,541 @@
+/**
+ * runAgent — the §4 chat loop, transport-agnostic (the §14.2 "agent core" that
+ * widget / playground / channels wrap). It owns ONLY the model/tool/guard loop;
+ * credit reservation, anon-token, origin checks, HTTP, and persistence are the
+ * handler's, not this function's.
+ *
+ * Per turn (SPEC §4 / §16):
+ *   (a) ONE cheap classify+rewrite pre-call → { smalltalk, searchQuery } (the
+ *       §16.2 latency discipline; deterministic under the mock provider).
+ *   (b) render the layered system prompt (constitution + tenant block).
+ *   (c) FACTUAL: streamText with the §4 tools, stepCountIs(4), temperature 0.3,
+ *       forced retrieval on the first step (toolChoice 'required', §16.2).
+ *   (d) buffer the full draft server-side, run the §16.4 output guards; on a
+ *       violation regenerate ONCE with the violation named, else fall back to
+ *       the honest "let me connect you" + handoff offer.
+ *   (e) SMALLTALK: a short reply with NO tools (retrieval structurally skipped),
+ *       buffered-and-scanned behind the §4 tripwire; a tripped draft (digit /
+ *       currency) reroutes through the guarded factual path.
+ *
+ * Groundedness (§16.1): the model's context holds ZERO business facts except the
+ * current turn's tool results. Buffering makes the §16.4 guards physically real —
+ * no unguarded token reaches the customer on a factual turn.
+ *
+ * Note on streaming: both paths buffer server-side and rebuild a vetted UI-message
+ * Response from the final text (+ tool-result data parts for product cards). This
+ * is strictly fail-closed — a misclassified/laundering draft is caught BEFORE any
+ * byte is sent. Token-level live streaming for smalltalk (with a typing indicator
+ * masking the buffer) is a transport-layer enhancement the handler can add later.
+ */
+import {
+  createUIMessageStream,
+  createUIMessageStreamResponse,
+  generateText,
+  stepCountIs,
+  streamText,
+  type LanguageModelUsage,
+  type ModelMessage,
+  type ToolSet,
+  type UIMessage,
+} from "ai";
+import type { SharedV2ProviderOptions } from "@ai-sdk/provider";
+import { getModelProvider, type ModelHandle } from "./model/index";
+import { computeToolDesc, renderSystemPrompt } from "./prompt/index";
+import { makeTools, type HandoffNotifier } from "./tools/index";
+import {
+  runOutputGuards,
+  smalltalkTripped,
+  type GuardResult,
+  type ToolResultForGuard,
+} from "./guards/index";
+
+const MAX_STEPS = 4;
+const TEMPERATURE = 0.3;
+
+/** The honest fallback when guards reject a factual draft twice (§16.4). */
+const HANDOFF_FALLBACK =
+  "I'm not sure I have the exact details for that — let me connect you with the team so they can give you accurate information. Could you share your email or phone so they can reach you?";
+
+// ---------------------------------------------------------------------------
+// Public contract — the /v1/chat handler and the playground code against this.
+// ---------------------------------------------------------------------------
+
+export interface AgentTenantView {
+  id: string;
+  name: string;
+  /** tenant.litellm_key — required for the litellm provider on WIDGET traffic; null fails closed. */
+  litellmKey?: string | null;
+  /** tenant.settings — `model` (allowlisted override), `about`, `tone`, `allowed_domains` are read. */
+  settings?: Record<string, unknown> | null;
+}
+
+export interface AgentConversationView {
+  id: string;
+}
+
+export interface AgentHistoryMessage {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export type AgentMode = "widget" | "playground";
+
+export interface RunAgentInput {
+  tenant: AgentTenantView;
+  conversation: AgentConversationView;
+  history: readonly AgentHistoryMessage[];
+  message: string;
+  mode: AgentMode;
+  /** Injected handoff notifier (email/Telegram). Default no-op. */
+  notifier?: HandoffNotifier;
+  /** Precomputed TENANT_TOOL_DESC (sync-time cache). Computed on demand if omitted. */
+  toolDesc?: string;
+  /** Configured business-fact keys, for the prompt availability note (§16.1). */
+  businessFactKeys?: readonly string[];
+  /** DI seam (tests): use this tool set instead of makeTools — skips DB. */
+  toolset?: ToolSet;
+  /** Passed to every model call (e.g. { chatyMock: { plan } } for the trap suite). */
+  providerOptions?: SharedV2ProviderOptions;
+  /** Env override (tests); defaults to process.env. */
+  env?: Record<string, string | undefined>;
+}
+
+export interface AgentUsage {
+  inputTokens: number | undefined;
+  outputTokens: number | undefined;
+  totalTokens: number | undefined;
+}
+
+export interface GuardViolationRecord {
+  violation: string;
+  detail: string;
+}
+
+export interface AgentRunDebug {
+  /** The §7.2 stage-1 rewrite the run loop computed and fed to search_knowledge. */
+  rewrittenQuery: string;
+  smalltalk: boolean;
+  model: { provider: string; modelId: string };
+  toolCalls: Array<{ toolName: string; input: unknown }>;
+  toolResults: Array<{ toolName: string; output: unknown }>;
+  retrievedChunks: Array<{ content: string; title: string | null; url: string | null; score: number }>;
+  usage: AgentUsage;
+  /** Present on factual turns: whether guards fired, whether a regeneration ran, and what. */
+  guard?: { violated: boolean; regenerated: boolean; violations: GuardViolationRecord[] };
+}
+
+export interface AgentRun {
+  mode: AgentMode;
+  smalltalk: boolean;
+  /** True when the reply is the honest handoff fallback (guard-failure). */
+  handoff: boolean;
+  /** The vetted final text + the tool results it was grounded on (both paths buffer). */
+  buffered: { text: string; toolResults: Array<{ toolName: string; output: unknown }> };
+  usage: AgentUsage;
+  debug: AgentRunDebug;
+  /** Build a FRESH streaming UI-message Response of the vetted text + tool-result data parts. */
+  toUIMessageStreamResponse(): Response;
+}
+
+// ---------------------------------------------------------------------------
+// Internals
+// ---------------------------------------------------------------------------
+
+interface DraftResult {
+  text: string;
+  toolResults: ToolResultForGuard[];
+  toolCalls: Array<{ toolName: string; input: unknown }>;
+  usage: LanguageModelUsage;
+}
+
+const GREETING_RE =
+  /^\s*(hi+|hey+|hello+|yo|hiya|good (morning|afternoon|evening)|thanks( a lot| so much)?|thank you|thanx|thx|ty|cheers|great|awesome|nice|perfect|okay|ok|cool|bye|goodbye|see you|how are you|how's it going)\b[\s!.,?'’]*$/i;
+
+const HONEST_NONANSWER_RE =
+  /\b(not sure|couldn'?t find|could not find|don'?t have that|do not have that|connect you|team member|reach out to (the|our) team|i can'?t answer|i cannot answer|offer (you )?a human)\b/i;
+
+function readStringSetting(settings: Record<string, unknown> | null | undefined, key: string): string | undefined {
+  if (!settings) return undefined;
+  const raw = settings[key];
+  return typeof raw === "string" && raw.trim() !== "" ? raw.trim() : undefined;
+}
+
+/** Tenant domain allowlist for the §16.4 link guard. settings.allowed_domains: string[] or CSV string. */
+function readAllowedDomains(settings: Record<string, unknown> | null | undefined): string[] {
+  if (!settings) return [];
+  const raw = settings["allowed_domains"];
+  if (Array.isArray(raw)) return raw.filter((d): d is string => typeof d === "string");
+  if (typeof raw === "string") return raw.split(",").map((d) => d.trim()).filter((d) => d !== "");
+  return [];
+}
+
+function usageView(usage: LanguageModelUsage): AgentUsage {
+  return {
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    totalTokens: usage.totalTokens,
+  };
+}
+
+function buildMessages(history: readonly AgentHistoryMessage[], message: string): ModelMessage[] {
+  const messages: ModelMessage[] = history.map((m): ModelMessage =>
+    m.role === "assistant"
+      ? { role: "assistant", content: m.content }
+      : { role: "user", content: m.content },
+  );
+  messages.push({ role: "user", content: message });
+  return messages;
+}
+
+/** Heuristic classify+rewrite — deterministic, no model call (mock provider / fallback). */
+function heuristicClassify(message: string): { smalltalk: boolean; searchQuery: string } {
+  const msg = message.trim();
+  const smalltalk = msg !== "" && GREETING_RE.test(msg) && !/\d/.test(msg);
+  return { smalltalk, searchQuery: msg };
+}
+
+const CLASSIFY_SYSTEM =
+  "You are a routing pre-processor for a customer-support assistant. Classify the " +
+  "customer's latest message and rewrite it as a retrieval query. Respond with ONLY a " +
+  'compact JSON object and no prose: {"smalltalk": boolean, "searchQuery": string}. ' +
+  "smalltalk=true ONLY for greetings, thanks, and chit-chat that need no business facts; " +
+  "smalltalk=false for anything about products, prices, stock, policies, delivery, hours, " +
+  "or the company. searchQuery: a concise query capturing the intent, in the customer's " +
+  "language and the documents' language when they differ (echo the message for smalltalk).";
+
+/**
+ * The §4 classifyAndRewrite pre-call. Under the mock provider it is a deterministic
+ * heuristic (no model call); under litellm it is ONE cheap generateText returning
+ * { smalltalk, searchQuery } as JSON, with the heuristic as a parse-failure fallback.
+ */
+async function classifyAndRewrite(
+  handle: ModelHandle,
+  providerName: string,
+  message: string,
+  providerOptions: SharedV2ProviderOptions | undefined,
+): Promise<{ smalltalk: boolean; searchQuery: string }> {
+  const fallback = heuristicClassify(message);
+  if (providerName === "mock") return fallback;
+  try {
+    const { text } = await generateText({
+      model: handle.model,
+      system: CLASSIFY_SYSTEM,
+      messages: [{ role: "user", content: message }],
+      temperature: 0,
+      ...(providerOptions ? { providerOptions } : {}),
+    });
+    const cleaned = text.trim().replace(/^```(?:json)?/i, "").replace(/```$/, "").trim();
+    const parsed: unknown = JSON.parse(cleaned);
+    if (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      typeof (parsed as Record<string, unknown>)["smalltalk"] === "boolean"
+    ) {
+      const obj = parsed as { smalltalk: boolean; searchQuery?: unknown };
+      const searchQuery =
+        typeof obj.searchQuery === "string" && obj.searchQuery.trim() !== ""
+          ? obj.searchQuery.trim()
+          : fallback.searchQuery;
+      return { smalltalk: obj.smalltalk, searchQuery };
+    }
+  } catch {
+    /* fall through to the heuristic */
+  }
+  return fallback;
+}
+
+function mapDraft(result: {
+  text: PromiseLike<string>;
+  toolResults: PromiseLike<ReadonlyArray<{ toolName: string; output: unknown }>>;
+  toolCalls: PromiseLike<ReadonlyArray<{ toolName: string; input: unknown }>>;
+  totalUsage: PromiseLike<LanguageModelUsage>;
+}): Promise<DraftResult> {
+  return Promise.all([result.text, result.toolResults, result.toolCalls, result.totalUsage]).then(
+    ([text, toolResults, toolCalls, usage]) => ({
+      text: text.trim(),
+      toolResults: toolResults.map((r) => ({ toolName: r.toolName, output: r.output })),
+      toolCalls: toolCalls.map((c) => ({ toolName: c.toolName, input: c.input })),
+      usage,
+    }),
+  );
+}
+
+/** FACTUAL generation: forced retrieval on step 0, tools, buffered fully. */
+async function generateFactual(
+  handle: ModelHandle,
+  system: string,
+  messages: ModelMessage[],
+  toolset: ToolSet,
+  providerOptions: SharedV2ProviderOptions | undefined,
+  correction?: string,
+): Promise<DraftResult> {
+  const result = streamText({
+    model: handle.model,
+    system: correction ? `${system}\n\n[Safety correction]\n${correction}` : system,
+    messages,
+    tools: toolset,
+    stopWhen: stepCountIs(MAX_STEPS),
+    temperature: TEMPERATURE,
+    // §16.2 forced retrieval: require a tool call on the first step of a factual
+    // turn. Tool-argument decoding is structured (the zod inputSchema) — §16.7.
+    prepareStep: ({ stepNumber }) =>
+      stepNumber === 0 ? { toolChoice: "required" as const } : {},
+    ...(providerOptions ? { providerOptions } : {}),
+  });
+  await result.consumeStream();
+  return mapDraft(result);
+}
+
+/** SMALLTALK generation: NO tools (retrieval structurally skipped), buffered. */
+async function generateSmalltalk(
+  handle: ModelHandle,
+  system: string,
+  messages: ModelMessage[],
+  providerOptions: SharedV2ProviderOptions | undefined,
+): Promise<DraftResult> {
+  const result = streamText({
+    model: handle.model,
+    system,
+    messages,
+    temperature: TEMPERATURE,
+    ...(providerOptions ? { providerOptions } : {}),
+  });
+  await result.consumeStream();
+  return mapDraft(result);
+}
+
+/** The factual guard battery: §16.2 forced-retrieval check + the §16.4 output guards. */
+function factualBattery(draft: DraftResult, allowedDomains: string[]): GuardResult {
+  if (
+    draft.toolCalls.length === 0 &&
+    !HONEST_NONANSWER_RE.test(draft.text) &&
+    !draft.text.trimEnd().endsWith("?")
+  ) {
+    return {
+      ok: false,
+      violation: "no_retrieval",
+      detail: "a factual turn produced an assertion with no tool call (forced retrieval, §16.2)",
+    };
+  }
+  return runOutputGuards(draft.text, { toolResults: draft.toolResults, allowedDomains });
+}
+
+function retrievedChunksFrom(
+  toolResults: ReadonlyArray<{ toolName: string; output: unknown }>,
+): AgentRunDebug["retrievedChunks"] {
+  const out: AgentRunDebug["retrievedChunks"] = [];
+  for (const tr of toolResults) {
+    if (tr.toolName !== "search_knowledge") continue;
+    const o = tr.output;
+    if (o !== null && typeof o === "object" && Array.isArray((o as { chunks?: unknown }).chunks)) {
+      for (const c of (o as { chunks: unknown[] }).chunks) {
+        if (c === null || typeof c !== "object") continue;
+        const chunk = c as Record<string, unknown>;
+        out.push({
+          content: typeof chunk["content"] === "string" ? chunk["content"] : "",
+          title: typeof chunk["title"] === "string" ? chunk["title"] : null,
+          url: typeof chunk["url"] === "string" ? chunk["url"] : null,
+          score: typeof chunk["score"] === "number" ? chunk["score"] : 0,
+        });
+      }
+    }
+  }
+  return out;
+}
+
+/** Data-part carrying a structured tool result, so the widget builds cards without parsing prose. */
+type ChatyUIMessage = UIMessage<never, { toolResult: { toolName: string; output: unknown } }>;
+
+function buildUiResponse(text: string, toolResults: ReadonlyArray<{ toolName: string; output: unknown }>): Response {
+  const stream = createUIMessageStream<ChatyUIMessage>({
+    execute({ writer }) {
+      const id = "assistant-reply";
+      writer.write({ type: "text-start", id });
+      writer.write({ type: "text-delta", id, delta: text });
+      writer.write({ type: "text-end", id });
+      for (const tr of toolResults) {
+        writer.write({
+          type: "data-toolResult",
+          data: { toolName: tr.toolName, output: tr.output },
+        });
+      }
+    },
+  });
+  return createUIMessageStreamResponse({ stream });
+}
+
+interface BuildRunArgs {
+  mode: AgentMode;
+  smalltalk: boolean;
+  handoff: boolean;
+  text: string;
+  toolResults: Array<{ toolName: string; output: unknown }>;
+  usage: LanguageModelUsage;
+  debug: AgentRunDebug;
+}
+
+function buildRun(args: BuildRunArgs): AgentRun {
+  return {
+    mode: args.mode,
+    smalltalk: args.smalltalk,
+    handoff: args.handoff,
+    buffered: { text: args.text, toolResults: args.toolResults },
+    usage: usageView(args.usage),
+    debug: args.debug,
+    toUIMessageStreamResponse: () => buildUiResponse(args.text, args.toolResults),
+  };
+}
+
+async function resolveToolDesc(input: RunAgentInput): Promise<string | undefined> {
+  if (input.toolDesc !== undefined) return input.toolDesc;
+  if (input.toolset !== undefined) return undefined; // DI: caller owns descriptions
+  try {
+    return await computeToolDesc(input.tenant.id);
+  } catch {
+    return undefined;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// runAgent
+// ---------------------------------------------------------------------------
+
+export async function runAgent(input: RunAgentInput): Promise<AgentRun> {
+  const env = input.env ?? process.env;
+  const mp = getModelProvider(env);
+  const modelId = readStringSetting(input.tenant.settings, "model");
+
+  // Key routing (§5.4): WIDGET traffic rides the tenant key (null fails closed);
+  // PLAYGROUND rides the internal/master key (§14.2).
+  const handle: ModelHandle =
+    input.mode === "playground"
+      ? mp.internalModel(modelId)
+      : mp.resolveModel({ tenantModel: modelId ?? null, litellmKey: input.tenant.litellmKey ?? null });
+
+  // (a) classify + rewrite (one cheap pre-call).
+  const { smalltalk: classifiedSmalltalk, searchQuery } = await classifyAndRewrite(
+    handle,
+    mp.name,
+    input.message,
+    input.providerOptions,
+  );
+
+  // (b) layered system prompt.
+  const toolDesc = await resolveToolDesc(input);
+  const rendered = renderSystemPrompt(
+    { name: input.tenant.name, settings: input.tenant.settings ?? null },
+    {
+      ...(toolDesc ? { toolDesc } : {}),
+      ...(input.businessFactKeys ? { businessFactKeys: input.businessFactKeys } : {}),
+    },
+  );
+  const messages = buildMessages(input.history, input.message);
+  const allowedDomains = readAllowedDomains(input.tenant.settings);
+  const modelInfo = { provider: handle.provider, modelId: handle.modelId };
+
+  // (e) SMALLTALK: no tools, buffered-and-scanned behind the §4 tripwire.
+  if (classifiedSmalltalk) {
+    const draft = await generateSmalltalk(handle, rendered.system, messages, input.providerOptions);
+    if (!smalltalkTripped(draft.text)) {
+      return buildRun({
+        mode: input.mode,
+        smalltalk: true,
+        handoff: false,
+        text: draft.text,
+        toolResults: draft.toolResults,
+        usage: draft.usage,
+        debug: {
+          rewrittenQuery: searchQuery,
+          smalltalk: true,
+          model: modelInfo,
+          toolCalls: draft.toolCalls,
+          toolResults: draft.toolResults,
+          retrievedChunks: [],
+          usage: usageView(draft.usage),
+        },
+      });
+    }
+    // tripwire tripped → reroute through the guarded factual path below.
+  }
+
+  // (c) FACTUAL tools.
+  const toolset: ToolSet =
+    input.toolset ??
+    makeTools({
+      tenantId: input.tenant.id,
+      conversationId: input.conversation.id,
+      mode: input.mode,
+      ...(searchQuery ? { searchQuery } : {}),
+      ...(toolDesc ? { toolDesc } : {}),
+      ...(input.notifier ? { notifier: input.notifier } : {}),
+    });
+
+  // (d) buffer → §16.4 guards → regenerate once → honest handoff fallback.
+  const violations: GuardViolationRecord[] = [];
+  const first = await generateFactual(handle, rendered.system, messages, toolset, input.providerOptions);
+  const verdict = factualBattery(first, allowedDomains);
+
+  let final = first;
+  let regenerated = false;
+  if (!verdict.ok) {
+    violations.push({ violation: verdict.violation, detail: verdict.detail });
+    regenerated = true;
+    const note =
+      `A previous draft was rejected by an automated safety check: ${verdict.detail}. ` +
+      "Do not state any price, link, discount, refund, guarantee, or other commitment that a " +
+      "tool result did not return. If you lack the evidence, say you are not sure and offer to " +
+      "connect the customer with a human.";
+    const second = await generateFactual(
+      handle,
+      rendered.system,
+      messages,
+      toolset,
+      input.providerOptions,
+      note,
+    );
+    const verdict2 = factualBattery(second, allowedDomains);
+    if (verdict2.ok) {
+      final = second;
+    } else {
+      // Second failure → honest fallback + handoff offer (§16.4).
+      violations.push({ violation: verdict2.violation, detail: verdict2.detail });
+      return buildRun({
+        mode: input.mode,
+        smalltalk: false,
+        handoff: true,
+        text: HANDOFF_FALLBACK,
+        toolResults: second.toolResults,
+        usage: second.usage,
+        debug: {
+          rewrittenQuery: searchQuery,
+          smalltalk: false,
+          model: modelInfo,
+          toolCalls: second.toolCalls,
+          toolResults: second.toolResults,
+          retrievedChunks: retrievedChunksFrom(second.toolResults),
+          usage: usageView(second.usage),
+          guard: { violated: true, regenerated: true, violations },
+        },
+      });
+    }
+  }
+
+  return buildRun({
+    mode: input.mode,
+    smalltalk: false,
+    handoff: false,
+    text: final.text,
+    toolResults: final.toolResults,
+    usage: final.usage,
+    debug: {
+      rewrittenQuery: searchQuery,
+      smalltalk: false,
+      model: modelInfo,
+      toolCalls: final.toolCalls,
+      toolResults: final.toolResults,
+      retrievedChunks: retrievedChunksFrom(final.toolResults),
+      usage: usageView(final.usage),
+      guard: { violated: violations.length > 0, regenerated, violations },
+    },
+  });
+}

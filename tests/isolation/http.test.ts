@@ -57,6 +57,12 @@ const emailB = `http-b-${runNonce}@isolation.test`;
 const TENANT_A_NAME = "HTTP Isolation A";
 const PRODUCT_A_NAME = "HTTP Matrix Widget A";
 const DOC_A_TITLE = "HTTP matrix doc A";
+// business_facts is keyed on (tenant_id, key) with NO id in the URL, so
+// isolation is proven by A and B using the SAME key without touching each
+// other's row (§16.1 truth boundary; SPEC §3 item 4 semantics).
+const FACT_KEY = "custom:matrix";
+const FACT_A_VALUE = `A-fact-${runNonce}`;
+const FACT_B_VALUE = `B-fact-${runNonce}`;
 
 // --- state produced by the onboarding block, consumed by the matrix ---
 let tenantAId: string | undefined;
@@ -79,7 +85,27 @@ interface CoveredEndpoint {
 }
 
 const COVERED_ENDPOINTS: CoveredEndpoint[] = [
+  {
+    method: "PUT",
+    route: "/api/admin/agent-settings",
+    probePath: () => "/api/admin/agent-settings",
+  },
   { method: "POST", route: "/api/admin/bootstrap", probePath: () => "/api/admin/bootstrap" },
+  {
+    method: "GET",
+    route: "/api/admin/business-facts",
+    probePath: () => "/api/admin/business-facts",
+  },
+  {
+    method: "PUT",
+    route: "/api/admin/business-facts",
+    probePath: () => "/api/admin/business-facts",
+  },
+  {
+    method: "DELETE",
+    route: "/api/admin/business-facts",
+    probePath: () => "/api/admin/business-facts?key=custom:matrix",
+  },
   { method: "GET", route: "/api/admin/documents", probePath: () => "/api/admin/documents" },
   { method: "POST", route: "/api/admin/documents", probePath: () => "/api/admin/documents" },
   {
@@ -91,6 +117,11 @@ const COVERED_ENDPOINTS: CoveredEndpoint[] = [
     method: "POST",
     route: "/api/admin/documents/[id]/refresh",
     probePath: () => `/api/admin/documents/${docAId ?? FALLBACK_UUID}/refresh`,
+  },
+  {
+    method: "POST",
+    route: "/api/admin/playground/chat",
+    probePath: () => "/api/admin/playground/chat",
   },
   { method: "GET", route: "/api/admin/products", probePath: () => "/api/admin/products" },
   { method: "POST", route: "/api/admin/products", probePath: () => "/api/admin/products" },
@@ -128,6 +159,14 @@ const itemsOf = (res: { body: unknown }): Record<string, unknown>[] => {
   const items = rec(res.body)["items"];
   return Array.isArray(items) ? items.map(rec) : [];
 };
+const factsOf = (res: { body: unknown }): Record<string, unknown>[] => {
+  const facts = rec(res.body)["facts"];
+  return Array.isArray(facts) ? facts.map(rec) : [];
+};
+const factValue = (
+  rows: Record<string, unknown>[],
+  key: string,
+): unknown => rows.find((r) => r["key"] === key)?.["value"];
 
 let server: WebServer | undefined;
 
@@ -222,6 +261,15 @@ httpDescribe("admin API over HTTP (real app on :3100, chaty_test)", () => {
       expect(doc.status, JSON.stringify(doc.body)).toBe(201);
       docAId = rec(doc.body)["id"] as string;
       expect(docAId).toMatch(/^[0-9a-f-]{36}$/);
+    });
+
+    it("A sets a business fact (the §16.1 matrix target)", async () => {
+      const res = await api(jarA, "PUT", "/api/admin/business-facts", {
+        key: FACT_KEY,
+        value: FACT_A_VALUE,
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(rec(rec(res.body)["fact"])["value"]).toBe(FACT_A_VALUE);
     });
   });
 
@@ -336,6 +384,58 @@ httpDescribe("admin API over HTTP (real app on :3100, chaty_test)", () => {
       const aTenant = await api(jarA, "GET", "/api/admin/tenant");
       expect(tenantOf(aTenant)["name"], "A's tenant must be untouched by B's PATCH").toBe(TENANT_A_NAME);
     });
+
+    it("GET /api/admin/business-facts under B is tenant-scoped — A's fact invisible", async () => {
+      const res = await api(jarB, "GET", "/api/admin/business-facts");
+      expect(res.status).toBe(200);
+      expect(
+        factsOf(res).some((f) => f["key"] === FACT_KEY),
+        "A's business fact must never appear under B",
+      ).toBe(false);
+    });
+
+    it("PUT /api/admin/business-facts under B writes only B; A's same-key fact is unchanged", async () => {
+      const put = await api(jarB, "PUT", "/api/admin/business-facts", {
+        key: FACT_KEY,
+        value: FACT_B_VALUE,
+      });
+      expect(put.status, JSON.stringify(put.body)).toBe(200);
+      expect(rec(rec(put.body)["fact"])["value"]).toBe(FACT_B_VALUE);
+
+      // A's row on the SAME key is untouched — the composite PK is per tenant.
+      const aFacts = await api(jarA, "GET", "/api/admin/business-facts");
+      expect(factValue(factsOf(aFacts), FACT_KEY)).toBe(FACT_A_VALUE);
+
+      const bFacts = await api(jarB, "GET", "/api/admin/business-facts");
+      expect(factValue(factsOf(bFacts), FACT_KEY)).toBe(FACT_B_VALUE);
+    });
+
+    it("PUT /api/admin/business-facts cannot smuggle a foreign tenant_id (strict schema → 400)", async () => {
+      for (const key of ["tenant_id", "tenantId"]) {
+        const res = await api(jarB, "PUT", "/api/admin/business-facts", {
+          key: FACT_KEY,
+          value: FACT_B_VALUE,
+          [key]: tenantAId,
+        });
+        expect(res.status, `${key} in body must be rejected, got ${JSON.stringify(res.body)}`).toBe(400);
+      }
+    });
+
+    it("DELETE /api/admin/business-facts under B removes only B's fact; A's survives", async () => {
+      const del = await api(jarB, "DELETE", `/api/admin/business-facts?key=${encodeURIComponent(FACT_KEY)}`);
+      expect(del.status, JSON.stringify(del.body)).toBe(200);
+      expect(rec(del.body)["deleted"]).toBe(true);
+
+      // A's fact is provably intact after B's DELETE probe.
+      const aFacts = await api(jarA, "GET", "/api/admin/business-facts");
+      expect(factValue(factsOf(aFacts), FACT_KEY)).toBe(FACT_A_VALUE);
+
+      const bFacts = await api(jarB, "GET", "/api/admin/business-facts");
+      expect(
+        factsOf(bFacts).some((f) => f["key"] === FACT_KEY),
+        "B's fact must be gone after its own DELETE",
+      ).toBe(false);
+    });
   });
 
   describe("tenant PATCH mass-assignment probes (SPEC §5.4 whitelist)", () => {
@@ -409,9 +509,10 @@ describe("route inventory guard (apps/web/src/app/api/admin)", () => {
   const coveredKeys = COVERED_ENDPOINTS.map((e) => `${e.method} ${e.route}`);
 
   it("finds the admin API on disk (sanity floor)", () => {
-    // 13 handlers as of week 2 — an empty/renamed directory must fail loudly,
-    // not vacuously pass the coverage comparison below.
-    expect(discoveredKeys.length).toBeGreaterThanOrEqual(13);
+    // 18 handlers as of week 3 (business-facts GET/PUT/DELETE, agent-settings
+    // PUT, and playground/chat POST added) — an empty/renamed directory must
+    // fail loudly, not vacuously pass the coverage comparison below.
+    expect(discoveredKeys.length).toBeGreaterThanOrEqual(18);
   });
 
   it("every admin route handler on disk is covered by this matrix", () => {

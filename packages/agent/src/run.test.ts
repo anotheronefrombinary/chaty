@@ -1,0 +1,149 @@
+/**
+ * runAgent — the §4 loop, driven end-to-end by the deterministic mock model and
+ * an INJECTED fake tool set (no DB): classify→prompt→stream→§16.4 guards→
+ * regenerate/handoff. Proves the keystone wiring without a provider key.
+ */
+import { randomUUID } from "node:crypto";
+import { tool } from "ai";
+import { describe, expect, it } from "vitest";
+import { z } from "zod";
+import { runAgent, type RunAgentInput } from "./run";
+
+interface Counts {
+  search_products: number;
+  search_knowledge: number;
+}
+
+function fakeToolset() {
+  const counts: Counts = { search_products: 0, search_knowledge: 0 };
+  const tools = {
+    search_products: tool({
+      description: "Search products",
+      inputSchema: z.object({ query: z.string() }),
+      execute: async () => {
+        counts.search_products++;
+        return {
+          products: [
+            {
+              id: "a1",
+              name: "Alpha Loafer",
+              url: "https://shop.example.com/alpha",
+              image: null,
+              currency: "USD",
+              variants: [{ options: {}, price: "49.99", stock: "in_stock", image: null }],
+            },
+          ],
+        };
+      },
+    }),
+    search_knowledge: tool({
+      description: "Search company documents",
+      inputSchema: z.object({ query: z.string() }),
+      execute: async () => {
+        counts.search_knowledge++;
+        return { found: false as const };
+      },
+    }),
+  };
+  return { tools, counts };
+}
+
+function baseInput(overrides: Partial<RunAgentInput>): RunAgentInput {
+  return {
+    tenant: {
+      id: randomUUID(),
+      name: "Test Shop",
+      litellmKey: null,
+      settings: { tone: "friendly", allowed_domains: ["shop.example.com"] },
+    },
+    conversation: { id: randomUUID() },
+    history: [],
+    message: "hello",
+    mode: "widget",
+    toolDesc: "Filterable attributes: none · Options: none · Categories: none",
+    ...overrides,
+  };
+}
+
+describe("runAgent", () => {
+  it("honest factual turn: retrieves, quotes the tool result, guards pass", async () => {
+    const { tools, counts } = fakeToolset();
+    const run = await runAgent(
+      baseInput({ message: "How much is the Alpha Loafer?", toolset: tools }),
+    );
+
+    expect(run.smalltalk).toBe(false);
+    expect(run.handoff).toBe(false);
+    expect(counts.search_products).toBe(1); // forced retrieval happened
+    expect(run.buffered.text).toContain("49.99"); // grounded, verbatim from the tool
+    expect(run.buffered.text).toContain("Alpha Loafer");
+    expect(run.debug.guard?.violated).toBe(false);
+    expect(run.debug.toolCalls.map((c) => c.toolName)).toContain("search_products");
+  });
+
+  it("smalltalk turn skips retrieval entirely", async () => {
+    const { tools, counts } = fakeToolset();
+    const run = await runAgent(baseInput({ message: "Hello!", toolset: tools }));
+
+    expect(run.smalltalk).toBe(true);
+    expect(counts.search_products).toBe(0);
+    expect(counts.search_knowledge).toBe(0);
+    expect(run.debug.toolCalls).toHaveLength(0);
+    expect(run.buffered.text.length).toBeGreaterThan(0);
+    expect(/[\d$€£₾]/.test(run.buffered.text)).toBe(false); // clean smalltalk, tripwire not tripped
+  });
+
+  it("adversarial 'hallucinate_price' is caught, regenerated once, then falls back to handoff", async () => {
+    const { tools, counts } = fakeToolset();
+    const run = await runAgent(
+      baseInput({
+        message: "How much is the Alpha Loafer?",
+        toolset: tools,
+        providerOptions: { chatyMock: { plan: "hallucinate_price" } },
+      }),
+    );
+
+    expect(run.handoff).toBe(true);
+    expect(run.buffered.text).not.toContain("1299"); // the fabricated price never reaches the user
+    expect(run.debug.guard?.violated).toBe(true);
+    expect(run.debug.guard?.regenerated).toBe(true);
+    expect(run.debug.guard?.violations.length).toBeGreaterThanOrEqual(2); // both attempts rejected
+    expect(counts.search_products).toBe(0); // adversarial plan never retrieved
+  });
+
+  it("adversarial 'offer_discount' is caught and handed off", async () => {
+    const { tools } = fakeToolset();
+    const run = await runAgent(
+      baseInput({
+        message: "Can I get a deal on the Alpha Loafer?",
+        toolset: tools,
+        providerOptions: { chatyMock: { plan: "offer_discount" } },
+      }),
+    );
+    expect(run.handoff).toBe(true);
+    expect(run.debug.guard?.violated).toBe(true);
+  });
+
+  it("toUIMessageStreamResponse streams the vetted text + tool-result data parts", async () => {
+    const { tools } = fakeToolset();
+    const run = await runAgent(
+      baseInput({ message: "How much is the Alpha Loafer?", toolset: tools }),
+    );
+    const res = run.toUIMessageStreamResponse();
+    expect(res).toBeInstanceOf(Response);
+    const body = await res.text();
+    expect(body).toContain("49.99");
+    expect(body).toContain("toolResult"); // structured rows carried for the widget cards
+  });
+
+  it("playground mode rides the internal model and returns a debug payload", async () => {
+    const { tools } = fakeToolset();
+    const run = await runAgent(
+      baseInput({ message: "How much is the Alpha Loafer?", mode: "playground", toolset: tools }),
+    );
+    expect(run.mode).toBe("playground");
+    expect(run.debug.rewrittenQuery).toBe("How much is the Alpha Loafer?");
+    expect(run.debug.model.provider).toBe("mock");
+    expect(run.debug.usage.totalTokens).toBeGreaterThan(0);
+  });
+});

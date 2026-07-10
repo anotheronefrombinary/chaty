@@ -16,15 +16,39 @@
  *
  * Temperature ≤ 0.3 (0 for tool-argument generation), structured tool args — §16.7.
  */
-import type { LanguageModelV2 } from "@ai-sdk/provider";
+import type {
+  LanguageModelV2,
+  LanguageModelV3,
+  LanguageModelV4,
+} from "@ai-sdk/provider";
 
 export type ModelProviderName = "litellm" | "mock";
+
+/**
+ * The concrete model objects the agent hands to the AI SDK.
+ *
+ * `ai`@7's `streamText`/`generateText` accept
+ * `LanguageModel = string | LanguageModelV2 | V3 | V4` and dispatch on each
+ * model's `specificationVersion`. The two providers we build deliberately emit
+ * DIFFERENT spec versions, and both are valid `LanguageModel`s:
+ *  - the deterministic `mock` (mock.ts) implements the hand-written V2 interface
+ *    (§16.7 — V2's smaller surface is the pragmatic choice for a scripted model);
+ *  - `@ai-sdk/openai-compatible@3` (litellm.ts) emits a V4 model.
+ * So `ModelHandle.model` is the V2|V3|V4 union — never the bare-`string` arm, as
+ * a handle always carries a real model object. Consumers only pass `.model` to
+ * streamText/generateText; they never call doGenerate/doStream directly, so the
+ * union is transparent to them.
+ */
+export type AgentLanguageModel =
+  | LanguageModelV2
+  | LanguageModelV3
+  | LanguageModelV4;
 
 export interface ModelHandle {
   readonly provider: ModelProviderName;
   readonly modelId: string;
   /** The AI SDK LanguageModel to pass to streamText/generateText. */
-  readonly model: LanguageModelV2;
+  readonly model: AgentLanguageModel;
 }
 
 /** Per-tenant model resolution: allowlisted id or the platform default (§5.4). */

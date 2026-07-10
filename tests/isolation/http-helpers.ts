@@ -95,6 +95,17 @@ export async function startWebServer(): Promise<WebServer> {
     NODE_ENV: "development",
     UPLOADS_DIR: uploadsDir,
     NEXT_TELEMETRY_DISABLED: "1",
+    // Keyless agent belt (SPEC §1 / §16.7): the widget + playground chat loop
+    // must run with NO provider key — a deterministic scripted model and fake
+    // embeddings. Forced here (winning over apps/web/.env, which Next will not
+    // let override an already-present var) so the http matrix can drive /v1/chat
+    // and the playground end-to-end without a LiteLLM key. ANON_TOKEN_SECRET is
+    // inherited from process.env (loaded from .env) so the server can mint the
+    // widget's signed tokens.
+    MODEL_PROVIDER: "mock",
+    ALLOW_MOCK_MODEL: "1",
+    EMBEDDINGS_PROVIDER: "fake",
+    ALLOW_FAKE_EMBEDDINGS: "1",
   };
   const ops = opsTestUrl();
   if (ops) env["DATABASE_URL_OPS"] = ops;
@@ -221,6 +232,9 @@ export interface ApiResponse {
   status: number;
   /** Parsed JSON body; raw text if unparseable; undefined when empty. */
   body: unknown;
+  /** Raw response headers — the widget path signals via X-Chaty-Outcome /
+   *  X-Chaty-Conversation-Id (a streamed body carries no JSON to read). */
+  headers: Headers;
 }
 
 /**
@@ -259,7 +273,7 @@ export async function api(
       parsed = text;
     }
   }
-  return { status: res.status, body: parsed };
+  return { status: res.status, body: parsed, headers: res.headers };
 }
 
 // ---------------------------------------------------------------------------
@@ -296,13 +310,18 @@ function extractMethods(source: string): string[] {
 }
 
 export const ADMIN_API_DIR = path.join(REPO_ROOT, "apps/web/src/app/api/admin");
+export const API_DIR = path.join(REPO_ROOT, "apps/web/src/app/api");
+/** The public widget surface (SPEC §4/§14.1): app/v1/**, served at /v1/*. */
+export const PUBLIC_API_DIR = path.join(REPO_ROOT, "apps/web/src/app/v1");
 
 /**
- * Every (method, route) pair implemented under apps/web/src/app/api/admin,
- * read from the FILESYSTEM at test time — a new admin route that nobody adds
- * to the matrix shows up here and fails the coverage guard by design.
+ * Every (method, route) pair implemented under `baseDir`, read from the
+ * FILESYSTEM at test time, with routes prefixed by `urlPrefix` — a new route
+ * that nobody adds to the coverage matrix shows up here and fails the guard by
+ * design. Next route groups "(name)" contribute no URL segment; only
+ * route.{ts,tsx,js,mjs} files are inspected (a _lib.ts helper is ignored).
  */
-export function discoverAdminEndpoints(adminDir: string = ADMIN_API_DIR): AdminEndpoint[] {
+export function discoverRoutes(baseDir: string, urlPrefix: string): AdminEndpoint[] {
   const endpoints: AdminEndpoint[] = [];
 
   const walk = (dir: string, segments: string[]): void => {
@@ -320,7 +339,7 @@ export function discoverAdminEndpoints(adminDir: string = ADMIN_API_DIR): AdminE
       } else if (/^route\.(ts|tsx|js|mjs)$/.test(entry.name)) {
         const source = fs.readFileSync(path.join(dir, entry.name), "utf8");
         const route =
-          "/api/admin" + (segments.length > 0 ? `/${segments.join("/")}` : "");
+          urlPrefix + (segments.length > 0 ? `/${segments.join("/")}` : "");
         for (const method of extractMethods(source)) {
           endpoints.push({ method, route });
         }
@@ -328,8 +347,23 @@ export function discoverAdminEndpoints(adminDir: string = ADMIN_API_DIR): AdminE
     }
   };
 
-  walk(adminDir, []);
+  walk(baseDir, []);
   return endpoints.sort((a, b) =>
     a.route === b.route ? a.method.localeCompare(b.method) : a.route.localeCompare(b.route),
   );
+}
+
+/**
+ * Every (method, route) pair implemented under apps/web/src/app/api/admin.
+ * Kept as a named helper for http.test.ts's admin-only inventory guard; the
+ * full-surface guard (http-chat.test.ts) uses discoverRoutes(API_DIR/…) +
+ * discoverPublicEndpoints() instead.
+ */
+export function discoverAdminEndpoints(adminDir: string = ADMIN_API_DIR): AdminEndpoint[] {
+  return discoverRoutes(adminDir, "/api/admin");
+}
+
+/** Every (method, route) pair implemented under apps/web/src/app/v1 (→ /v1/*). */
+export function discoverPublicEndpoints(publicDir: string = PUBLIC_API_DIR): AdminEndpoint[] {
+  return discoverRoutes(publicDir, "/v1");
 }
