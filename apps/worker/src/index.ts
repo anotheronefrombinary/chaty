@@ -22,10 +22,16 @@
 import { closePools } from "@chaty/db";
 import { PgBoss } from "pg-boss";
 import { loadEnv, requireEnv } from "./env.js";
+import { ANALYSIS_SWEEP_CRON, setAnalysisEnqueuer } from "./jobs/analysis.js";
 import { INGEST_RECRAWL_CRON, setIngestEnqueuer } from "./jobs/ingest.js";
 import { queueRegistry } from "./jobs/registry.js";
 import { ROLLUP_CRON } from "./jobs/rollup.js";
-import { QUEUES, type IngestPayload, type RollupPayload } from "./jobs/types.js";
+import {
+  QUEUES,
+  type AnalysisPayload,
+  type IngestPayload,
+  type RollupPayload,
+} from "./jobs/types.js";
 import { errorFields, log } from "./log.js";
 
 /** Grace window for in-flight jobs on SIGTERM/SIGINT before a hard stop. */
@@ -134,6 +140,17 @@ async function main(): Promise<void> {
     { tz: "UTC" },
   );
 
+  // Idle-conversation analysis sweep (SPEC §11.4) every 5 minutes: a marker job
+  // on the analysis queue whose handler discovers idle conversations and fans
+  // out one per-conversation analysis job each (jobs/analysis.ts).
+  setAnalysisEnqueuer((payload) => boss.send(QUEUES.analysis, payload));
+  await boss.schedule(
+    QUEUES.analysis,
+    ANALYSIS_SWEEP_CRON,
+    { trigger: "sweep" } satisfies AnalysisPayload,
+    { tz: "UTC" },
+  );
+
   log.info("chaty worker up", {
     queues: queueRegistry.map((q) => ({
       name: q.name,
@@ -142,6 +159,7 @@ async function main(): Promise<void> {
     schedules: [
       { queue: QUEUES.rollup, cron: ROLLUP_CRON, tz: "UTC" },
       { queue: QUEUES.ingest, cron: INGEST_RECRAWL_CRON, tz: "UTC" },
+      { queue: QUEUES.analysis, cron: ANALYSIS_SWEEP_CRON, tz: "UTC" },
     ],
     pgbossSchemaVersion: await boss.schemaVersion(),
     node: process.version,

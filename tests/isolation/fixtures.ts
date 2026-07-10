@@ -41,6 +41,10 @@ export interface SeededTenant {
   messageAssistantId: string;
   messageToolId: string;
   handoffId: string;
+  /** phase-2: seeded parent order (for the order_events fixture) */
+  orderId: string;
+  /** phase-2: seeded parent tag (for the conversation_tags / end_user_tags fixtures) */
+  tagId: string;
 }
 
 function makeTenant(label: "A" | "B", nibble: "a" | "b", currency: string): SeededTenant {
@@ -62,6 +66,8 @@ function makeTenant(label: "A" | "B", nibble: "a" | "b", currency: string): Seed
     messageAssistantId: deterministicUuid(nibble, 8),
     messageToolId: deterministicUuid(nibble, 9),
     handoffId: deterministicUuid(nibble, 10),
+    orderId: deterministicUuid(nibble, 11),
+    tagId: deterministicUuid(nibble, 12),
   };
 }
 
@@ -171,6 +177,93 @@ export const TABLE_FIXTURES: Record<string, TableFixture> = {
       tenant_id: t.tenantId,
       platform_admin_user_id: `iso-admin-${nonce()}`,
       reason: "isolation fixture",
+    }),
+  },
+  // ---- phase 2 (§11.3 orders · §11.4 tags · §14.4 routing) ----
+  // §11.3 orders. items is jsonb (pre-stringified); status/source default.
+  // conversation_id/end_user_id are nullable (ON DELETE SET NULL) so a minimal
+  // row can omit them.
+  orders: {
+    pk: ["id"],
+    row: (t) => ({
+      tenant_id: t.tenantId,
+      items: JSON.stringify([
+        { variant_id: t.variantId, name: "Fixture line", option_values: {}, qty: 1, unit_price: "10.00" },
+      ]),
+      total: "10.00",
+      currency: t.currency,
+    }),
+  },
+  // §11.3 order status/audit trail — references the setup-seeded parent order.
+  order_events: {
+    pk: ["id"],
+    row: (t) => ({
+      tenant_id: t.tenantId,
+      order_id: t.orderId,
+      type: "status_change",
+      payload: JSON.stringify({ from: "new", to: "confirmed", by: `iso-${nonce()}` }),
+    }),
+  },
+  // audit M4 — create_order single-use nonce. token_id has a default; expiry
+  // is required (no default). consumed_at stays null.
+  order_confirm_tokens: {
+    pk: ["token_id"],
+    row: (t) => ({
+      tenant_id: t.tenantId,
+      conversation_id: t.conversationId,
+      payload_hash: `fixture-hash-${nonce()}`,
+      expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+    }),
+  },
+  // §11.4 tags — unique (tenant_id, name); nonce keeps repeated inserts distinct.
+  tags: {
+    pk: ["id"],
+    row: (t) => ({
+      tenant_id: t.tenantId,
+      name: `fixture-tag-${nonce()}`,
+      color: "#8888ff",
+      kind: "custom",
+    }),
+  },
+  // §11.4 conversation↔tag join — composite pk; references the seeded
+  // conversation + the seeded parent tag.
+  conversation_tags: {
+    pk: ["tenant_id", "conversation_id", "tag_id"],
+    row: (t) => ({
+      tenant_id: t.tenantId,
+      conversation_id: t.conversationId,
+      tag_id: t.tagId,
+    }),
+  },
+  // §11.4 end-user↔tag join — composite pk; references the seeded end_user +
+  // the seeded parent tag.
+  end_user_tags: {
+    pk: ["tenant_id", "end_user_id", "tag_id"],
+    row: (t) => ({
+      tenant_id: t.tenantId,
+      end_user_id: t.endUserId,
+      tag_id: t.tagId,
+    }),
+  },
+  // §14.4 notification routes — unique (tenant_id, event, channel); target jsonb.
+  notification_routes: {
+    pk: ["id"],
+    row: (t) => ({
+      tenant_id: t.tenantId,
+      event: "handoff",
+      channel: "email",
+      target: JSON.stringify({ email: `alerts-${nonce()}@isolation.test` }),
+    }),
+  },
+  // §11.3 telegram member-link nonce — text pk (no default, supplied here);
+  // composite FK (tenant_id, tenant_member_user_id) → the seeded owner member.
+  telegram_link_nonces: {
+    pk: ["nonce"],
+    row: (t) => ({
+      nonce: `fixture-nonce-${nonce()}`,
+      tenant_id: t.tenantId,
+      tenant_member_user_id: t.ownerUserId,
+      expires_at: new Date(Date.now() + 3_600_000).toISOString(),
     }),
   },
 };

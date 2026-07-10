@@ -43,6 +43,13 @@
       "when": 1783699283391,
       "tag": "0005_youthful_rockslide",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1783707548476,
+      "tag": "0006_remarkable_hobgoblin",
+      "breakpoints": true
     }
   ]
 }

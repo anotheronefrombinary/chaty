@@ -21,6 +21,7 @@ import {
 import { contrastText } from "./config";
 import { Chips, Composer, ContactForm, Header, MessageBubble } from "./components";
 import { readUIMessageStream } from "./sse";
+import { openConversationStream } from "./stream";
 import { initialState, reducer } from "./state";
 import { ensureAnonToken, remintAnonToken, type TokenStore } from "./token";
 import { FROM_APP, isWidgetMessage, TO_APP, widgetMessage } from "../protocol";
@@ -141,6 +142,38 @@ export function App(): VNode {
     // Report a height hint to the loader (clamped parent-side).
     postToParent(FROM_APP.resize, { height: document.documentElement.scrollHeight });
   }, [state.messages, state.contact.open, state.banner, state.mode]);
+
+  // ---- persistent takeover channel (§11.4) -----------------------------
+  // Once a conversation exists, hold GET /v1/stream open so a human takeover
+  // and human replies push into an otherwise-idle widget. Best-effort: failures
+  // here never affect the chat path.
+  useEffect(() => {
+    const conversationId = state.conversationId;
+    const token = tokenRef.current;
+    if (!conversationId || !token || !publicKey) return;
+    const close = openConversationStream({
+      fetchFn: (...a) => fetch(...a),
+      baseUrl: API.baseUrl,
+      publicKey,
+      anonToken: token,
+      conversationId,
+      handlers: {
+        onStatus: (status) => {
+          if (status === "human" || status === "ai") dispatch({ type: "stream_status", status });
+        },
+        onMessage: (m) => {
+          // Only render incoming SUPPORT messages; the customer's own turns are
+          // already on screen (role 'user' echoes are skipped).
+          if (m.role === "assistant" && m.content) {
+            dispatch({ type: "human_message", id: `h_${m.seq}`, text: m.content });
+            if (!panelOpenRef.current) postToParent(FROM_APP.unread, { count: 1 });
+          }
+        },
+      },
+    });
+    return () => close();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state.conversationId, publicKey]);
 
   // ---- actions ----------------------------------------------------------
   async function runChat(text: string, isRetry = false): Promise<void> {

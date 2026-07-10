@@ -84,15 +84,29 @@ export const webhookPayloadSchema = z.strictObject({
 export type WebhookPayload = z.output<typeof webhookPayloadSchema>;
 
 /**
- * analysis — idle-conversation analysis (SPEC §11.4): summarize, mark
- * resolution, extract durable memory. Per-tenant work: runs inside
- * withTenant(tenantId).
+ * analysis — idle-conversation analysis (SPEC §11.4): summarize + detect
+ * intent/sentiment/products, stored on the conversation (platform cost, 0
+ * credits — §5.4/§14.2).
+ *
+ * Two shapes on one queue (same idiom as ingest):
+ *  - { tenantId, conversationId } — analyze one conversation; the handler runs
+ *    withTenant(tenantId).
+ *  - { trigger: "sweep" }         — the scheduled discovery marker (jobs/
+ *    analysis.ts). Its handler finds conversations idle ~10 min with new
+ *    messages since analyzed_at (cross-tenant, ids only — the §3 rollup-style
+ *    exception) and fans out one per-conversation job each.
  */
-export const analysisPayloadSchema = z.strictObject({
-  tenantId: z.uuid(),
-  conversationId: z.uuid(),
-});
+export const analysisPayloadSchema = z.union([
+  z.strictObject({
+    tenantId: z.uuid(),
+    conversationId: z.uuid(),
+  }),
+  z.strictObject({
+    trigger: z.literal("sweep"),
+  }),
+]);
 export type AnalysisPayload = z.output<typeof analysisPayloadSchema>;
+export type AnalysisConversationPayload = Extract<AnalysisPayload, { conversationId: string }>;
 
 /**
  * rollup — nightly cross-tenant credit reconciliation (SPEC §5.6).

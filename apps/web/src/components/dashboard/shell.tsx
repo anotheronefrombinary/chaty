@@ -15,7 +15,9 @@ import {
   MessageSquareText,
   MessagesSquare,
   Package,
+  Plug,
   Settings,
+  ShoppingCart,
 } from "lucide-react";
 
 import { useQuery } from "@tanstack/react-query";
@@ -45,6 +47,7 @@ interface NavItem {
 const NAV_ITEMS: NavItem[] = [
   { href: "/overview" as Route, label: "Overview", icon: LayoutDashboard },
   { href: "/products" as Route, label: "Products", icon: Package },
+  { href: "/orders" as Route, label: "Orders", icon: ShoppingCart },
   { href: "/knowledge" as Route, label: "Knowledge", icon: BookOpen },
   {
     href: "/conversations" as Route,
@@ -53,6 +56,7 @@ const NAV_ITEMS: NavItem[] = [
   },
   { href: "/playground" as Route, label: "Playground", icon: FlaskConical },
   { href: "/settings/agent" as Route, label: "Agent", icon: Bot },
+  { href: "/integrations" as Route, label: "Integrations", icon: Plug },
   { href: "/billing" as Route, label: "Billing", icon: CreditCard },
   { href: "/settings" as Route, label: "Settings", icon: Settings },
 ];
@@ -98,7 +102,7 @@ function LoadingShell() {
       <div className="hidden w-60 shrink-0 border-r border-border md:block">
         <div className="flex flex-col gap-3 p-4">
           <Skeleton className="h-6 w-24" />
-          {Array.from({ length: 7 }, (_, i) => (
+          {Array.from({ length: NAV_ITEMS.length }, (_, i) => (
             <Skeleton key={i} className="h-8 w-full" />
           ))}
         </div>

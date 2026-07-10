@@ -17,6 +17,7 @@ import {
   bigint,
   boolean,
   customType,
+  foreignKey,
   index,
   integer,
   jsonb,
@@ -92,6 +93,19 @@ export const tenantMembers = pgTable(
       .notNull()
       .references(() => user.id, { onDelete: "cascade" }),
     role: text("role").notNull().default("owner"),
+    /**
+     * §11.3 Telegram button auth. Set by the `/start` deep-link ritual: the
+     * admin panel mints a one-time nonce (telegram_link_nonces), the member
+     * opens t.me/YourPlatformBot?start=<nonce>, and the webhook resolves the
+     * nonce and stamps the tapping Telegram account's id here. The
+     * callback_query handler then requires callback.from.id to resolve to a
+     * linked member OF THE ORDER'S TENANT (checked inside withTenant) before
+     * any status write — one bot serves all tenants, so this binding is the
+     * authorization. NULL until linked. Not globally unique on purpose: the
+     * same person may be staff of several tenants and link the same Telegram
+     * account in each.
+     */
+    telegramUserId: text("telegram_user_id"),
   },
   (t) => [
     primaryKey({ columns: [t.tenantId, t.userId] }),
@@ -344,6 +358,19 @@ export const conversations = pgTable(
     assignedUserId: text("assigned_user_id").references(() => user.id, {
       onDelete: "set null",
     }),
+    /**
+     * §11.4 AI analysis — written by the async idle-analysis worker job
+     * (~10 min after the last message) on the platform's own dime (0 credits).
+     * All NULL until analyzed; the job runs inside withTenant(tenantId), so
+     * these are plain UPDATEs on the RLS-bound path.
+     */
+    summary: text("summary"),
+    intent: text("intent"),
+    /** positive | neutral | negative (free text; the job labels it) */
+    sentiment: text("sentiment"),
+    /** [{product_id, name}] the model detected in the thread; powers dashboards */
+    productsMentioned: jsonb("products_mentioned"),
+    analyzedAt: timestamp("analyzed_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -633,6 +660,327 @@ export const adminImpersonations = pgTable(
   },
   (t) => [
     index("admin_impersonations_tenant_idx").on(t.tenantId, t.startedAt),
+    tenantIsolation(),
+  ],
+);
+
+// ===========================================================================
+// PHASE 2 — §11.3 orders · §11.4 inbox/tags · §14.4 notification routing.
+// Everything below rides the v1 core unchanged: same tenant_id + FORCE RLS
+// invariant, same withTenant write path. Every table here is tenant-owned.
+// ===========================================================================
+
+/**
+ * SPEC §11.3 — orders. Written by the deterministic `create_order` agent tool
+ * (two-phase preview→confirm, see order_confirm_tokens), by the admin orders
+ * page, and by store webhooks (Woo/Shopify/CS-Cart) in phase 3. The server
+ * ALWAYS recomputes `total` and every `unit_price` from product_variants —
+ * `items`/`total` here are the recorded result, never trusted from model or
+ * client (iron rule 5).
+ *
+ * FK softness is deliberate (SPEC §11.3 comments):
+ *  - conversation_id ON DELETE SET NULL: an order survives the §14.6 retention
+ *    purge of its conversation.
+ *  - end_user_id ON DELETE SET NULL: GDPR erasure keeps the order for
+ *    accounting; the §14.6 "scrub PII" action empties the customer_* columns
+ *    (items holds only product identifiers by construction).
+ */
+export const orders = pgTable(
+  "orders",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    conversationId: uuid("conversation_id").references(() => conversations.id, {
+      onDelete: "set null",
+    }),
+    endUserId: uuid("end_user_id").references(() => endUsers.id, {
+      onDelete: "set null",
+    }),
+    /** new | confirmed | shipped | completed | cancelled */
+    status: text("status").notNull().default("new"),
+    /** [{variant_id, name, option_values, qty, unit_price}] — server-resolved, never model-supplied */
+    items: jsonb("items").notNull(),
+    /** server-recomputed from the resolved variants; never trust model/client arithmetic */
+    total: numeric("total", { precision: 12, scale: 2 }).notNull(),
+    /** derived from the resolved variants' shared currency (mixed-currency lines rejected); no default */
+    currency: text("currency").notNull(),
+    customerName: text("customer_name"),
+    phone: text("phone"),
+    email: text("email"),
+    address: text("address"),
+    comment: text("comment"),
+    /** agent | manual | woocommerce | shopify | cscart */
+    source: text("source").notNull().default("agent"),
+    externalId: text("external_id"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    index("orders_tenant_idx").on(t.tenantId, t.createdAt),
+    index("orders_conversation_idx").on(t.conversationId),
+    // The audit's dedup fix: store-order webhooks are at-least-once, so a
+    // Shopify/Woo retry (or a webhook racing the nightly pull) upserts in place
+    // on (tenant, source, external_id) instead of duplicating the order.
+    // Partial — agent/manual orders carry no external_id.
+    uniqueIndex("orders_external_idx")
+      .on(t.tenantId, t.source, t.externalId)
+      .where(sql`external_id is not null`),
+    tenantIsolation(),
+  ],
+);
+
+/**
+ * SPEC §11.3 — order status/audit trail. One row per state change or notable
+ * event; status changes record the acting tenant_member in `payload`.
+ *
+ * RLS decision (task-mandated write-path doc): tenant_id + FORCE RLS +
+ * tenant_isolation, no carve-out. It is a CHILD table but still carries
+ * tenant_id (the audit fix — reading it must never require a join to be safe).
+ * WRITE PATHS, all naturally inside withTenant(tenantId) so the GUC is present
+ * and WITH CHECK passes with zero bypass:
+ *  - create_order agent tool → withTenant(tenantId) around the insert.
+ *  - Telegram callback_query webhook → the dispatcher resolves the order's
+ *    tenant via the ops/dispatcher role (§3), then re-enters withTenant(tenant)
+ *    to run auth checks (a)+(b) and write the status change + this row.
+ *  - Admin orders page status change → withTenant(tenant) via the authed session.
+ */
+export const orderEvents = pgTable(
+  "order_events",
+  {
+    id: bigint("id", { mode: "number" })
+      .generatedAlwaysAsIdentity()
+      .primaryKey(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    orderId: uuid("order_id")
+      .notNull()
+      .references(() => orders.id, { onDelete: "cascade" }),
+    /** status_change | note | notified | webhook_upsert | … (writer-defined) */
+    type: text("type").notNull(),
+    /** e.g. {from, to, by_user_id, by_role} on a status change; {via, chat_id} on a notify */
+    payload: jsonb("payload"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    index("order_events_order_idx").on(t.orderId, t.createdAt),
+    tenantIsolation(),
+  ],
+);
+
+/**
+ * Audit M4 — the `create_order` single-use confirmation nonce. Makes the
+ * two-phase preview→confirm flow structurally replay-proof (SPEC §11.3).
+ *
+ * INSERT-FIRST semantics (documented for the agent tool that owns it):
+ *  - `preview_order` (inside withTenant(tenantId)) INSERTs one row with
+ *    consumed_at NULL, returning `token_id`, then mints the client-facing
+ *    confirmation_token = HMAC over {tenant, conversation, resolved lines,
+ *    total, currency, expiry, token_id}. The token_id lives inside the MAC, so
+ *    it cannot be swapped.
+ *  - `create_order` (inside withTenant(tenantId)) verifies the HMAC + the
+ *    §11.3 turn boundary, then atomically consumes:
+ *        UPDATE order_confirm_tokens
+ *           SET consumed_at = now()
+ *         WHERE token_id = $1 AND consumed_at IS NULL AND expires_at > now()
+ *      RETURNING payload_hash;
+ *    Zero rows returned ⇒ replayed / expired / unknown ⇒ reject (no order).
+ *    It then re-checks payload_hash against the freshly re-resolved order
+ *    (defense in depth beyond the MAC) before inserting the order.
+ * Because the consume is a single UPDATE gated on `consumed_at IS NULL`, a
+ * looping model that replays the same token updates 0 rows the second time and
+ * cannot create a duplicate order.
+ *
+ * RLS decision (task-mandated): tenant_id + FORCE RLS + tenant_isolation. Both
+ * writers (preview/create) run inside withTenant(tenantId), so the GUC is
+ * naturally present — no bypass path.
+ */
+export const orderConfirmTokens = pgTable(
+  "order_confirm_tokens",
+  {
+    /** the nonce; minted here (default) at preview and bound into the HMAC */
+    tokenId: uuid("token_id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    conversationId: uuid("conversation_id")
+      .notNull()
+      .references(() => conversations.id, { onDelete: "cascade" }),
+    /** hash of the previewed resolved payload (lines+total+currency+expiry) — re-checked on consume */
+    payloadHash: text("payload_hash").notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    /** NULL while unused; set to now() the instant the token is consumed */
+    consumedAt: timestamp("consumed_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    // prune elapsed tokens (consumed or expired) cheaply
+    index("order_confirm_tokens_expires_idx").on(t.expiresAt),
+    tenantIsolation(),
+  ],
+);
+
+/**
+ * SPEC §11.4 — CRM-lite tags. Quick-tag buttons (lead/VIP/complaint/spam) plus
+ * free-form custom tags, applied to conversations and/or end users via the two
+ * join tables below.
+ */
+export const tags = pgTable(
+  "tags",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    /** hex swatch for the admin UI; NULL = default chip color */
+    color: text("color"),
+    /** lead | vip | complaint | spam | custom */
+    kind: text("kind").notNull().default("custom"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    // one tag name per tenant — the upsert key for the seeded quick-tags
+    uniqueIndex("tags_tenant_name_idx").on(t.tenantId, t.name),
+    tenantIsolation(),
+  ],
+);
+
+/**
+ * SPEC §11.4 — conversation↔tag join. tenant_id carried (child table) + FORCE
+ * RLS. Composite PK (tenant_id, conversation_id, tag_id) is both the identity
+ * and the "one tag per conversation" uniqueness.
+ */
+export const conversationTags = pgTable(
+  "conversation_tags",
+  {
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    conversationId: uuid("conversation_id")
+      .notNull()
+      .references(() => conversations.id, { onDelete: "cascade" }),
+    tagId: uuid("tag_id")
+      .notNull()
+      .references(() => tags.id, { onDelete: "cascade" }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.tenantId, t.conversationId, t.tagId] }),
+    index("conversation_tags_tag_idx").on(t.tagId),
+    tenantIsolation(),
+  ],
+);
+
+/**
+ * SPEC §11.4 — end-user↔tag join (the CRM profile side). Same shape/rules as
+ * conversation_tags.
+ */
+export const endUserTags = pgTable(
+  "end_user_tags",
+  {
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    endUserId: uuid("end_user_id")
+      .notNull()
+      .references(() => endUsers.id, { onDelete: "cascade" }),
+    tagId: uuid("tag_id")
+      .notNull()
+      .references(() => tags.id, { onDelete: "cascade" }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.tenantId, t.endUserId, t.tagId] }),
+    index("end_user_tags_tag_idx").on(t.tagId),
+    tenantIsolation(),
+  ],
+);
+
+/**
+ * SPEC §14.4 — handoff & alert routing. One row per (event, channel) a tenant
+ * wants notified. Fanned out by the §14.4 notifier when a handoff/new order
+ * fires or credits run low.
+ */
+export const notificationRoutes = pgTable(
+  "notification_routes",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    /** handoff | new_order | low_credits */
+    event: text("event").notNull(),
+    /** telegram | email */
+    channel: text("channel").notNull(),
+    /** telegram: {chat_id, message_thread_id?}; email: {email} */
+    target: jsonb("target").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    // one route per (event, channel) per tenant — the config upsert key
+    uniqueIndex("notification_routes_tenant_event_channel_idx").on(
+      t.tenantId,
+      t.event,
+      t.channel,
+    ),
+    tenantIsolation(),
+  ],
+);
+
+/**
+ * SPEC §11.3 — the member-linking deep link for Telegram button auth. The
+ * admin panel mints a one-time nonce and shows t.me/YourPlatformBot?start=
+ * <nonce> (Telegram caps the /start payload at 64 chars). On first `/start`
+ * the webhook resolves the nonce, stamps tenant_members.telegram_user_id, and
+ * consumes it (consumed_at) so a leaked or replayed link cannot rebind.
+ *
+ * The composite FK (tenant_id, tenant_member_user_id) → tenant_members
+ * (tenant_id, user_id) guarantees a nonce always points at a real member of
+ * its tenant; ON DELETE CASCADE drops dangling nonces when the membership goes.
+ * tenant_id + FORCE RLS; the admin panel mints it inside withTenant(tenantId),
+ * and the webhook resolves the nonce cross-tenant via the dispatcher role then
+ * re-enters withTenant to consume it.
+ */
+export const telegramLinkNonces = pgTable(
+  "telegram_link_nonces",
+  {
+    /** random ≤64-char nonce, supplied by the admin panel (no default) */
+    nonce: text("nonce").primaryKey(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    /** the member this link will bind a Telegram account to */
+    tenantMemberUserId: text("tenant_member_user_id").notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    /** NULL while unused; set to now() on first /start so replays cannot rebind */
+    consumedAt: timestamp("consumed_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.tenantId, t.tenantMemberUserId],
+      foreignColumns: [tenantMembers.tenantId, tenantMembers.userId],
+      name: "telegram_link_nonces_member_fk",
+    }).onDelete("cascade"),
+    index("telegram_link_nonces_expires_idx").on(t.expiresAt),
     tenantIsolation(),
   ],
 );

@@ -14,10 +14,10 @@
  */
 import type { HandoffNotifier } from "@chaty/agent";
 import {
-  LoggingNotifier,
   type LowCreditsAlert,
   type Notifier,
 } from "@chaty/core";
+import { FanoutNotifier } from "../notify";
 import type { RateLimiter } from "./rate-limit";
 import { DAY_MS } from "./constants";
 import { getLastLines } from "./conversation";
@@ -29,9 +29,14 @@ export function adminBaseUrl(env: Record<string, string | undefined> = process.e
   return raw.replace(/\/+$/, "");
 }
 
-/** The default owner Notifier until the §17.4 email provider lands. */
+/**
+ * The owner Notifier the chat handler injects for handoff / low-credit alerts
+ * (§14.4). FanoutNotifier reads the tenant's notification_routes and dispatches
+ * through the credential-gated platform Telegram bot while still emitting the v1
+ * structured audit line; it no-ops safely when TELEGRAM_BOT_TOKEN is unset.
+ */
 export function resolveNotifier(): Notifier {
-  return new LoggingNotifier();
+  return new FanoutNotifier();
 }
 
 /**

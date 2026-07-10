@@ -34,7 +34,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { ADMIN_TEST_URL, APP_TEST_URL, REPO_ROOT } from "./helpers.js";
+import { ADMIN_TEST_URL, APP_TEST_URL, REPO_ROOT, adminPool } from "./helpers.js";
 
 export const HTTP_PORT = 3100;
 export const BASE_URL = `http://127.0.0.1:${HTTP_PORT}`;
@@ -195,7 +195,25 @@ export async function startWebServer(
       });
       if (res.ok) {
         const body = (await res.json()) as { ok?: unknown };
-        if (body.ok === true) return { baseUrl: BASE_URL, stop };
+        if (body.ok === true) {
+          // §14.1 anti-abuse: POST /api/admin/bootstrap increments a durable
+          // per-source-IP counter (`signup:ip:<ip>`, cap 10/hour, rate_counters
+          // table). Every HTTP suite bootstraps from the same 127.0.0.1, so the
+          // counter accumulates across files within one run and a later suite
+          // would 429 as more server-backed files are added. Reset that bucket at
+          // each boot so every file starts from a clean signup budget (no isolation
+          // test asserts on the signup limit; the limiter itself is unit-tested in
+          // apps/web with the in-memory limiter). Best-effort — a stale counter, not
+          // a fatal, on the rare miss.
+          try {
+            await adminPool().query(
+              `delete from rate_counters where bucket like 'signup:%'`,
+            );
+          } catch {
+            /* best-effort — worst case a later bootstrap sees the shared budget */
+          }
+          return { baseUrl: BASE_URL, stop };
+        }
       }
     } catch {
       // not up yet — keep polling

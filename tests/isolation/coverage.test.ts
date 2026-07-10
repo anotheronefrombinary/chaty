@@ -105,8 +105,10 @@ const policies = (
 
 describe("RLS coverage guard", () => {
   it("finds the schema (sanity floor)", () => {
-    expect(allPublicTables.length).toBeGreaterThanOrEqual(16);
-    expect(tenantTables.length).toBeGreaterThanOrEqual(11);
+    // Floors stop an empty/wrong database from vacuously passing the matrix.
+    // Post-phase-2: 29 public base tables, 20 carrying tenant_id (was 21 / 12).
+    expect(allPublicTables.length).toBeGreaterThanOrEqual(24);
+    expect(tenantTables.length).toBeGreaterThanOrEqual(18);
   });
 
   it("every tenant_id table has ENABLE ROW LEVEL SECURITY", () => {

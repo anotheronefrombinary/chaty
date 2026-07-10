@@ -7,19 +7,40 @@
  * fire real notifications without the domain/agent layers knowing HOW they are
  * delivered (email vs Telegram vs log).
  *
- * v1 default: LoggingNotifier — structured JSON to the process log. Real dispatch
- * (transactional email, phase-2 Telegram bot) lands behind the §17.4 provider
- * decision; EmailNotifier / TelegramNotifier are STUBS here with explicit TODO
- * markers so the wiring is in place and the failure mode is loud, never silent.
+ * v1 default: LoggingNotifier — structured JSON to the process log. EmailNotifier
+ * stays a STUB behind the §17.4 provider decision. TelegramNotifier + SheetsNotifier
+ * are REAL (phase 2, §11.3): they dispatch through injected, credential-gated
+ * clients (`TelegramApi` / `SheetsApi` from ./telegram, ./sheets) and fall back to
+ * a loud no-op log when TELEGRAM_BOT_TOKEN / GOOGLE_SA_JSON are unset — the client
+ * resolvers return null, and every method here is best-effort and never throws.
  *
- * Pure module: no DB, no HTTP client of its own. The handler enriches payloads
- * (fetching the §14.4 "last three lines" + building the admin deep link) before
- * calling handoff(); the Notifier only delivers.
+ * The transport lives in ./telegram + ./sheets (injectable `fetch`), so the whole
+ * path is unit-testable with a fake HTTP client and no live credentials.
  *
  * Exposed via the @chaty/core root barrel (the package.json `exports` map is
  * frozen — same pattern as ./facts and ./anon-token; the integrator adds a
  * "./notify" subpath later).
  */
+
+import {
+  orderActionKeyboard,
+  type InlineKeyboardButton,
+  type InlineKeyboardMarkup,
+  type TelegramApi,
+  type TelegramCallResult,
+} from "./telegram";
+import {
+  DEFAULT_SHEET_NAME,
+  findStatusCell,
+  orderRowValues,
+  type OrderRowInput,
+  type SheetsApi,
+} from "./sheets";
+
+// Re-exported through the @chaty/core root barrel (exports map frozen) so the
+// web webhook + integrations layers import the transport from @chaty/core.
+export * from "./telegram";
+export * from "./sheets";
 
 // ---------------------------------------------------------------------------
 // Event payloads
@@ -222,57 +243,197 @@ export class EmailNotifier implements Notifier {
 }
 
 // ---------------------------------------------------------------------------
-// TelegramNotifier — STUB (phase-2 platform bot)
+// TelegramNotifier — REAL (phase-2 platform bot, §11.3/§14.4)
 // ---------------------------------------------------------------------------
 
 export interface TelegramNotifierConfig {
   /** Platform-bot chat id (notification_routes(channel='telegram'), §14.4). */
-  chatId: string;
-  /** Optional forum topic id for the tenant's thread. */
-  messageThreadId?: string;
+  chatId: string | number;
+  /** Optional forum topic thread id for the tenant's chosen topic (§11.3). */
+  messageThreadId?: number;
+}
+
+/** Short, human 8-char order handle for messages (never the money). */
+function shortId(id: string): string {
+  return id.replace(/-/g, "").slice(0, 8);
 }
 
 /**
- * STUB. Phase-2 (§11.1): the platform Telegram bot posts alerts to the owner's
- * group/topic. Until the bot exists this logs a loud "not implemented" line and
- * returns — best-effort, never throwing.
- *
- * TODO(telegram-bot, §11.1/§14.4): call the Bot API sendMessage with chatId +
- * message_thread_id; the handoff message carries the deep link as an inline
- * button so the owner taps straight into the admin conversation.
+ * Posts owner-facing alerts into the tenant's Telegram group/topic through the
+ * ONE platform bot. Constructed with a resolved `TelegramApi` (or null when the
+ * bot token is unset → loud no-op log). New-order alerts carry the §11.3
+ * Confirm / Cancel / Mark-shipped inline buttons (callback_data = {action,
+ * orderId}); handoff carries the §14.4 admin deep link as a URL button.
+ * Best-effort: a Bot API failure never propagates.
  */
 export class TelegramNotifier implements Notifier {
+  private readonly api: TelegramApi | null;
   private readonly config: TelegramNotifierConfig;
   private readonly log: NotifyLogSink;
 
-  constructor(config: TelegramNotifierConfig, log: NotifyLogSink = defaultSink) {
+  constructor(
+    api: TelegramApi | null,
+    config: TelegramNotifierConfig,
+    log: NotifyLogSink = defaultSink,
+  ) {
+    this.api = api;
     this.config = config;
     this.log = log;
   }
 
-  private todo(event: NotifyLogRecord["event"], payload: unknown): void {
+  private noop(event: NotifyLogRecord["event"], payload: unknown): void {
     this.log({
       event,
-      stub: "TelegramNotifier",
-      todo: "wire the phase-2 platform Telegram bot (§11.1)",
+      channel: "telegram",
+      delivered: false,
+      configured: false,
+      reason: "TELEGRAM_BOT_TOKEN unset — no platform bot",
       chatId: this.config.chatId,
       ...(this.config.messageThreadId ? { messageThreadId: this.config.messageThreadId } : {}),
       payload,
     });
   }
 
+  private async send(text: string, replyMarkup?: InlineKeyboardMarkup): Promise<TelegramCallResult | null> {
+    if (!this.api) return null;
+    return this.api.sendMessage({
+      chatId: this.config.chatId,
+      text,
+      ...(this.config.messageThreadId !== undefined ? { messageThreadId: this.config.messageThreadId } : {}),
+      ...(replyMarkup ? { replyMarkup } : {}),
+    });
+  }
+
   async handoff(payload: HandoffAlert): Promise<void> {
-    // TODO(telegram-bot): sendMessage with the §14.4 deep-link button.
-    this.todo("handoff", payload);
+    if (!this.api) return this.noop("handoff", payload);
+    const lines = [
+      "🙋 A customer needs a human",
+      payload.reason ? `Reason: ${payload.reason}` : "",
+      ...(payload.contactEmail ? [`Email: ${payload.contactEmail}`] : []),
+      ...(payload.contactPhone ? [`Phone: ${payload.contactPhone}`] : []),
+      "",
+      ...payload.lastLines,
+    ].filter((l) => l !== "");
+    await this.send(lines.join("\n"), {
+      inline_keyboard: [[{ text: "Open conversation", url: payload.deepLink }]],
+    });
   }
 
   async lowCredits(payload: LowCreditsAlert): Promise<void> {
-    // TODO(telegram-bot): low-balance alert to the owner's topic.
-    this.todo("low_credits", payload);
+    if (!this.api) return this.noop("low_credits", payload);
+    const text =
+      payload.kind === "zero"
+        ? `⚠️ ${payload.tenantName}: credit balance reached 0 — the assistant is now offline until you top up.`
+        : `⚠️ ${payload.tenantName}: credits are running low (${payload.creditBalance} left).`;
+    await this.send(text);
   }
 
   async newOrder(payload: NewOrderAlert): Promise<void> {
-    // TODO(telegram-bot): phase-2 order alert to the owner's topic.
-    this.todo("new_order", payload);
+    if (!this.api) return this.noop("new_order", payload);
+    const text = [
+      "🛒 New order",
+      `#${shortId(payload.orderId)}`,
+      `Total: ${payload.total} ${payload.currency}`,
+    ].join("\n");
+    const actions = orderActionKeyboard(payload.orderId, "new");
+    const rows: InlineKeyboardButton[][] = [
+      ...(actions ? actions.inline_keyboard : []),
+      [{ text: "Open in admin", url: payload.deepLink }],
+    ];
+    await this.send(text, { inline_keyboard: rows });
+  }
+
+  /**
+   * Post a short status-change line into the topic (SPEC §11.3: "every status
+   * change also posts a reply in the Telegram topic"). Called by the web
+   * order-sync fan-out on both admin and Telegram-button transitions.
+   */
+  async orderStatusChanged(input: {
+    orderId: string;
+    fromStatus: string;
+    toStatus: string;
+    total: string;
+    currency: string;
+    byLabel?: string;
+    deepLink: string;
+  }): Promise<void> {
+    if (!this.api) {
+      return this.noop("new_order", { kind: "status_change", ...input });
+    }
+    const by = input.byLabel ? ` by ${input.byLabel}` : "";
+    const text = [
+      `#${shortId(input.orderId)} — ${input.fromStatus} → ${input.toStatus}${by}`,
+      `Total: ${input.total} ${input.currency}`,
+    ].join("\n");
+    await this.send(text, {
+      inline_keyboard: [[{ text: "Open in admin", url: input.deepLink }]],
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// SheetsNotifier — REAL (phase-2 Google Sheets sync, §11.3)
+// ---------------------------------------------------------------------------
+
+export interface SheetsNotifierConfig {
+  spreadsheetId: string;
+  /** tab name; defaults to the "Orders" sheet layout in ./sheets. */
+  sheetName?: string;
+}
+
+/**
+ * Appends one row per order and updates the status cell on change (SPEC §11.3).
+ * Constructed with a resolved `SheetsApi` (or null when GOOGLE_SA_JSON is unset
+ * → loud no-op log). Best-effort: a Sheets API failure never propagates.
+ */
+export class SheetsNotifier {
+  private readonly api: SheetsApi | null;
+  private readonly spreadsheetId: string;
+  private readonly sheetName: string;
+  private readonly log: NotifyLogSink;
+
+  constructor(
+    api: SheetsApi | null,
+    config: SheetsNotifierConfig,
+    log: NotifyLogSink = defaultSink,
+  ) {
+    this.api = api;
+    this.spreadsheetId = config.spreadsheetId;
+    this.sheetName = config.sheetName ?? DEFAULT_SHEET_NAME;
+    this.log = log;
+  }
+
+  private noop(kind: string, payload: unknown): void {
+    this.log({
+      event: "new_order",
+      channel: "sheets",
+      delivered: false,
+      configured: false,
+      reason: "GOOGLE_SA_JSON unset — no service account",
+      kind,
+      spreadsheetId: this.spreadsheetId,
+      payload,
+    });
+  }
+
+  async appendOrder(row: OrderRowInput): Promise<void> {
+    if (!this.api) return this.noop("append", row);
+    const res = await this.api.appendRow(this.spreadsheetId, this.sheetName, orderRowValues(row));
+    if (!res.ok) {
+      this.log({ event: "new_order", channel: "sheets", delivered: false, configured: true, error: res.error ?? "append_failed", orderId: row.orderId });
+    }
+  }
+
+  async updateOrderStatus(orderId: string, status: string): Promise<void> {
+    if (!this.api) return this.noop("status", { orderId, status });
+    const cell = await findStatusCell(this.api, this.spreadsheetId, this.sheetName, orderId);
+    if (!cell) {
+      this.log({ event: "new_order", channel: "sheets", delivered: false, configured: true, reason: "row_not_found", orderId });
+      return;
+    }
+    const res = await this.api.updateValues(this.spreadsheetId, cell, [[status]]);
+    if (!res.ok) {
+      this.log({ event: "new_order", channel: "sheets", delivered: false, configured: true, error: res.error ?? "update_failed", orderId });
+    }
   }
 }

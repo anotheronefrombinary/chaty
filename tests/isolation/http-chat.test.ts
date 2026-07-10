@@ -457,6 +457,10 @@ const COVERED_ALL: CoveredRoute[] = [
   // covered by http-billing.test.ts (no-secret-leak + unknown-key 401).
   { method: "GET", route: "/v1/widget/config" },
   { method: "OPTIONS", route: "/v1/widget/config" },
+  // §11.4 persistent takeover SSE channel — cross-tenant + within-tenant IDOR
+  // (foreign/other-visitor → 403 forbidden_conversation, owner → 200 stream)
+  // matrix in http-orders.test.ts.
+  { method: "GET", route: "/v1/stream" },
   // --- admin surface (app/api/admin/**) — matrix in http.test.ts ---
   { method: "PUT", route: "/api/admin/agent-settings" },
   { method: "POST", route: "/api/admin/bootstrap" },
@@ -490,8 +494,35 @@ const COVERED_ALL: CoveredRoute[] = [
   { method: "GET", route: "/api/admin/billing/packs" },
   { method: "GET", route: "/api/admin/handoffs" },
   { method: "GET", route: "/api/admin/usage" },
+  // §11.4 conversation-analysis rollup — cross-tenant + 401 matrix in http.test.ts.
+  { method: "GET", route: "/api/admin/analytics" },
   { method: "GET", route: "/api/admin/widget-settings" },
   { method: "PUT", route: "/api/admin/widget-settings" },
+  // integrations / notification routing (SPEC §11.3/§14.4) — matrix in http.test.ts.
+  { method: "GET", route: "/api/admin/integrations" },
+  { method: "POST", route: "/api/admin/integrations/telegram/link" },
+  { method: "GET", route: "/api/admin/integrations/routes" },
+  { method: "POST", route: "/api/admin/integrations/routes" },
+  { method: "DELETE", route: "/api/admin/integrations/routes/[id]" },
+  { method: "POST", route: "/api/admin/integrations/sheets" },
+  { method: "DELETE", route: "/api/admin/integrations/sheets" },
+  // phase 2: orders (§11.3), tags (§11.4), and the conversation marking +
+  // human-takeover sub-routes — cross-tenant + 401 matrix in http-orders.test.ts
+  // (plus the 401 sweep in http.test.ts).
+  { method: "GET", route: "/api/admin/orders" },
+  { method: "GET", route: "/api/admin/orders/[id]" },
+  { method: "PATCH", route: "/api/admin/orders/[id]" },
+  { method: "GET", route: "/api/admin/orders/connections" },
+  { method: "GET", route: "/api/admin/tags" },
+  { method: "POST", route: "/api/admin/tags" },
+  { method: "DELETE", route: "/api/admin/tags/[tagId]" },
+  { method: "POST", route: "/api/admin/conversations/[id]/takeover" },
+  { method: "POST", route: "/api/admin/conversations/[id]/handback" },
+  { method: "POST", route: "/api/admin/conversations/[id]/reply" },
+  { method: "GET", route: "/api/admin/conversations/[id]/tags" },
+  { method: "POST", route: "/api/admin/conversations/[id]/tags" },
+  { method: "DELETE", route: "/api/admin/conversations/[id]/tags" },
+  { method: "PUT", route: "/api/admin/conversations/[id]/tags" },
   // --- platform owner console (app/api/platform/**) — the SECURITY-CRITICAL
   // god-mode surface. Full 404-for-normal-user sweep + audited/tenant-scoped
   // impersonation matrix live in http-platform.test.ts. ---
@@ -520,12 +551,13 @@ describe("full-api route inventory guard (apps/web/src/app/{api,v1})", () => {
   const coveredKeys = COVERED_ALL.map((e) => `${e.method} ${e.route}`);
 
   it("finds the widget + admin API on disk (sanity floor)", () => {
-    // 5 public /v1 handlers (incl. widget/config GET + OPTIONS) + 31 admin +
-    // 7 platform handlers as of week 6 (conversations, onboarding, and the whole
-    // /api/platform/* console) — an empty/renamed directory must fail loudly, not
-    // vacuously pass the comparison below.
-    expect(publicEndpoints.length).toBeGreaterThanOrEqual(3);
-    expect(discoveredKeys.length).toBeGreaterThanOrEqual(40);
+    // 6 public /v1 handlers (widget/config GET + OPTIONS, anon-token, chat,
+    // handoff/contact, and the phase-2 /v1/stream GET) + 53 admin (phase 2 added
+    // orders/tags + the conversation marking/takeover sub-routes) + 7 platform
+    // handlers — an empty/renamed directory must fail loudly, not vacuously pass
+    // the comparison below.
+    expect(publicEndpoints.length).toBeGreaterThanOrEqual(4);
+    expect(discoveredKeys.length).toBeGreaterThanOrEqual(55);
   });
 
   it("every route on disk (api/** + v1/**) is covered by an isolation matrix", () => {

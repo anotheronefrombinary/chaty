@@ -4,7 +4,7 @@
  * Exercises the customer-facing search_products EXISTS guard, the
  * get_product_details full-coverage rule, the fact tools, and the handoff write.
  */
-import { closePools, conversations, getAppDb, tenants, withTenant } from "@chaty/db";
+import { closePools, conversations, messages, orders, getAppDb, tenants, withTenant } from "@chaty/db";
 import { createProduct, drizzleOperators, updateProduct, upsertBusinessFact } from "@chaty/core";
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -265,5 +265,117 @@ describe("request_human_handoff", () => {
     expect(after.email).toBe("buyer@example.com");
     expect(notices).toHaveLength(1);
     expect(notices[0]?.contactEmail).toBe("buyer@example.com");
+  });
+});
+
+describe("order tools — preview_order + create_order (§11.3, two-phase)", () => {
+  async function freshConversation(): Promise<string> {
+    return withTenant(tenantId, async (tx) => {
+      const [c] = await tx
+        .insert(conversations)
+        .values({ tenantId })
+        .returning({ id: conversations.id });
+      return c!.id;
+    });
+  }
+
+  interface PreviewOk {
+    ok: true;
+    total: string;
+    currency: string;
+    confirmation_token: string;
+    lines: Array<{ unitPrice: string; lineTotal: string }>;
+  }
+  interface ToolFail {
+    ok: false;
+    reason?: string;
+    error?: string;
+  }
+  interface CreateOk {
+    ok: true;
+    orderId: string;
+    total: string;
+    currency: string;
+  }
+
+  it("prices server-side, enforces the turn boundary, then places the order + notifies", async () => {
+    const convId = await freshConversation();
+    const placed: Array<{ orderId: string; total: string }> = [];
+    const t = makeTools({
+      tenantId,
+      conversationId: convId,
+      mode: "widget",
+      orderNotifier: {
+        async newOrder(e) {
+          placed.push({ orderId: e.orderId, total: e.total });
+        },
+      },
+    });
+
+    const preview = await call<PreviewOk | ToolFail>(t, "preview_order", {
+      items: [{ productId: teeId, selectedOptions: { Size: "M" }, qty: 2 }],
+      contact: { name: "Jane", address: "1 Rd" },
+    });
+    expect(preview.ok).toBe(true);
+    if (!preview.ok) return;
+    expect(preview.total).toBe("24.00"); // 12.00 × 2, server-computed
+    expect(preview.currency).toBe("USD");
+    expect(preview.lines[0]).toMatchObject({ unitPrice: "12.00", lineTotal: "24.00" });
+
+    // Same turn (no customer message yet) → refused.
+    const early = await call<CreateOk | ToolFail>(t, "create_order", {
+      confirmationToken: preview.confirmation_token,
+    });
+    expect(early).toEqual({ ok: false, reason: "not_confirmed" });
+    expect(placed).toHaveLength(0);
+
+    // Customer confirms on a later turn.
+    await withTenant(tenantId, async (tx) => {
+      await tx.insert(messages).values({
+        tenantId,
+        conversationId: convId,
+        role: "user",
+        content: "yes",
+        createdAt: new Date(Date.now() + 60_000),
+      });
+    });
+
+    const created = await call<CreateOk | ToolFail>(t, "create_order", {
+      confirmationToken: preview.confirmation_token,
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    expect(created.total).toBe("24.00");
+    expect(placed).toEqual([{ orderId: created.orderId, total: "24.00" }]);
+
+    const row = await withTenant(tenantId, async (tx) => {
+      const { and, eq } = drizzleOperators(tx);
+      const [o] = await tx
+        .select()
+        .from(orders)
+        .where(and(eq(orders.id, created.orderId), eq(orders.tenantId, tenantId)));
+      return o;
+    });
+    expect(row?.status).toBe("new");
+    expect(row?.total).toBe("24.00");
+
+    // Replay the token → single-use rejects it; no second notification.
+    const replay = await call<CreateOk | ToolFail>(t, "create_order", {
+      confirmationToken: preview.confirmation_token,
+    });
+    expect(replay).toEqual({ ok: false, reason: "already_used" });
+    expect(placed).toHaveLength(1);
+  });
+
+  it("returns needs_options when the customer has not chosen a variant", async () => {
+    const convId = await freshConversation();
+    const t = makeTools({ tenantId, conversationId: convId, mode: "widget" });
+    const preview = await call<{ ok: boolean; issues?: Array<{ reason: string }> }>(
+      t,
+      "preview_order",
+      { items: [{ productId: teeId, qty: 1 }] },
+    );
+    expect(preview.ok).toBe(false);
+    expect(preview.issues?.[0]?.reason).toBe("needs_options");
   });
 });

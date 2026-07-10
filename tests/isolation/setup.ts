@@ -9,7 +9,8 @@
  *    membership (+ a spare membership-less user for the tenant_members
  *    fixture), one product with one variant, a document with an
  *    embedded chunk, an end user, a conversation with a user→assistant→tool
- *    message chain, credit_ledger rows, and business_facts.
+ *    message chain, credit_ledger rows, business_facts, and the phase-2
+ *    parents (one order, one tag) the order_events / *_tags fixtures hang off.
  *
  * Seeding runs as chaty_admin (superuser) on purpose: creating tenants
  * precedes any tenant GUC. Everything the tests *assert* runs as chaty_app.
@@ -159,6 +160,30 @@ async function seedTenant(t: SeededTenant, embeddingSeed: number): Promise<void>
         JSON.stringify({ mon_fri: "10:00-19:00" }),
         JSON.stringify(`+995 32 000 000${t.label === "A" ? "1" : "2"}`),
       ],
+    );
+
+    // phase-2 parents: one order (parent of the order_events fixture) and one
+    // tag (parent of the conversation_tags / end_user_tags fixtures). total is
+    // recorded, never trusted — a seed value here, resolved server-side in prod.
+    await client.query(
+      `insert into orders (id, tenant_id, conversation_id, end_user_id, status, items, total, currency, customer_name, source)
+       values ($1, $2, $3, $4, 'new', $5, '10.00', $6, $7, 'agent')`,
+      [
+        t.orderId,
+        t.tenantId,
+        t.conversationId,
+        t.endUserId,
+        JSON.stringify([
+          { variant_id: t.variantId, name: `Seed Product ${t.label}`, option_values: {}, qty: 1, unit_price: "10.00" },
+        ]),
+        t.currency,
+        `Visitor ${t.label}`,
+      ],
+    );
+    await client.query(
+      `insert into tags (id, tenant_id, name, color, kind)
+       values ($1, $2, 'VIP', '#ffd700', 'vip')`,
+      [t.tagId, t.tenantId],
     );
 
     await client.query("commit");

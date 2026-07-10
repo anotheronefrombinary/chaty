@@ -39,6 +39,7 @@ import {
   type UIMessage,
 } from "ai";
 import type { SharedV2ProviderOptions } from "@ai-sdk/provider";
+import type { OrderNotifier } from "@chaty/core";
 import { getModelProvider, type ModelHandle } from "./model/index";
 import { computeToolDesc, renderSystemPrompt } from "./prompt/index";
 import { makeTools, type HandoffNotifier } from "./tools/index";
@@ -73,6 +74,22 @@ export interface AgentConversationView {
   id: string;
 }
 
+/**
+ * A previewed-but-unconfirmed order carried across turns (SPEC §11.3 two-phase
+ * flow). The handler persists the preview_order result and replays it here so
+ * that, when the customer confirms on a LATER turn, the run loop can both remind
+ * the model an order is pending AND hand create_order the exact token (the
+ * transcript history strips tool results, so the token is otherwise lost).
+ */
+export interface PendingOrder {
+  /** The confirmation_token from the prior turn's preview_order. */
+  token: string;
+  /** The human summary the model read back, re-shown so it need not re-derive it. */
+  summary: string;
+  /** Absolute expiry, unix seconds — a stale preview is not surfaced. */
+  expiresAt: number;
+}
+
 export interface AgentHistoryMessage {
   role: "user" | "assistant";
   content: string;
@@ -88,6 +105,10 @@ export interface RunAgentInput {
   mode: AgentMode;
   /** Injected handoff notifier (email/Telegram). Default no-op. */
   notifier?: HandoffNotifier;
+  /** Injected new-order notifier (§11.3 fan-out) forwarded to create_order. Default no-op. */
+  orderNotifier?: OrderNotifier;
+  /** A prior turn's previewed order awaiting the customer's confirmation (§11.3). */
+  pendingOrder?: PendingOrder;
   /** Precomputed TENANT_TOOL_DESC (sync-time cache). Computed on demand if omitted. */
   toolDesc?: string;
   /** Configured business-fact keys, for the prompt availability note (§16.1). */
@@ -346,6 +367,15 @@ function retrievedChunksFrom(
 /** Data-part carrying a structured tool result, so the widget builds cards without parsing prose. */
 type ChatyUIMessage = UIMessage<never, { toolResult: { toolName: string; output: unknown } }>;
 
+/**
+ * Order tool results carry the single-use confirmation_token (preview_order) and
+ * internal order ids (create_order). They drive the model + server-side wiring,
+ * NOT the widget UI — never forward them to the client stream (hygiene: no token
+ * on the wire, even though create_order is model-only, single-use, and
+ * turn-bounded). Product cards etc. still stream as before.
+ */
+const CLIENT_HIDDEN_TOOL_RESULTS = new Set(["preview_order", "create_order"]);
+
 function buildUiResponse(text: string, toolResults: ReadonlyArray<{ toolName: string; output: unknown }>): Response {
   const stream = createUIMessageStream<ChatyUIMessage>({
     execute({ writer }) {
@@ -354,6 +384,7 @@ function buildUiResponse(text: string, toolResults: ReadonlyArray<{ toolName: st
       writer.write({ type: "text-delta", id, delta: text });
       writer.write({ type: "text-end", id });
       for (const tr of toolResults) {
+        if (CLIENT_HIDDEN_TOOL_RESULTS.has(tr.toolName)) continue;
         writer.write({
           type: "data-toolResult",
           data: { toolName: tr.toolName, output: tr.output },
@@ -405,6 +436,16 @@ export async function runAgent(input: RunAgentInput): Promise<AgentRun> {
   const mp = getModelProvider(env);
   const modelId = readStringSetting(input.tenant.settings, "model");
 
+  // §11.3 two-phase orders: a still-valid previewed order from a prior turn.
+  // When present, the customer may be confirming it THIS turn, so we (a) never
+  // take the tool-less smalltalk shortcut (a bare "ok" must reach create_order),
+  // (b) remind the model an order is pending, and (c) thread the exact token to
+  // create_order (below). An expired preview is ignored.
+  const pending =
+    input.pendingOrder && input.pendingOrder.expiresAt > Math.floor(Date.now() / 1000)
+      ? input.pendingOrder
+      : undefined;
+
   // Key routing (§5.4): WIDGET traffic rides the tenant key (null fails closed);
   // PLAYGROUND rides the internal/master key (§14.2).
   const handle: ModelHandle =
@@ -434,7 +475,9 @@ export async function runAgent(input: RunAgentInput): Promise<AgentRun> {
   const modelInfo = { provider: handle.provider, modelId: handle.modelId };
 
   // (e) SMALLTALK: no tools, buffered-and-scanned behind the §4 tripwire.
-  if (classifiedSmalltalk) {
+  // Skipped when an order is pending confirmation — a terse "ok/yes" must be
+  // able to reach create_order, which only exists on the factual (tools) path.
+  if (classifiedSmalltalk && !pending) {
     const draft = await generateSmalltalk(handle, rendered.system, messages, input.providerOptions);
     if (!smalltalkTripped(draft.text)) {
       return buildRun({
@@ -468,11 +511,25 @@ export async function runAgent(input: RunAgentInput): Promise<AgentRun> {
       ...(searchQuery ? { searchQuery } : {}),
       ...(toolDesc ? { toolDesc } : {}),
       ...(input.notifier ? { notifier: input.notifier } : {}),
+      ...(input.orderNotifier ? { orderNotifier: input.orderNotifier } : {}),
+      ...(pending ? { pendingOrderToken: pending.token } : {}),
     });
+
+  // A previewed order awaits confirmation: remind the model so a customer "yes"
+  // this turn triggers create_order (the token itself is threaded server-side
+  // via pendingOrderToken, so the model does not need to reproduce it).
+  const factualSystem = pending
+    ? `${rendered.system}\n\n[Pending order — awaiting confirmation]\n` +
+      `You previewed this order last turn: ${pending.summary}\n` +
+      `If the customer's latest message confirms it (e.g. "yes", "ok", "place it"), ` +
+      `call create_order now (pass the confirmation_token you were given). If they ask ` +
+      `for changes, call preview_order again instead. Never invent prices or re-ask for ` +
+      `details you already collected.`
+    : rendered.system;
 
   // (d) buffer → §16.4 guards → regenerate once → honest handoff fallback.
   const violations: GuardViolationRecord[] = [];
-  const first = await generateFactual(handle, rendered.system, messages, toolset, input.providerOptions);
+  const first = await generateFactual(handle, factualSystem, messages, toolset, input.providerOptions);
   const verdict = factualBattery(first, allowedDomains);
 
   let final = first;
@@ -487,7 +544,7 @@ export async function runAgent(input: RunAgentInput): Promise<AgentRun> {
       "connect the customer with a human.";
     const second = await generateFactual(
       handle,
-      rendered.system,
+      factualSystem,
       messages,
       toolset,
       input.providerOptions,

@@ -92,20 +92,37 @@ export async function resolveConversation(
   });
 }
 
-/** Persist the customer's message. */
+/** Persist the customer's message and return its replay `seq` (for a NOTIFY wake). */
 export async function saveUserMessage(
   tenantId: string,
   conversationId: string,
   content: string,
-): Promise<void> {
-  await withTenant(tenantId, async (tx) => {
-    await tx.insert(messages).values({
-      tenantId,
-      conversationId,
-      role: "user",
-      content,
-    });
+): Promise<number> {
+  return withTenant(tenantId, async (tx) => {
+    const [row] = await tx
+      .insert(messages)
+      .values({
+        tenantId,
+        conversationId,
+        role: "user",
+        content,
+      })
+      .returning({ seq: messages.seq });
+    return Number(row?.seq ?? 0);
   });
+}
+
+/**
+ * A previewed-but-unconfirmed order (§11.3), persisted alongside the assistant
+ * reply so the NEXT turn's run loop can re-surface the confirmation_token (the
+ * §4 history window strips tool results). Storage is the message `tool_calls`
+ * jsonb (no schema change): when present the row holds the object shape
+ * `{ toolCalls, pendingOrder }`, which the transcript normalizer already reads.
+ */
+export interface PendingOrderRecord {
+  token: string;
+  summary: string;
+  expiresAt: number;
 }
 
 export interface AssistantMessageInput {
@@ -114,6 +131,8 @@ export interface AssistantMessageInput {
   toolCalls?: unknown;
   inputTokens?: number | undefined;
   outputTokens?: number | undefined;
+  /** A preview_order result from THIS turn awaiting confirmation next turn. */
+  pendingOrder?: PendingOrderRecord;
 }
 
 /**
@@ -127,6 +146,13 @@ export async function saveAssistantMessage(
   conversationId: string,
   input: AssistantMessageInput,
 ): Promise<void> {
+  // Fold a pending order into the tool_calls jsonb (object shape) so it rides the
+  // existing column; otherwise keep the bare array shape the widget path uses.
+  const toolCallsValue =
+    input.pendingOrder !== undefined
+      ? { toolCalls: input.toolCalls ?? [], pendingOrder: input.pendingOrder }
+      : input.toolCalls;
+
   await withTenant(tenantId, async (tx) => {
     await tx.insert(messages).values({
       tenantId,
@@ -134,11 +160,50 @@ export async function saveAssistantMessage(
       id: input.replyId,
       role: "assistant",
       content: input.text,
-      ...(input.toolCalls !== undefined ? { toolCalls: input.toolCalls } : {}),
+      ...(toolCallsValue !== undefined ? { toolCalls: toolCallsValue } : {}),
       ...(input.inputTokens !== undefined ? { inputTokens: input.inputTokens } : {}),
       ...(input.outputTokens !== undefined ? { outputTokens: input.outputTokens } : {}),
     });
   });
+}
+
+/**
+ * The still-valid pending order (if any) from the most recent assistant message —
+ * the §11.3 cross-turn bridge. Returns undefined when the last assistant turn did
+ * not preview an order, or when the preview has already expired. A consumed
+ * preview is naturally not returned: once create_order runs, the following
+ * assistant message carries no `pendingOrder`, so it stops being surfaced.
+ */
+export async function getPendingOrder(
+  tenantId: string,
+  conversationId: string,
+): Promise<PendingOrderRecord | undefined> {
+  const row = await withTenant(tenantId, async (tx) =>
+    tx.query.messages.findFirst({
+      columns: { toolCalls: true },
+      where: (m, { and, eq }) =>
+        and(
+          eq(m.tenantId, tenantId),
+          eq(m.conversationId, conversationId),
+          eq(m.role, "assistant"),
+        ),
+      orderBy: (m, { desc }) => [desc(m.seq)],
+    }),
+  );
+  const raw = row?.toolCalls;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const p = (raw as { pendingOrder?: unknown }).pendingOrder;
+  if (!p || typeof p !== "object") return undefined;
+  const rec = p as Record<string, unknown>;
+  if (
+    typeof rec.token !== "string" ||
+    typeof rec.summary !== "string" ||
+    typeof rec.expiresAt !== "number"
+  ) {
+    return undefined;
+  }
+  if (rec.expiresAt <= Math.floor(Date.now() / 1000)) return undefined;
+  return { token: rec.token, summary: rec.summary, expiresAt: rec.expiresAt };
 }
 
 /** Prior user/assistant turns, oldest→newest, capped — the agent's history window. */

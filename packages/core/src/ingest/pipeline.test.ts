@@ -194,7 +194,7 @@ async function getDocument(documentId: string) {
 
 async function getChunks(documentId: string) {
   return withTenant(tenantId, async (tx) => {
-    const { and, eq } = drizzleOperators(tx);
+    const { and, eq, sql } = drizzleOperators(tx);
     return tx
       .select({
         id: chunksTable.id,
@@ -205,7 +205,14 @@ async function getChunks(documentId: string) {
         metadata: chunksTable.metadata,
       })
       .from(chunksTable)
-      .where(and(eq(chunksTable.documentId, documentId), eq(chunksTable.tenantId, tenantId)));
+      .where(and(eq(chunksTable.documentId, documentId), eq(chunksTable.tenantId, tenantId)))
+      // The chunks table has no ordering column (metadata.position is always 0),
+      // so a bare SELECT returns rows in arbitrary heap order and the
+      // document-order assertions below flake. Order by physical insert order
+      // (ctid), which matches the single batched insert = document order here.
+      // Test-only: retrieval ranks by score, never chunk order, so production is
+      // unaffected.
+      .orderBy(sql`ctid`);
   });
 }
 

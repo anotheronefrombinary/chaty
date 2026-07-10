@@ -11,6 +11,7 @@
  *   GET /api/admin/conversations/insights?limit= → { unanswered: UnansweredQuestion[] }
  */
 import { apiFetch } from "@/lib/api";
+import type { Tag } from "@/components/tags/api";
 
 export const CONVERSATION_STATUSES = [
   "ai",
@@ -166,4 +167,106 @@ export function customerLabel(customer: ConversationCustomer): string {
     return `Visitor ${customer.anonId.slice(0, 8)}`;
   }
   return "Anonymous visitor";
+}
+
+// ---------------------------------------------------------------------------
+// §11.4 marking (tags / notes / orders) + takeover transport
+//
+// The marking bundle is served by GET /api/admin/conversations/:id/tags; the
+// takeover/reply/handback actions are the inbox-transport agent's routes under
+// /api/admin/conversations/:id/{takeover,reply,handback} and the live channel is
+// GET /v1/stream?conversation=… (see use-conversation-stream).
+// ---------------------------------------------------------------------------
+
+export type MarkingTarget = "conversation" | "customer";
+
+export interface OrderSummary {
+  id: string;
+  status: string;
+  /** numeric(12,2) string — never a float (§3). */
+  total: string;
+  currency: string;
+  itemCount: number;
+  createdAt: string | null;
+}
+
+export interface ConversationMarking {
+  conversation: Tag[];
+  /** null when the thread has no customer (end_user). */
+  customer: Tag[] | null;
+  hasCustomer: boolean;
+  customerId: string | null;
+  notes: string | null;
+  /** false until an `end_users.notes` column exists — UI degrades to read-only. */
+  notesAvailable: boolean;
+  orders: OrderSummary[];
+}
+
+export function getConversationMarking(id: string): Promise<ConversationMarking> {
+  return apiFetch<ConversationMarking>(
+    `/api/admin/conversations/${encodeURIComponent(id)}/tags`,
+  );
+}
+
+export function assignConversationTag(
+  id: string,
+  target: MarkingTarget,
+  tagId: string,
+): Promise<{ ok: true }> {
+  return apiFetch<{ ok: true }>(
+    `/api/admin/conversations/${encodeURIComponent(id)}/tags`,
+    { method: "POST", body: JSON.stringify({ target, tagId }) },
+  );
+}
+
+export function unassignConversationTag(
+  id: string,
+  target: MarkingTarget,
+  tagId: string,
+): Promise<{ ok: true }> {
+  const qs = new URLSearchParams({ target, tagId });
+  return apiFetch<{ ok: true }>(
+    `/api/admin/conversations/${encodeURIComponent(id)}/tags?${qs}`,
+    { method: "DELETE" },
+  );
+}
+
+export interface SaveNotesResult {
+  notesAvailable: boolean;
+  hasCustomer: boolean;
+  notes: string | null;
+}
+
+export function saveConversationNotes(
+  id: string,
+  notes: string,
+): Promise<SaveNotesResult> {
+  return apiFetch<SaveNotesResult>(
+    `/api/admin/conversations/${encodeURIComponent(id)}/tags`,
+    { method: "PUT", body: JSON.stringify({ notes }) },
+  );
+}
+
+export function takeoverConversation(id: string): Promise<{ ok: true; status: string }> {
+  return apiFetch<{ ok: true; status: string }>(
+    `/api/admin/conversations/${encodeURIComponent(id)}/takeover`,
+    { method: "POST" },
+  );
+}
+
+export function handbackConversation(id: string): Promise<{ ok: true; status: string }> {
+  return apiFetch<{ ok: true; status: string }>(
+    `/api/admin/conversations/${encodeURIComponent(id)}/handback`,
+    { method: "POST" },
+  );
+}
+
+export function replyToConversation(
+  id: string,
+  message: string,
+): Promise<{ ok: true; messageId: string; seq: number }> {
+  return apiFetch<{ ok: true; messageId: string; seq: number }>(
+    `/api/admin/conversations/${encodeURIComponent(id)}/reply`,
+    { method: "POST", body: JSON.stringify({ message }) },
+  );
 }

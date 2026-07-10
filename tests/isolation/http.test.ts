@@ -200,6 +200,8 @@ const COVERED_ENDPOINTS: CoveredEndpoint[] = [
   },
   { method: "GET", route: "/api/admin/handoffs", probePath: () => "/api/admin/handoffs" },
   { method: "GET", route: "/api/admin/usage", probePath: () => "/api/admin/usage" },
+  // §11.4 conversation-analysis rollup — cross-tenant assertion above; 401 sweep below.
+  { method: "GET", route: "/api/admin/analytics", probePath: () => "/api/admin/analytics" },
   {
     method: "GET",
     route: "/api/admin/widget-settings",
@@ -209,6 +211,106 @@ const COVERED_ENDPOINTS: CoveredEndpoint[] = [
     method: "PUT",
     route: "/api/admin/widget-settings",
     probePath: () => "/api/admin/widget-settings",
+  },
+  // --- integrations / notification routing (SPEC §11.3/§14.4) — every handler
+  // is requireTenant()+withTenant scoped; the service-layer tenant-isolation
+  // matrix lives in apps/web integrations.test.ts, and the 401 sweep below hits
+  // each of these live. No resource id in the URL is the session tenant's own. ---
+  { method: "GET", route: "/api/admin/integrations", probePath: () => "/api/admin/integrations" },
+  {
+    method: "POST",
+    route: "/api/admin/integrations/telegram/link",
+    probePath: () => "/api/admin/integrations/telegram/link",
+  },
+  {
+    method: "GET",
+    route: "/api/admin/integrations/routes",
+    probePath: () => "/api/admin/integrations/routes",
+  },
+  {
+    method: "POST",
+    route: "/api/admin/integrations/routes",
+    probePath: () => "/api/admin/integrations/routes",
+  },
+  {
+    method: "DELETE",
+    route: "/api/admin/integrations/routes/[id]",
+    probePath: () => `/api/admin/integrations/routes/${FALLBACK_UUID}`,
+  },
+  {
+    method: "POST",
+    route: "/api/admin/integrations/sheets",
+    probePath: () => "/api/admin/integrations/sheets",
+  },
+  {
+    method: "DELETE",
+    route: "/api/admin/integrations/sheets",
+    probePath: () => "/api/admin/integrations/sheets",
+  },
+  // --- phase 2: orders (§11.3), tags (§11.4), and the §11.4 conversation
+  // marking + human-takeover sub-routes. Every handler is requireTenant()+
+  // withTenant scoped, so the automatic 401 sweep below covers each live; the
+  // full cross-tenant matrix (foreign 404 / list scoping / status untouched /
+  // takeover-reply-handback lifecycle) lives in http-orders.test.ts. Id routes
+  // use the seeded convAId (or FALLBACK before it exists) — the sweep fires
+  // unauthenticated, so requireTenant answers 401 before any id is read. ---
+  { method: "GET", route: "/api/admin/orders", probePath: () => "/api/admin/orders" },
+  {
+    method: "GET",
+    route: "/api/admin/orders/[id]",
+    probePath: () => `/api/admin/orders/${FALLBACK_UUID}`,
+  },
+  {
+    method: "PATCH",
+    route: "/api/admin/orders/[id]",
+    probePath: () => `/api/admin/orders/${FALLBACK_UUID}`,
+  },
+  {
+    method: "GET",
+    route: "/api/admin/orders/connections",
+    probePath: () => "/api/admin/orders/connections",
+  },
+  { method: "GET", route: "/api/admin/tags", probePath: () => "/api/admin/tags" },
+  { method: "POST", route: "/api/admin/tags", probePath: () => "/api/admin/tags" },
+  {
+    method: "DELETE",
+    route: "/api/admin/tags/[tagId]",
+    probePath: () => `/api/admin/tags/${FALLBACK_UUID}`,
+  },
+  {
+    method: "POST",
+    route: "/api/admin/conversations/[id]/takeover",
+    probePath: () => `/api/admin/conversations/${convAId ?? FALLBACK_UUID}/takeover`,
+  },
+  {
+    method: "POST",
+    route: "/api/admin/conversations/[id]/handback",
+    probePath: () => `/api/admin/conversations/${convAId ?? FALLBACK_UUID}/handback`,
+  },
+  {
+    method: "POST",
+    route: "/api/admin/conversations/[id]/reply",
+    probePath: () => `/api/admin/conversations/${convAId ?? FALLBACK_UUID}/reply`,
+  },
+  {
+    method: "GET",
+    route: "/api/admin/conversations/[id]/tags",
+    probePath: () => `/api/admin/conversations/${convAId ?? FALLBACK_UUID}/tags`,
+  },
+  {
+    method: "POST",
+    route: "/api/admin/conversations/[id]/tags",
+    probePath: () => `/api/admin/conversations/${convAId ?? FALLBACK_UUID}/tags`,
+  },
+  {
+    method: "DELETE",
+    route: "/api/admin/conversations/[id]/tags",
+    probePath: () => `/api/admin/conversations/${convAId ?? FALLBACK_UUID}/tags`,
+  },
+  {
+    method: "PUT",
+    route: "/api/admin/conversations/[id]/tags",
+    probePath: () => `/api/admin/conversations/${convAId ?? FALLBACK_UUID}/tags`,
   },
 ];
 
@@ -599,6 +701,23 @@ httpDescribe("admin API over HTTP (real app on :3100, chaty_test)", () => {
       }
     });
 
+    it("GET /api/admin/analytics returns each caller's OWN analysis rollup (§11.4, tenant-scoped)", async () => {
+      // No id in the URL; getAnalysisAnalytics reads only through withTenant, so
+      // RLS scopes the rollup to the session tenant. Both fresh tenants report a
+      // well-formed (zero-filled) rollup of their own — neither sees the other.
+      const a = await api(jarA, "GET", "/api/admin/analytics");
+      const b = await api(jarB, "GET", "/api/admin/analytics");
+      expect(a.status, JSON.stringify(a.body)).toBe(200);
+      expect(b.status, JSON.stringify(b.body)).toBe(200);
+      for (const res of [a, b]) {
+        const body = rec(res.body);
+        expect(typeof body["analyzedConversations"]).toBe("number");
+        expect(typeof body["leadsCaptured"]).toBe("number");
+        expect(typeof body["unhappyConversations"]).toBe("number");
+        expect(Array.isArray(body["intents"]), "intents rollup").toBe(true);
+      }
+    });
+
     it("POST /api/admin/billing/checkout is owner + Stripe-key gated (503 when unconfigured)", async () => {
       // B is the owner of B; Stripe is unconfigured in the test env → the
       // key-gated 503 (not a client error). No foreign-tenant surface exists.
@@ -807,11 +926,12 @@ describe("route inventory guard (apps/web/src/app/api/admin)", () => {
   const coveredKeys = COVERED_ENDPOINTS.map((e) => `${e.method} ${e.route}`);
 
   it("finds the admin API on disk (sanity floor)", () => {
-    // 31 handlers as of week 6 (week 6 added conversations GET list/[id]/insights
-    // and onboarding GET/PATCH on top of the weeks 4-5 billing/usage/handoffs/
-    // widget-settings set) — an empty/renamed directory must fail loudly, not
-    // vacuously pass the coverage comparison below.
-    expect(discoveredKeys.length).toBeGreaterThanOrEqual(26);
+    // 53 handlers as of phase 2 (added orders GET + [id] GET/PATCH + connections,
+    // tags GET/POST + [tagId] DELETE, and the conversations [id]/{takeover,handback,
+    // reply,tags GET/POST/DELETE/PUT} marking + takeover surface on top of the
+    // week-6 set) — an empty/renamed directory must fail loudly, not vacuously
+    // pass the coverage comparison below.
+    expect(discoveredKeys.length).toBeGreaterThanOrEqual(45);
   });
 
   it("every admin route handler on disk is covered by this matrix", () => {

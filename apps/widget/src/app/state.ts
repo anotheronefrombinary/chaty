@@ -60,6 +60,10 @@ export type Action =
   | { type: "assistant_done"; id: string }
   | { type: "offline"; id: string; text: string }
   | { type: "queued" }
+  /** §11.4 takeover stream: a person joined ('human') or handed back ('ai'). */
+  | { type: "stream_status"; status: "ai" | "human" }
+  /** §11.4 an incoming human reply pushed over /v1/stream. */
+  | { type: "human_message"; id: string; text: string }
   | { type: "chat_error"; id: string; text: string }
   | { type: "banner"; text: string | null }
   | { type: "set_conversation"; conversationId: string }
@@ -136,6 +140,32 @@ export function reducer(state: WidgetState, action: Action): WidgetState {
 
     case "queued":
       return { ...state, sending: false, mode: "human" };
+
+    case "stream_status":
+      // A person joined → "human" mode (the §15.3 banner). Handback → back to
+      // "ai", but never clobber an "offline" state (zero credits / paused).
+      if (action.status === "human") return { ...state, mode: "human" };
+      return state.mode === "human" ? { ...state, mode: "ai" } : state;
+
+    case "human_message": {
+      // Deduplicate by id (a reconnect may replay a message already applied).
+      if (state.messages.some((m) => m.id === action.id)) return state;
+      return {
+        ...state,
+        messages: [
+          ...state.messages,
+          {
+            id: action.id,
+            role: "assistant",
+            text: action.text,
+            streaming: false,
+            products: [],
+            handoffOffered: false,
+            variant: "normal",
+          },
+        ],
+      };
+    }
 
     case "chat_error":
       return {

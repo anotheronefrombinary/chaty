@@ -598,7 +598,15 @@ describe("webhook route inventory guard (apps/web/src/app/webhooks)", () => {
   const discoveredKeys = discovered.map((e) => `${e.method} ${e.route}`);
 
   /** Every webhook (method, route) with signature + idempotency coverage above. */
-  const COVERED_WEBHOOKS = ["POST /webhooks/stripe"];
+  const COVERED_WEBHOOKS = [
+    "POST /webhooks/stripe",
+    // Platform Telegram bot (SPEC §11.3/§14.4): the secret_token gate + the dual
+    // callback authorization (unlinked user / cross-tenant member / chat_mismatch
+    // rejected; only the order-tenant's linked member from a registered chat may
+    // transition it) + the single-use member-link nonce are driven end-to-end over
+    // this webhook — no real bot — in http-orders.test.ts.
+    "POST /webhooks/telegram/platform",
+  ];
 
   it("finds the webhook surface on disk (sanity floor)", () => {
     // 1 handler as of week 5 (POST /webhooks/stripe) — an empty/renamed directory

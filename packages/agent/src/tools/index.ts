@@ -15,12 +15,16 @@
  */
 import {
   computeDelivery,
+  confirmOrder,
   drizzleOperators,
   getBusinessFacts,
   getProduct,
   listProducts,
+  noopOrderNotifier,
+  previewOrder,
   toStringRecord,
   type ListProductsQuery,
+  type OrderNotifier,
   type ProductVariantRecord,
 } from "@chaty/core";
 // searchKnowledge is exported from the "./knowledge" subpath, NOT the @chaty/core
@@ -119,6 +123,22 @@ export interface MakeToolsContext {
   toolDesc?: string;
   /** Injected by the handler; default no-op. Dispatches the handoff notification. */
   notifier?: HandoffNotifier;
+  /**
+   * Injected by the handler; default no-op. Fans out the §11.3 new-order alert
+   * (platform Telegram bot / email / Sheets) after create_order writes the
+   * order. A dispatch failure never breaks the reply (best-effort, like handoff).
+   */
+  orderNotifier?: OrderNotifier;
+  /**
+   * The confirmation_token minted by preview_order on a PRIOR turn, re-surfaced
+   * by the run loop (getRecentHistory strips tool results, so the model can no
+   * longer see it). When present, create_order uses THIS server-threaded token
+   * rather than trusting the model to reproduce the long HMAC — the model only
+   * has to decide to place the order. confirmOrder still verifies the HMAC, the
+   * tenant/conversation binding, the turn boundary, the fresh re-resolve, and the
+   * single-use consume, so this is a convenience, never a trust relaxation.
+   */
+  pendingOrderToken?: string;
 }
 
 function normalizeFilterMap(
@@ -155,6 +175,7 @@ const SEARCH_PRODUCTS_BASE_DESC =
  */
 export function makeTools(ctx: MakeToolsContext): ToolSet {
   const notifier = ctx.notifier ?? noopNotifier;
+  const orderNotifier = ctx.orderNotifier ?? noopOrderNotifier;
   const searchDescription =
     ctx.toolDesc && ctx.toolDesc.trim() !== ""
       ? `${SEARCH_PRODUCTS_BASE_DESC}\n${ctx.toolDesc.trim()}`
@@ -371,6 +392,125 @@ export function makeTools(ctx: MakeToolsContext): ToolSet {
           /* best-effort: a notify failure must never break the reply */
         }
         return { ok: true as const, message: HANDOFF_MESSAGE };
+      },
+    }),
+
+    // ---- preview_order (§11.3, phase ONE) ------------------------------
+    // Two-phase, deterministic. The model NEVER sees or supplies a variant_id
+    // or a price: it sends {productId, selectedOptions, qty} + contact, and the
+    // server resolves each line to exactly ONE active variant (same §4
+    // containment + full-option-coverage rule as get_product_details),
+    // recomputes every unit_price + total from product_variants, derives the
+    // currency (mixed → rejected), and mints a short-lived, single-use HMAC
+    // confirmation_token bound to {tenant, conversation, lines, total, currency,
+    // expiry, token_id}. No order is written here. On any line issue the model
+    // gets structured repair info (needs_options / out_of_stock /
+    // product_not_found) — never a placed order.
+    preview_order: tool({
+      description:
+        "Price an order the customer wants to place and get a confirmation token. " +
+        "Pass each product id (from search_products / get_product_details) with the " +
+        "customer's chosen options and quantity, plus any contact/address details. " +
+        "Returns a priced summary (server-computed prices — never your own arithmetic) " +
+        "and a confirmation_token. Read the summary back and get an explicit 'yes' from " +
+        "the customer, THEN call create_order with the token on the next turn. If a line " +
+        "reports needs_options, ask the customer to choose the remaining options.",
+      inputSchema: z.object({
+        items: z
+          .array(
+            z.object({
+              productId: z.string().describe("The product id from a prior tool result"),
+              selectedOptions: z
+                .record(z.string(), z.string())
+                .optional()
+                .describe('The customer\'s chosen options, e.g. {"Size":"M","Color":"Red"}'),
+              qty: z.number().int().min(1).max(999),
+            }),
+          )
+          .min(1)
+          .max(50),
+        contact: z
+          .object({
+            name: z.string().optional(),
+            phone: z.string().optional(),
+            email: z.string().optional(),
+            address: z.string().optional(),
+            comment: z.string().optional(),
+          })
+          .optional()
+          .describe("Customer/shipping details collected in conversation"),
+      }),
+      execute: async ({ items, contact }) => {
+        const result = await previewOrder(ctx.tenantId, ctx.conversationId, {
+          items,
+          ...(contact ? { contact } : {}),
+        });
+        if (!result.ok) {
+          return "mixedCurrency" in result
+            ? { ok: false as const, error: "mixed_currency" as const }
+            : { ok: false as const, issues: result.issues };
+        }
+        return {
+          ok: true as const,
+          currency: result.currency,
+          total: result.total,
+          lines: result.lines,
+          summary: result.summary,
+          confirmation_token: result.confirmationToken,
+          expires_at: result.expiresAt,
+        };
+      },
+    }),
+
+    // ---- create_order (§11.3, phase TWO) -------------------------------
+    // Verifies + CONSUMES the confirmation_token single-use, enforces the turn
+    // boundary (a customer message must have arrived AFTER the preview, checked
+    // in code — the model cannot preview and insert in one breath), re-resolves
+    // the lines against the CURRENT catalog and re-hashes (a moved price/variant
+    // rejects), then inserts the order + order_events atomically and fans out the
+    // §11.3 new-order notification best-effort. A tampered, unconfirmed, expired,
+    // or replayed order is structurally impossible.
+    create_order: tool({
+      description:
+        "Place the order the customer just confirmed. Call ONLY after preview_order and " +
+        "after the customer explicitly said yes on a later message. Pass the " +
+        "confirmation_token from preview_order. Returns the order id on success, or a " +
+        "reason (not_confirmed / expired / already_used / changed / invalid_token) you " +
+        "should relay honestly — on 'changed' or 'expired', preview again.",
+      inputSchema: z.object({
+        confirmationToken: z
+          .string()
+          .describe("The confirmation_token returned by preview_order"),
+      }),
+      execute: async ({ confirmationToken }) => {
+        // Prefer the run loop's server-threaded token (the pending preview from a
+        // prior turn) over whatever the model reproduced — the model cannot see
+        // the token across turns, so a model-supplied string is at best a copy
+        // and at worst a hallucination. confirmOrder re-validates either way.
+        const token = ctx.pendingOrderToken ?? confirmationToken;
+        const result = await confirmOrder(ctx.tenantId, ctx.conversationId, token);
+        if (!result.ok) {
+          return { ok: false as const, reason: result.reason };
+        }
+        // Best-effort fan-out (§11.3): a notify failure must never break the reply.
+        try {
+          await orderNotifier.newOrder({
+            tenantId: ctx.tenantId,
+            orderId: result.orderId,
+            conversationId: ctx.conversationId,
+            total: result.total,
+            currency: result.currency,
+          });
+        } catch {
+          /* best-effort */
+        }
+        return {
+          ok: true as const,
+          orderId: result.orderId,
+          status: result.status,
+          total: result.total,
+          currency: result.currency,
+        };
       },
     }),
   };

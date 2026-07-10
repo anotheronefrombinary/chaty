@@ -21,3 +21,12 @@ export * from "./notify/index";
 // idempotency/settlement. Rides the root barrel (exports map frozen). The
 // Stripe SDK stays in apps/web; this layer is SDK-agnostic.
 export * from "./billing/index";
+// Orders (phase 2 — SPEC §11.3): two-phase preview/create order flow, the
+// admin order services, and the order-placed notification port. Rides the root
+// barrel (exports map frozen — same pattern as ./facts, ./notify, ./billing).
+export * from "./orders/index";
+// AI conversation analysis (phase 2 — SPEC §11.4): analyzeConversation (idle
+// summary/intent/sentiment/products, platform-side, 0 credits), the dashboard
+// rollup, and the deterministic heuristic analyzer + reusable prompt/parse.
+// Rides the root barrel (exports map frozen).
+export * from "./analysis/index";

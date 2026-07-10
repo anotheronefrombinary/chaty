@@ -91,9 +91,9 @@ it("every discovered tenant_id table has a fixture (and no fixture is stale)", (
 });
 
 it("discovers a sane number of tenant-owned tables", () => {
-  // 11 as of the v1 schema; this floor stops an empty/wrong database from
-  // vacuously passing the whole matrix.
-  expect(tenantTables.length).toBeGreaterThanOrEqual(11);
+  // 20 as of phase 2 (was 12 post-v1); this floor stops an empty/wrong
+  // database from vacuously passing the whole matrix.
+  expect(tenantTables.length).toBeGreaterThanOrEqual(18);
 });
 
 for (const table of tenantTables) {

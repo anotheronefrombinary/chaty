@@ -19,6 +19,7 @@ import {
   signAnonToken,
   verifyAnonToken,
   type Notifier,
+  type OrderNotifier,
 } from "@chaty/core";
 import { z } from "zod";
 import {
@@ -31,11 +32,15 @@ import {
 import { isBudgetExceeded } from "./budget";
 import { saveOfflineContact } from "./contact";
 import {
+  getPendingOrder,
   getRecentHistory,
   resolveConversation,
   saveAssistantMessage,
   saveUserMessage,
+  type PendingOrderRecord,
 } from "./conversation";
+import { notifyConversation } from "../inbox";
+import { resolveOrderNotifier } from "../notify";
 import { clientIp, jsonWithOutcome, withOutcomeHeader } from "./http";
 import {
   createHandoffNotifier,
@@ -56,6 +61,8 @@ import { turnstileConfigured, verifyTurnstile } from "./turnstile";
 export interface WidgetDeps {
   runAgent: (input: RunAgentInput) => Promise<AgentRun>;
   notifier: Notifier;
+  /** §11.3 new-order fan-out injected into runAgent → create_order. */
+  orderNotifier: OrderNotifier;
   rateLimiter: RateLimiter;
   verifyTurnstile: typeof verifyTurnstile;
   /** §17.3 platform-wide kill switch — cached read; true → degrade every tenant. */
@@ -67,11 +74,37 @@ function withDefaults(deps?: Partial<WidgetDeps>): WidgetDeps {
   return {
     runAgent: deps?.runAgent ?? runAgent,
     notifier: deps?.notifier ?? resolveNotifier(),
+    orderNotifier: deps?.orderNotifier ?? resolveOrderNotifier(),
     rateLimiter: deps?.rateLimiter ?? rateLimiter,
     verifyTurnstile: deps?.verifyTurnstile ?? verifyTurnstile,
     isPlatformPaused: deps?.isPlatformPaused ?? (() => isPlatformPausedCached()),
     env: deps?.env ?? process.env,
   };
+}
+
+/** Extract a still-to-confirm previewed order from this turn's tool results (§11.3). */
+function extractPendingOrder(run: AgentRun): PendingOrderRecord | undefined {
+  let found: PendingOrderRecord | undefined;
+  for (const tr of run.buffered.toolResults) {
+    if (tr.toolName !== "preview_order") continue;
+    const o = tr.output;
+    if (!o || typeof o !== "object") continue;
+    const rec = o as Record<string, unknown>;
+    if (rec.ok !== true) continue;
+    if (
+      typeof rec.confirmation_token === "string" &&
+      typeof rec.summary === "string" &&
+      typeof rec.expires_at === "number"
+    ) {
+      // Keep the last successful preview of the turn.
+      found = {
+        token: rec.confirmation_token,
+        summary: rec.summary,
+        expiresAt: rec.expires_at,
+      };
+    }
+  }
+  return found;
 }
 
 // ---------------------------------------------------------------------------
@@ -190,8 +223,12 @@ export async function handleChat(req: Request, depsInput?: Partial<WidgetDeps>):
   const convo = resolved.conversation;
 
   // status != 'ai' → human/handoff: queue to the inbox, no agent, no credit (§11.4).
+  // NOTIFY the conversation channel so a human agent's open /v1/stream sees the
+  // customer's message instantly (otherwise it waits for the ~25s heartbeat
+  // catch-up). Best-effort — the message is already durably persisted.
   if (convo.status !== "ai") {
-    await saveUserMessage(tenant.id, convo.id, body.message);
+    const seq = await saveUserMessage(tenant.id, convo.id, body.message);
+    await notifyConversation(convo.id, { type: "message", seq }).catch(() => {});
     return jsonWithOutcome({ queued: true, conversationId: convo.id }, 200, "queued");
   }
 
@@ -214,6 +251,9 @@ export async function handleChat(req: Request, depsInput?: Partial<WidgetDeps>):
     // History (prior turns) BEFORE saving the current message, then save it —
     // all inside the try so ANY failure before a reply lands refunds the credit.
     const history = await getRecentHistory(tenant.id, convo.id, 12);
+    // §11.3: re-surface a previewed order awaiting confirmation from the prior
+    // turn (the history window strips the tool result that held the token).
+    const pendingOrder = await getPendingOrder(tenant.id, convo.id);
     await saveUserMessage(tenant.id, convo.id, body.message);
     run = await deps.runAgent({
       tenant: {
@@ -227,6 +267,10 @@ export async function handleChat(req: Request, depsInput?: Partial<WidgetDeps>):
       message: body.message,
       mode: "widget",
       notifier: handoffNotifier,
+      orderNotifier: deps.orderNotifier,
+      ...(pendingOrder
+        ? { pendingOrder: { token: pendingOrder.token, summary: pendingOrder.summary, expiresAt: pendingOrder.expiresAt } }
+        : {}),
     });
   } catch (err) {
     // No reply landed → compensate the reservation (§4/§5.3).
@@ -254,12 +298,14 @@ export async function handleChat(req: Request, depsInput?: Partial<WidgetDeps>):
   // Best-effort: the charge (the ledger ai_reply row) is already the billing
   // source of truth, so a transcript-insert hiccup must not fail a vetted reply.
   try {
+    const nextPending = extractPendingOrder(run);
     await saveAssistantMessage(tenant.id, convo.id, {
       replyId,
       text: run.buffered.text,
       toolCalls: run.debug.toolCalls,
       inputTokens: run.usage.inputTokens,
       outputTokens: run.usage.outputTokens,
+      ...(nextPending ? { pendingOrder: nextPending } : {}),
     });
   } catch (e) {
     alertOps("assistant_persist_failed", { tenantId: tenant.id, replyId, error: String(e) });
