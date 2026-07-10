@@ -11,7 +11,8 @@
     "@chaty/core": "workspace:*",
     "@chaty/db": "workspace:*",
     "pg": "8.22.0",
-    "zod": "4.4.3"
+    "zod": "4.4.3",
+    "@chaty/agent": "workspace:*"
   },
   "devDependencies": {
     "@types/pg": "8.20.0",

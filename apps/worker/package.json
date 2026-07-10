@@ -15,7 +15,8 @@
     "@chaty/db": "workspace:*",
     "pg-boss": "12.25.1",
     "tsx": "4.23.0",
-    "zod": "4.4.3"
+    "zod": "4.4.3",
+    "@chaty/agent": "workspace:*"
   },
   "devDependencies": {
     "vitest": "4.1.10"

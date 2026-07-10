@@ -17,7 +17,7 @@ Multi-tenant AI customer-support/sales SaaS. **The spec is `docs/SPEC.md` (v1.1,
 | better-auth | 1.6.23 | drizzle adapter; peers verified for next16/drizzle0.45 |
 | pg-boss | 12.25.1 | apps/worker |
 | zod | 4.4.3 | v4 API — not v3 idioms |
-| Vercel AI SDK | 7.0.19 (`ai`) | week 3; not yet installed |
+| Vercel AI SDK | 7.0.19 (`ai`) + @ai-sdk/openai-compatible 3.0.7 + @ai-sdk/provider 4.0.3 | packages/agent |
 | vitest | 4.1.10 | |
 | Stripe SDK | 22.3.1 | week 5; not yet installed |
 | LiteLLM | v1.91.1 | week 3; infra/litellm/ |
@@ -27,7 +27,8 @@ Multi-tenant AI customer-support/sales SaaS. **The spec is `docs/SPEC.md` (v1.1,
 ## Workspace layout
 
 - `packages/db` — Drizzle schema (SPEC §3 verbatim incl. v1.1 amendments), RLS policies, migrations, `withTenant`, seed. Owns everything SQL.
-- `packages/core` — domain services: `createProduct`/`updateProduct` (default-variant invariant, price_min/max recompute), CSV import, tenant provisioning. Pure TS, no HTTP.
+- `packages/core` — domain services: `createProduct`/`updateProduct` (default-variant invariant, price_min/max recompute), CSV import, tenant provisioning, ingestion (§7.1), retrieval `searchKnowledge` (§7.2), embeddings client, business facts. Pure TS, no HTTP.
+- `packages/agent` — the AI agent (SPEC §4 + §16): model provider (litellm + deterministic `mock`, mirrors the fake-embeddings belt — `MODEL_PROVIDER`, `ALLOW_MOCK_MODEL`), the tool suite, system-prompt/constitution rendering, §16.4 deterministic output guards, the streamText run loop. Consumed by the /v1/chat handler and the playground. Model quality is meaningless under `mock` until a provider key lands; tool/guard plumbing is exact.
 - `apps/web` — Next 16 App Router: admin UI + API routes. Routes are thin: validate (zod) → call core service inside `withTenant` → respond.
 - `apps/worker` — pg-boss queues (ingest, sync, webhook, analysis, rollup).
 - `tests/isolation` — the cross-tenant 403/404 matrix + RLS tests. **This suite is the week-1 definition of done.**
