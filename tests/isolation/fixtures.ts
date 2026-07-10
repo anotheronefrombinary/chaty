@@ -266,4 +266,32 @@ export const TABLE_FIXTURES: Record<string, TableFixture> = {
       expires_at: new Date(Date.now() + 3_600_000).toISOString(),
     }),
   },
+  // ---- phase 3 (§11.1 channels · §11.2 catalog sync) ----
+  // §11.1 channel connection — tenant-owned. credentials is jsonb holding the
+  // ENCRYPTED ciphertext blob (a JSON string scalar; the fixture never decrypts,
+  // it only proves RLS isolation). Partial unique (tenant_id, platform,
+  // external_ref) — nonce keeps repeated inserts distinct.
+  channel_connections: {
+    pk: ["id"],
+    row: (t) => ({
+      tenant_id: t.tenantId,
+      platform: "telegram",
+      credentials: JSON.stringify(`v1:fixture-ciphertext-${nonce()}`),
+      external_ref: `fixture_bot_${nonce()}`,
+    }),
+  },
+  // §11.2 catalog connection — tenant-owned. UNIQUE (tenant_id, platform), so
+  // the fixture varies platform by tenant to allow both A and B rows without a
+  // cross-tenant collision (they differ by tenant_id anyway, but this keeps
+  // repeated same-tenant inserts from tripping the unique — the rls harness
+  // inserts one row per tenant).
+  catalog_connections: {
+    pk: ["id"],
+    row: (t) => ({
+      tenant_id: t.tenantId,
+      platform: t.label === "A" ? "woocommerce" : "shopify",
+      credentials: JSON.stringify(`v1:fixture-ciphertext-${nonce()}`),
+      currency: t.currency,
+    }),
+  },
 };

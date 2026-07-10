@@ -523,6 +523,18 @@ const COVERED_ALL: CoveredRoute[] = [
   { method: "POST", route: "/api/admin/conversations/[id]/tags" },
   { method: "DELETE", route: "/api/admin/conversations/[id]/tags" },
   { method: "PUT", route: "/api/admin/conversations/[id]/tags" },
+  // phase 3: customer channels (§11.1) + catalog sync (§11.2) — cross-tenant +
+  // §14.6 credential-secret no-leak + sync-ownership matrix in http-channels.test.ts
+  // (plus the 401 sweep in http.test.ts). The per-connection channel webhooks
+  // (/webhooks/telegram/[connectionId], /webhooks/meta, /webhooks/whatsapp) live
+  // outside app/{api,v1}; the webhook inventory guard in http-billing.test.ts owns them.
+  { method: "GET", route: "/api/admin/channels" },
+  { method: "POST", route: "/api/admin/channels" },
+  { method: "DELETE", route: "/api/admin/channels/[id]" },
+  { method: "GET", route: "/api/admin/catalog" },
+  { method: "POST", route: "/api/admin/catalog" },
+  { method: "DELETE", route: "/api/admin/catalog/[id]" },
+  { method: "POST", route: "/api/admin/catalog/[id]/sync" },
   // --- platform owner console (app/api/platform/**) — the SECURITY-CRITICAL
   // god-mode surface. Full 404-for-normal-user sweep + audited/tenant-scoped
   // impersonation matrix live in http-platform.test.ts. ---
@@ -552,10 +564,11 @@ describe("full-api route inventory guard (apps/web/src/app/{api,v1})", () => {
 
   it("finds the widget + admin API on disk (sanity floor)", () => {
     // 6 public /v1 handlers (widget/config GET + OPTIONS, anon-token, chat,
-    // handoff/contact, and the phase-2 /v1/stream GET) + 53 admin (phase 2 added
-    // orders/tags + the conversation marking/takeover sub-routes) + 7 platform
-    // handlers — an empty/renamed directory must fail loudly, not vacuously pass
-    // the comparison below.
+    // handoff/contact, and the phase-2 /v1/stream GET) + 60 admin (phase 3 added
+    // channels + catalog connection routes on top of the phase-2 orders/tags +
+    // conversation marking/takeover sub-routes) + 7 platform handlers — an
+    // empty/renamed directory must fail loudly, not vacuously pass the comparison
+    // below.
     expect(publicEndpoints.length).toBeGreaterThanOrEqual(4);
     expect(discoveredKeys.length).toBeGreaterThanOrEqual(55);
   });

@@ -26,11 +26,13 @@ import { ANALYSIS_SWEEP_CRON, setAnalysisEnqueuer } from "./jobs/analysis.js";
 import { INGEST_RECRAWL_CRON, setIngestEnqueuer } from "./jobs/ingest.js";
 import { queueRegistry } from "./jobs/registry.js";
 import { ROLLUP_CRON } from "./jobs/rollup.js";
+import { SYNC_NIGHTLY_CRON, setSyncEnqueuer } from "./jobs/sync.js";
 import {
   QUEUES,
   type AnalysisPayload,
   type IngestPayload,
   type RollupPayload,
+  type SyncPayload,
 } from "./jobs/types.js";
 import { errorFields, log } from "./log.js";
 
@@ -151,6 +153,18 @@ async function main(): Promise<void> {
     { tz: "UTC" },
   );
 
+  // Nightly full catalog sync (SPEC §11.2) at 02:30 UTC: a marker job on the
+  // sync queue whose handler discovers active catalog_connections and fans out
+  // one per-connection sync job each (jobs/sync.ts). "Sync now" enqueues a
+  // per-connection { trigger:'manual' } job directly (@chaty/core sendJob).
+  setSyncEnqueuer((payload) => boss.send(QUEUES.sync, payload));
+  await boss.schedule(
+    QUEUES.sync,
+    SYNC_NIGHTLY_CRON,
+    { trigger: "nightly-sweep" } satisfies SyncPayload,
+    { tz: "UTC" },
+  );
+
   log.info("chaty worker up", {
     queues: queueRegistry.map((q) => ({
       name: q.name,
@@ -160,6 +174,7 @@ async function main(): Promise<void> {
       { queue: QUEUES.rollup, cron: ROLLUP_CRON, tz: "UTC" },
       { queue: QUEUES.ingest, cron: INGEST_RECRAWL_CRON, tz: "UTC" },
       { queue: QUEUES.analysis, cron: ANALYSIS_SWEEP_CRON, tz: "UTC" },
+      { queue: QUEUES.sync, cron: SYNC_NIGHTLY_CRON, tz: "UTC" },
     ],
     pgbossSchemaVersion: await boss.schemaVersion(),
     node: process.version,

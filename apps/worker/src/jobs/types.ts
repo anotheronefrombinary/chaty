@@ -58,17 +58,29 @@ export type IngestPayload = z.output<typeof ingestPayloadSchema>;
 export type IngestDocumentPayload = Extract<IngestPayload, { documentId: string }>;
 
 /**
- * sync — one full mark-and-sweep catalog sync for one connection
- * (SPEC §11.2). Enqueued nightly per active connection and by "Sync now".
- * Per-tenant work: runs inside withTenant(tenantId).
+ * sync — SPEC §11.2 catalog sync. Two shapes on one queue (same idiom as
+ * ingest/analysis):
+ *  - { tenantId, connectionId, platform, trigger } — one full mark-and-sweep
+ *    sync for ONE connection; enqueued by the nightly fan-out (trigger
+ *    'nightly') and by the admin "Sync now" button (trigger 'manual'). The work
+ *    runs inside withTenant(tenantId) via @chaty/core syncCatalog.
+ *  - { trigger: "nightly-sweep" } — the scheduled discovery marker (jobs/
+ *    sync.ts). Its handler reads every ACTIVE catalog_connection (cross-tenant,
+ *    ids only — the §3 rollup-style exception) and fans out one per-connection
+ *    job each.
  */
-export const syncPayloadSchema = z.strictObject({
+export const syncConnectionPayloadSchema = z.strictObject({
   tenantId: z.uuid(),
   connectionId: z.uuid(),
   platform: z.enum(["woocommerce", "shopify", "cscart"]),
   trigger: z.enum(["nightly", "manual"]),
 });
+export const syncPayloadSchema = z.union([
+  syncConnectionPayloadSchema,
+  z.strictObject({ trigger: z.literal("nightly-sweep") }),
+]);
 export type SyncPayload = z.output<typeof syncPayloadSchema>;
+export type SyncConnectionPayload = z.output<typeof syncConnectionPayloadSchema>;
 
 /**
  * webhook — processing of a previously persisted provider event. Per SPEC

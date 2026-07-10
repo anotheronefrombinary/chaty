@@ -30,6 +30,8 @@ import {
   type MintLinkResult,
   type NotificationRoute,
 } from "./api";
+import { CatalogPanel } from "./catalog-panel";
+import { ChannelsPanel } from "./channels-panel";
 
 const QK = ["integrations"] as const;
 
@@ -114,11 +116,18 @@ export function IntegrationsClient() {
       <header>
         <h1 className="text-2xl font-semibold">Integrations</h1>
         <p className="text-muted-foreground text-sm">
-          Send new-order and handoff alerts to Telegram and mirror orders into Google Sheets.
+          Connect customer channels and your product catalog, then wire order alerts to Telegram and
+          Google Sheets.
         </p>
       </header>
 
-      {/* ---- Telegram ---- */}
+      {/* ---- Customer channels (SPEC §11.1) ---- */}
+      <ChannelsPanel />
+
+      {/* ---- Product catalog sync (SPEC §11.2) ---- */}
+      <CatalogPanel />
+
+      {/* ---- Telegram order notifications (SPEC §11.3) ---- */}
       <Card>
         <CardHeader>
           <div className="flex items-center justify-between gap-2">

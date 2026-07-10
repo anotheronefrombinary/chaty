@@ -30,3 +30,16 @@ export * from "./orders/index";
 // rollup, and the deterministic heuristic analyzer + reusable prompt/parse.
 // Rides the root barrel (exports map frozen).
 export * from "./analysis/index";
+// Credential encryption (phase 3 — SPEC §14.6): AES-256-GCM
+// encryptCredential/decryptCredential for the channel_connections /
+// catalog_connections secret columns. Rides the root barrel (exports frozen).
+export * from "./crypto/index";
+// Customer channel integrations (phase 3 — SPEC §11.1): the inbound
+// normalization contract, the ChannelAdapter registry, and dispatchInbound —
+// the abstraction that routes a channel message into the SAME agent as the
+// widget. Concrete adapters (Telegram/WhatsApp/Meta) are separate. Root barrel.
+export * from "./channels/index";
+// Catalog sync (phase 3 — SPEC §11.2): the CatalogAdapter registry, the
+// mark-and-sweep syncCatalog dispatcher, and the shared normalization helpers.
+// Concrete adapters (Woo/Shopify/CS-Cart) are separate. Root barrel.
+export * from "./catalog/index";

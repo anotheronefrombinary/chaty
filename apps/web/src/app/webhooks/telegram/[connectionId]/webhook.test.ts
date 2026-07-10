@@ -1,0 +1,304 @@
+/**
+ * Per-connection Telegram customer-bot webhook tests (SPEC §11.1) against the
+ * live `chaty` DB with throwaway tenants (tenants FK cascade cleanup), same
+ * posture as the platform webhook.test.ts. The Bot API client is a FAKE (via the
+ * real adapter's injectable clientFactory), and the agent is a FAKE runner — so
+ * nothing hits the network or the model. We prove the route contract:
+ *   - a verified inbound Update → the agent runs → sendMessage is called with the
+ *     vetted reply, one credit is charged, both messages persist;
+ *   - a secret_token mismatch is rejected (401), nothing sent;
+ *   - an unknown connectionId → 404;
+ *   - an at-least-once duplicate delivery is a no-op (one charge, one reply);
+ *   - the credential decrypt path: an undecryptable connection is a clean 200
+ *     no-op (never a crash), and a real ENCRYPTED connection resolves + verifies.
+ */
+import { randomUUID } from "node:crypto";
+import { afterAll, describe, expect, it } from "vitest";
+import {
+  channelConnections,
+  closePools,
+  getAppDb,
+  tenants,
+  webhookEvents,
+  withTenant,
+} from "@chaty/db";
+import {
+  drizzleOperators,
+  encryptCredential,
+  TelegramChannelAdapter,
+  type ChannelAgentRunner,
+  type TelegramBotClientFactory,
+} from "@chaty/core";
+import { handleCustomerTelegramWebhook } from "./_lib";
+
+const db = getAppDb();
+const createdTenantIds: string[] = [];
+const createdEventIds: string[] = [];
+const SECRET = "z".repeat(64);
+const BOT_TOKEN = "246810121:AA-webhook-token-abcdefghijklmnopqrst";
+
+async function makeTenant(creditBalance = 5): Promise<string> {
+  const suffix = randomUUID();
+  const [row] = await db
+    .insert(tenants)
+    .values({
+      name: "TG Channel Test",
+      slug: `tg-chan-${suffix}`,
+      publicKey: `pk_test_tgchan_${suffix}`,
+      creditBalance,
+      settings: { currency: "usd" },
+    })
+    .returning({ id: tenants.id });
+  createdTenantIds.push(row!.id);
+  return row!.id;
+}
+
+async function insertConnection(
+  tenantId: string,
+  opts: { credentials: string; status?: string; externalRef?: string } ,
+): Promise<string> {
+  return withTenant(tenantId, async (tx) => {
+    const [row] = await tx
+      .insert(channelConnections)
+      .values({
+        tenantId,
+        platform: "telegram",
+        credentials: opts.credentials,
+        externalRef: opts.externalRef ?? `bot_${randomUUID().slice(0, 8)}`,
+        status: opts.status ?? "active",
+      })
+      .returning({ id: channelConnections.id });
+    return row!.id;
+  });
+}
+
+/** An active, correctly-encrypted telegram connection for `tenantId`. */
+async function encryptedConnection(tenantId: string): Promise<string> {
+  const credentials = encryptCredential({ botToken: BOT_TOKEN, secretToken: SECRET });
+  return insertConnection(tenantId, { credentials });
+}
+
+/** The real adapter, but its Bot API client is a recording fake. */
+function spyAdapter() {
+  const sends: Array<{ token: string; chatId: number | string; text: string }> = [];
+  const clientFactory: TelegramBotClientFactory = (token) => ({
+    async getMe() {
+      return { ok: true, username: "b" };
+    },
+    async setWebhook() {
+      return { ok: true };
+    },
+    async deleteWebhook() {
+      return { ok: true };
+    },
+    async sendMessage(chatId, text) {
+      sends.push({ token, chatId, text });
+      return { ok: true, messageId: 1 };
+    },
+  });
+  return { adapter: new TelegramChannelAdapter({ clientFactory }), sends };
+}
+
+function fakeRunner(reply = "Yes, we deliver to Batumi."): ChannelAgentRunner & { calls: number } {
+  const fn: ChannelAgentRunner = async () => {
+    runner.calls++;
+    return { text: reply, handoff: false, usage: { inputTokens: 10, outputTokens: 4 }, toolCalls: [] };
+  };
+  const runner = Object.assign(fn, { calls: 0 });
+  return runner;
+}
+
+function textUpdate(updateId: number, fromId: number, text: string): Record<string, unknown> {
+  return {
+    update_id: updateId,
+    message: {
+      message_id: updateId * 10,
+      from: { id: fromId, first_name: "Nino" },
+      chat: { id: fromId, type: "private" },
+      text,
+    },
+  };
+}
+
+function track(connectionId: string, updateId: number): void {
+  createdEventIds.push(`${connectionId}:${updateId}`);
+}
+
+async function balanceOf(tenantId: string): Promise<number> {
+  const { eq } = drizzleOperators();
+  const rows = await db.select({ b: tenants.creditBalance }).from(tenants).where(eq(tenants.id, tenantId));
+  return rows[0]?.b ?? -1;
+}
+
+async function messageCount(tenantId: string, conversationId: string, role: string): Promise<number> {
+  return withTenant(tenantId, async (tx) => {
+    const rows = await tx.query.messages.findMany({
+      columns: { id: true },
+      where: (m, { and, eq }) => and(eq(m.conversationId, conversationId), eq(m.role, role)),
+    });
+    return rows.length;
+  });
+}
+
+let seq = Math.floor(Math.random() * 1_000_000);
+
+afterAll(async () => {
+  const ops = drizzleOperators();
+  if (createdEventIds.length > 0) {
+    await getAppDb()
+      .delete(webhookEvents)
+      .where(ops.and(ops.eq(webhookEvents.provider, "telegram_channel"), ops.inArray(webhookEvents.eventId, createdEventIds)))
+      .catch(() => {});
+  }
+  if (createdTenantIds.length > 0) {
+    await db.delete(tenants).where(ops.inArray(tenants.id, createdTenantIds));
+  }
+  await closePools();
+});
+
+describe("handleCustomerTelegramWebhook", () => {
+  it("verified inbound → agent runs → reply is sent, 1 credit charged, messages persisted", async () => {
+    const tenantId = await makeTenant(5);
+    const connectionId = await encryptedConnection(tenantId);
+    const { adapter, sends } = spyAdapter();
+    const runner = fakeRunner("Yes, we deliver to Batumi.");
+    const updateId = ++seq;
+    track(connectionId, updateId);
+
+    const res = await handleCustomerTelegramWebhook(
+      connectionId,
+      JSON.stringify(textUpdate(updateId, 777, "do you deliver to Batumi?")),
+      SECRET,
+      { adapter, runAgent: runner },
+    );
+
+    expect(res.status).toBe(200);
+    expect(runner.calls).toBe(1);
+    expect(sends).toEqual([{ token: BOT_TOKEN, chatId: "777", text: "Yes, we deliver to Batumi." }]);
+    expect(await balanceOf(tenantId)).toBe(4);
+
+    // one conversation on the telegram channel, one user + one assistant message.
+    const convo = await withTenant(tenantId, async (tx) =>
+      tx.query.conversations.findFirst({
+        columns: { id: true, channel: true },
+        where: (c, { eq }) => eq(c.tenantId, tenantId),
+      }),
+    );
+    expect(convo?.channel).toBe("telegram");
+    expect(await messageCount(tenantId, convo!.id, "user")).toBe(1);
+    expect(await messageCount(tenantId, convo!.id, "assistant")).toBe(1);
+  });
+
+  it("rejects a secret_token mismatch with 401 and sends nothing", async () => {
+    const tenantId = await makeTenant(5);
+    const connectionId = await encryptedConnection(tenantId);
+    const { adapter, sends } = spyAdapter();
+    const runner = fakeRunner();
+    const updateId = ++seq;
+
+    const res = await handleCustomerTelegramWebhook(
+      connectionId,
+      JSON.stringify(textUpdate(updateId, 1, "hi")),
+      "wrong-secret",
+      { adapter, runAgent: runner },
+    );
+
+    expect(res.status).toBe(401);
+    expect(res.body).toEqual({ error: "invalid_secret" });
+    expect(runner.calls).toBe(0);
+    expect(sends).toHaveLength(0);
+    expect(await balanceOf(tenantId)).toBe(5); // untouched
+  });
+
+  it("returns 404 for an unknown connectionId", async () => {
+    const { adapter, sends } = spyAdapter();
+    const res = await handleCustomerTelegramWebhook(
+      randomUUID(),
+      JSON.stringify(textUpdate(++seq, 1, "hi")),
+      SECRET,
+      { adapter, runAgent: fakeRunner() },
+    );
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ error: "connection_not_found" });
+    expect(sends).toHaveLength(0);
+  });
+
+  it("treats an at-least-once duplicate delivery as a no-op (one charge, one reply)", async () => {
+    const tenantId = await makeTenant(5);
+    const connectionId = await encryptedConnection(tenantId);
+    const { adapter, sends } = spyAdapter();
+    const runner = fakeRunner();
+    const updateId = ++seq;
+    track(connectionId, updateId);
+    const body = JSON.stringify(textUpdate(updateId, 42, "hello"));
+
+    const first = await handleCustomerTelegramWebhook(connectionId, body, SECRET, { adapter, runAgent: runner });
+    const second = await handleCustomerTelegramWebhook(connectionId, body, SECRET, { adapter, runAgent: runner });
+
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+    expect(second.body).toEqual({ ok: true, duplicate: true });
+    expect(runner.calls).toBe(1); // agent ran once
+    expect(sends).toHaveLength(1); // reply sent once
+    expect(await balanceOf(tenantId)).toBe(4); // charged once
+  });
+
+  it("credential decrypt path: an undecryptable connection is a clean 200 no-op", async () => {
+    const tenantId = await makeTenant(5);
+    // Store a non-encrypted string in the ciphertext column → decrypt fails.
+    const connectionId = await insertConnection(tenantId, { credentials: "not-an-encrypted-blob" });
+    const { adapter, sends } = spyAdapter();
+    const runner = fakeRunner();
+
+    const res = await handleCustomerTelegramWebhook(
+      connectionId,
+      JSON.stringify(textUpdate(++seq, 1, "hi")),
+      SECRET,
+      { adapter, runAgent: runner },
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ ok: true, ignored: "invalid_credentials" });
+    expect(runner.calls).toBe(0);
+    expect(sends).toHaveLength(0);
+    expect(await balanceOf(tenantId)).toBe(5);
+  });
+
+  it("a disabled connection is a clean 200 no-op", async () => {
+    const tenantId = await makeTenant(5);
+    const credentials = encryptCredential({ botToken: BOT_TOKEN, secretToken: SECRET });
+    const connectionId = await insertConnection(tenantId, { credentials, status: "disabled" });
+    const { adapter, sends } = spyAdapter();
+
+    const res = await handleCustomerTelegramWebhook(
+      connectionId,
+      JSON.stringify(textUpdate(++seq, 1, "hi")),
+      SECRET,
+      { adapter, runAgent: fakeRunner() },
+    );
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ ok: true, ignored: "disabled" });
+    expect(sends).toHaveLength(0);
+  });
+
+  it("ignores a non-message update (no inbound to dispatch)", async () => {
+    const tenantId = await makeTenant(5);
+    const connectionId = await encryptedConnection(tenantId);
+    const { adapter, sends } = spyAdapter();
+    const runner = fakeRunner();
+    const updateId = ++seq;
+    track(connectionId, updateId);
+
+    const res = await handleCustomerTelegramWebhook(
+      connectionId,
+      JSON.stringify({ update_id: updateId, edited_message: { message_id: 1, from: { id: 1 }, text: "edited" } }),
+      SECRET,
+      { adapter, runAgent: runner },
+    );
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ ok: true, ignored: "no_message" });
+    expect(runner.calls).toBe(0);
+    expect(sends).toHaveLength(0);
+    expect(await balanceOf(tenantId)).toBe(5);
+  });
+});

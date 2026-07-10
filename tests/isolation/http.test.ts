@@ -312,6 +312,31 @@ const COVERED_ENDPOINTS: CoveredEndpoint[] = [
     route: "/api/admin/conversations/[id]/tags",
     probePath: () => `/api/admin/conversations/${convAId ?? FALLBACK_UUID}/tags`,
   },
+  // --- phase 3: customer channels (§11.1) + catalog sync (§11.2). Every handler
+  // is requireTenant()+withTenant scoped, so the automatic 401 sweep below covers
+  // each live; the full cross-tenant matrix (foreign 404 on disconnect/sync,
+  // list-scoping, §14.6 credential-secret no-leak, and the per-connection channel
+  // webhooks) lives in http-channels.test.ts. Id routes use FALLBACK_UUID — the
+  // sweep fires unauthenticated, so requireTenant answers 401 before any id is read. ---
+  { method: "GET", route: "/api/admin/channels", probePath: () => "/api/admin/channels" },
+  { method: "POST", route: "/api/admin/channels", probePath: () => "/api/admin/channels" },
+  {
+    method: "DELETE",
+    route: "/api/admin/channels/[id]",
+    probePath: () => `/api/admin/channels/${FALLBACK_UUID}`,
+  },
+  { method: "GET", route: "/api/admin/catalog", probePath: () => "/api/admin/catalog" },
+  { method: "POST", route: "/api/admin/catalog", probePath: () => "/api/admin/catalog" },
+  {
+    method: "DELETE",
+    route: "/api/admin/catalog/[id]",
+    probePath: () => `/api/admin/catalog/${FALLBACK_UUID}`,
+  },
+  {
+    method: "POST",
+    route: "/api/admin/catalog/[id]/sync",
+    probePath: () => `/api/admin/catalog/${FALLBACK_UUID}/sync`,
+  },
 ];
 
 // --- tiny unknown-body accessors (route responses are untyped JSON) ---
@@ -926,11 +951,12 @@ describe("route inventory guard (apps/web/src/app/api/admin)", () => {
   const coveredKeys = COVERED_ENDPOINTS.map((e) => `${e.method} ${e.route}`);
 
   it("finds the admin API on disk (sanity floor)", () => {
-    // 53 handlers as of phase 2 (added orders GET + [id] GET/PATCH + connections,
-    // tags GET/POST + [tagId] DELETE, and the conversations [id]/{takeover,handback,
-    // reply,tags GET/POST/DELETE/PUT} marking + takeover surface on top of the
-    // week-6 set) — an empty/renamed directory must fail loudly, not vacuously
-    // pass the coverage comparison below.
+    // 60 handlers as of phase 3 (added channels GET/POST + [id] DELETE, catalog
+    // GET/POST + [id] DELETE + [id]/sync POST on top of the phase-2 set: orders
+    // GET + [id] GET/PATCH + connections, tags GET/POST + [tagId] DELETE, and the
+    // conversations [id]/{takeover,handback,reply,tags GET/POST/DELETE/PUT} marking
+    // + takeover surface) — an empty/renamed directory must fail loudly, not
+    // vacuously pass the coverage comparison below.
     expect(discoveredKeys.length).toBeGreaterThanOrEqual(45);
   });
 

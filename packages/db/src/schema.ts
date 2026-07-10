@@ -328,6 +328,13 @@ export const endUsers = pgTable(
     anonId: text("anon_id").notNull(),
     email: text("email"),
     name: text("name"),
+    /**
+     * §11.4 free-form CRM notes on the customer profile ("Marking customers …
+     * free-form notes on customer profiles"). Deferred out of the phase-2
+     * migration; adding the column now activates the inbox notes UI with zero
+     * code change. Wiped on §14.6 erasure with the rest of the row (cascade).
+     */
+    notes: text("notes"),
     /** ≤150-token rolling summary (§14.3); wiped on delete */
     memorySummary: text("memory_summary"),
     createdAt: timestamp("created_at", { withTimezone: true })
@@ -981,6 +988,132 @@ export const telegramLinkNonces = pgTable(
       name: "telegram_link_nonces_member_fk",
     }).onDelete("cascade"),
     index("telegram_link_nonces_expires_idx").on(t.expiresAt),
+    tenantIsolation(),
+  ],
+);
+
+// ===========================================================================
+// PHASE 3 — §11.1 customer channel integrations · §11.2 catalog sync · §14.6
+// credential encryption. Everything rides the v1 core unchanged: channels
+// normalize inbound into the SAME conversations/messages model and call the
+// SAME agent (runAgent) as the widget; catalog sync upserts into
+// products/product_variants through the SAME createProduct/updateProduct
+// service. Both connection tables are tenant-owned (tenant_id + FORCE RLS).
+// ===========================================================================
+
+/**
+ * SPEC §11.1 — per-tenant customer channel connections (Telegram bot, WhatsApp
+ * number, Messenger page, Instagram account). CREDENTIAL-GATED: each tenant
+ * supplies its OWN bot token / Meta OAuth token / phone_number_id — the
+ * platform holds none.
+ *
+ * §14.6 SECURITY: `credentials` holds SECRETS (bot tokens, OAuth tokens). It is
+ * ENCRYPTED at rest — the column stores the AES-256-GCM ciphertext blob emitted
+ * by encryptCredential() (@chaty/core/crypto), NEVER plaintext. The jsonb type
+ * matches the §11.1 DDL; the blob rides it as a single JSON string scalar.
+ * $type<string> pins that at the type level so callers can't accidentally write
+ * a plaintext object.
+ *
+ * RLS DECISION (task-mandated, for webhook-written tables): channel_connections
+ * is TENANT-OWNED — full ENABLE + FORCE RLS + tenant_isolation, no carve-out.
+ * The inbound webhook is UNAUTHENTICATED and only knows the connection id from
+ * its URL (/webhooks/<platform>/<connection_id>), so it FIRST resolves the
+ * owning tenant with a single cross-tenant read on the BYPASSRLS dispatcher
+ * role (dangerouslyCrossTenantDb — exactly the pattern the §11.3 Telegram
+ * platform webhook uses to resolve an order's/nonce's tenant), decrypts the
+ * credentials, and then does EVERY durable write (end_user, conversation,
+ * messages, credit ledger) inside withTenant(resolvedTenantId) so RLS + WITH
+ * CHECK apply. The connection row itself is thus never written cross-tenant —
+ * the admin panel creates/edits it under withTenant(tenantId), and the webhook
+ * only READS it (id → tenant + creds) via the dispatcher role.
+ *
+ * external_ref carries the platform's stable public handle (Telegram bot
+ * username, WhatsApp phone_number_id, Messenger/IG page_id). The partial unique
+ * (tenant_id, platform, external_ref) WHERE external_ref IS NOT NULL stops a
+ * tenant from wiring the same bot/number/page twice while still allowing a
+ * half-configured connection (external_ref NULL) to exist during setup.
+ */
+export const channelConnections = pgTable(
+  "channel_connections",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    /** telegram | whatsapp | messenger | instagram */
+    platform: text("platform").notNull(),
+    /** ENCRYPTED (§14.6): AES-256-GCM ciphertext blob from encryptCredential — never plaintext */
+    credentials: jsonb("credentials").$type<string>().notNull(),
+    /** platform public handle: bot username | phone_number_id | page_id (NULL until known) */
+    externalRef: text("external_ref"),
+    /** active | disabled | failed */
+    status: text("status").notNull().default("active"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    index("channel_connections_tenant_idx").on(t.tenantId),
+    // One bot/number/page per (tenant, platform). Partial — a mid-setup
+    // connection with a NULL external_ref does not collide.
+    uniqueIndex("channel_connections_ref_idx")
+      .on(t.tenantId, t.platform, t.externalRef)
+      .where(sql`external_ref is not null`),
+    tenantIsolation(),
+  ],
+);
+
+/**
+ * SPEC §11.2 — per-tenant store catalog connections (WooCommerce, Shopify,
+ * CS-Cart). CREDENTIAL-GATED: each tenant supplies its own consumer key/secret
+ * / OAuth token / admin API key.
+ *
+ * §14.6 SECURITY: `credentials` is ENCRYPTED at rest (AES-256-GCM ciphertext
+ * blob from encryptCredential), same posture as channel_connections.
+ *
+ * UNIQUE (tenant_id, platform) — the audit's one-store-per-platform constraint:
+ * products carry (source) not a connection id, so a second same-platform store
+ * would collide on products_external_idx and cross-sweep the first (§11.2).
+ *
+ * RLS DECISION: tenant-owned (ENABLE + FORCE RLS + tenant_isolation). Unlike the
+ * channel webhook, catalog sync always KNOWS its tenant — the pg-boss job
+ * payload carries { tenantId, connectionId } — so syncCatalog reads this row and
+ * upserts every product entirely inside withTenant(tenantId). The only
+ * cross-tenant touch is the nightly sweep's ids-only discovery of active
+ * connections (dispatcher role, §3 rollup-style exception); the per-connection
+ * sync itself never leaves the tenant's RLS context.
+ *
+ * `currency` is the store currency fetched once per sync and stamped on every
+ * synced row (§11.2 — nothing silently becomes USD). NULL until the first sync
+ * reads it.
+ */
+export const catalogConnections = pgTable(
+  "catalog_connections",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    /** woocommerce | shopify | cscart */
+    platform: text("platform").notNull(),
+    /** ENCRYPTED (§14.6): AES-256-GCM ciphertext blob from encryptCredential — never plaintext */
+    credentials: jsonb("credentials").$type<string>().notNull(),
+    /** store currency, fetched once per sync and stamped on every synced row (§11.2); NULL pre-sync */
+    currency: text("currency"),
+    /** stamp of the last clean full sync (mark-and-sweep) */
+    lastSyncAt: timestamp("last_sync_at", { withTimezone: true }),
+    /** active | disabled | failed (failed surfaces the §11.2 failed-sync banner) */
+    status: text("status").notNull().default("active"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    // §11.2 audit: one store per platform per tenant.
+    uniqueIndex("catalog_connections_tenant_platform_idx").on(
+      t.tenantId,
+      t.platform,
+    ),
     tenantIsolation(),
   ],
 );

@@ -606,11 +606,27 @@ describe("webhook route inventory guard (apps/web/src/app/webhooks)", () => {
     // transition it) + the single-use member-link nonce are driven end-to-end over
     // this webhook — no real bot — in http-orders.test.ts.
     "POST /webhooks/telegram/platform",
+    // phase 3 (SPEC §11.1) customer channels. Signature/secret rejection + the
+    // unknown-connection 404 + the dormant Meta-gated no-op are driven end-to-end
+    // in http-channels.test.ts:
+    //  - the per-connection Telegram customer bot: missing/bad secret_token → 401,
+    //    the real per-connection secret → 200 no-op, an unknown connection id → 404;
+    //  - the shared Meta webhook (Messenger/Instagram): missing/bad
+    //    X-Hub-Signature-256 → 401, the GET subscription handshake (200 challenge /
+    //    403 bad token), a valid signature accepted;
+    //  - the WhatsApp webhook is DORMANT (Meta app-review): a clean 503/403 no-op.
+    "POST /webhooks/telegram/[connectionId]",
+    "GET /webhooks/meta",
+    "POST /webhooks/meta",
+    "GET /webhooks/whatsapp",
+    "POST /webhooks/whatsapp",
   ];
 
   it("finds the webhook surface on disk (sanity floor)", () => {
-    // 1 handler as of week 5 (POST /webhooks/stripe) — an empty/renamed directory
-    // must fail loudly, not vacuously pass the coverage comparison below.
+    // 7 handlers as of phase 3 (stripe + telegram/platform + the phase-3 customer
+    // channel webhooks: telegram/[connectionId], meta GET/POST, whatsapp GET/POST)
+    // — an empty/renamed directory must fail loudly, not vacuously pass the
+    // coverage comparison below.
     expect(discoveredKeys.length).toBeGreaterThanOrEqual(1);
   });
 

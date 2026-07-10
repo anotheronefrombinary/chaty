@@ -31,9 +31,26 @@ export const ingestJobPayloadSchema = z.strictObject({
 });
 export type IngestJobPayload = z.output<typeof ingestJobPayloadSchema>;
 
+/**
+ * sync — one full mark-and-sweep catalog sync for ONE connection (SPEC §11.2).
+ * The admin "Sync now" button produces this with trigger:'manual'. Mirrors
+ * apps/worker/src/jobs/types.ts syncConnectionPayloadSchema (a field-for-field
+ * superset there re-validates it on the consumer side). trigger defaults to
+ * 'manual' since this producer only serves the manual button; the nightly
+ * fan-out enqueues 'nightly' from inside the worker.
+ */
+export const syncJobPayloadSchema = z.strictObject({
+  tenantId: z.uuid(),
+  connectionId: z.uuid(),
+  platform: z.enum(["woocommerce", "shopify", "cscart"]),
+  trigger: z.enum(["nightly", "manual"]).default("manual"),
+});
+export type SyncJobPayload = z.output<typeof syncJobPayloadSchema>;
+
 /** Queues this package may produce to, with their payload schemas. */
 const PRODUCER_SCHEMAS = {
   ingest: ingestJobPayloadSchema,
+  sync: syncJobPayloadSchema,
 } as const;
 
 export type ProducerQueueName = keyof typeof PRODUCER_SCHEMAS;
