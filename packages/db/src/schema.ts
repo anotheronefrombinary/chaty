@@ -460,3 +460,37 @@ export const businessFacts = pgTable(
     tenantIsolation(),
   ],
 );
+
+/**
+ * SPEC §14.5 — webhook idempotency + audit. Platform-GLOBAL table: it holds
+ * provider events (Stripe now; Telegram/Meta/WooCommerce/Shopify in phase 2)
+ * whose tenant is resolved from the payload AFTER verification, so the row
+ * itself carries NO tenant_id and NO RLS policy (§3 explicitly excepts
+ * `webhook_events` from the tenant_id rule; it is on the isolation suite's
+ * NON_TENANT_ALLOWLIST). chaty_app/chaty_ops get CRUD via the cluster's ALTER
+ * DEFAULT PRIVILEGES, so request/dispatcher code writes it on the app pool
+ * without a GUC.
+ *
+ * Insert-first idempotency: the (provider, event_id) primary key makes a
+ * retried delivery a no-op INSERT (ON CONFLICT DO NOTHING). `processed_at`
+ * stays NULL until the handler finishes; a crash between "seen" and "granted"
+ * leaves it NULL, so the retry re-drives the (independently idempotent, via
+ * ledger_purchase_ref) credit grant instead of dropping a paid event.
+ */
+export const webhookEvents = pgTable(
+  "webhook_events",
+  {
+    /** stripe | telegram | meta | woocommerce | shopify */
+    provider: text("provider").notNull(),
+    /** the provider's own event id (e.g. Stripe evt_...) — unique per provider */
+    eventId: text("event_id").notNull(),
+    /** the verified event body, stored so the worker can re-process by id (§14.5) */
+    payload: jsonb("payload").notNull(),
+    /** NULL until the handler commits its side effects; set once processed */
+    processedAt: timestamp("processed_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.provider, t.eventId] })],
+);

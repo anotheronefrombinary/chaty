@@ -24,10 +24,14 @@ import { adminPool, closeHelperPools, discoverTenantTables } from "./helpers.js"
  *  - tenants: the tenant root itself (resolved by public_key/slug pre-GUC).
  *  - user/session/account/verification: better-auth platform-global tables;
  *    membership is tenant-scoped via tenant_members instead.
+ *  - webhook_events: platform-global provider-event log (SPEC §3/§14.5 —
+ *    "platform-global tables like webhook_events excepted"). The tenant is
+ *    resolved from the verified payload AFTER the fact, so the row carries no
+ *    tenant_id and no RLS; idempotency is the (provider, event_id) primary key.
  * Drizzle migrations meta lives in schema "drizzle" and pg-boss in schema
  * "pgboss" — both outside public, covered by the known-schemas test below.
  */
-const NON_TENANT_ALLOWLIST = ["account", "session", "tenants", "user", "verification"];
+const NON_TENANT_ALLOWLIST = ["account", "session", "tenants", "user", "verification", "webhook_events"];
 
 const pool = adminPool();
 

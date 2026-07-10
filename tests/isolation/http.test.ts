@@ -147,6 +147,39 @@ const COVERED_ENDPOINTS: CoveredEndpoint[] = [
   },
   { method: "GET", route: "/api/admin/tenant", probePath: () => "/api/admin/tenant" },
   { method: "PATCH", route: "/api/admin/tenant", probePath: () => "/api/admin/tenant" },
+  // --- billing / usage / widget-settings / handoffs (SPEC §5/§6/§15.2) — no
+  // resource id in the URL: always the session tenant (like business-facts/tenant).
+  // Cross-tenant coverage lives in http-billing.test.ts ("each cookie sees only
+  // its own", widget-settings mass-assignment, ledger/usage isolation), plus the
+  // automatic 401 sweep below. ---
+  {
+    method: "POST",
+    route: "/api/admin/billing/checkout",
+    probePath: () => "/api/admin/billing/checkout",
+  },
+  { method: "POST", route: "/api/admin/billing/grant", probePath: () => "/api/admin/billing/grant" },
+  {
+    method: "GET",
+    route: "/api/admin/billing/ledger",
+    probePath: () => "/api/admin/billing/ledger",
+  },
+  {
+    method: "GET",
+    route: "/api/admin/billing/packs",
+    probePath: () => "/api/admin/billing/packs",
+  },
+  { method: "GET", route: "/api/admin/handoffs", probePath: () => "/api/admin/handoffs" },
+  { method: "GET", route: "/api/admin/usage", probePath: () => "/api/admin/usage" },
+  {
+    method: "GET",
+    route: "/api/admin/widget-settings",
+    probePath: () => "/api/admin/widget-settings",
+  },
+  {
+    method: "PUT",
+    route: "/api/admin/widget-settings",
+    probePath: () => "/api/admin/widget-settings",
+  },
 ];
 
 // --- tiny unknown-body accessors (route responses are untyped JSON) ---
@@ -436,6 +469,34 @@ httpDescribe("admin API over HTTP (real app on :3100, chaty_test)", () => {
         "B's fact must be gone after its own DELETE",
       ).toBe(false);
     });
+
+    it("GET /api/admin/usage returns each caller's OWN tenant usage (§6, tenant-scoped)", async () => {
+      // No id in the URL; RLS scopes every read to the session tenant. Both
+      // fresh tenants report their own balance/chart — neither can see the other.
+      const a = await api(jarA, "GET", "/api/admin/usage");
+      const b = await api(jarB, "GET", "/api/admin/usage");
+      expect(a.status, JSON.stringify(a.body)).toBe(200);
+      expect(b.status, JSON.stringify(b.body)).toBe(200);
+      for (const res of [a, b]) {
+        expect(typeof rec(res.body)["balance"]).toBe("number");
+        const chart = rec(res.body)["repliesByDay"];
+        expect(Array.isArray(chart) && chart.length, "30-day replies chart").toBe(30);
+      }
+    });
+
+    it("POST /api/admin/billing/checkout is owner + Stripe-key gated (503 when unconfigured)", async () => {
+      // B is the owner of B; Stripe is unconfigured in the test env → the
+      // key-gated 503 (not a client error). No foreign-tenant surface exists.
+      const res = await api(jarB, "POST", "/api/admin/billing/checkout", { packId: "starter" });
+      expect(res.status, JSON.stringify(res.body)).toBe(503);
+      expect(errorCode(res)).toBe("billing_not_configured");
+    });
+
+    it("POST /api/admin/billing/grant is owner + flag gated (403 grants_disabled by default)", async () => {
+      const res = await api(jarB, "POST", "/api/admin/billing/grant", { delta: 100 });
+      expect(res.status, JSON.stringify(res.body)).toBe(403);
+      expect(errorCode(res)).toBe("grants_disabled");
+    });
   });
 
   describe("tenant PATCH mass-assignment probes (SPEC §5.4 whitelist)", () => {
@@ -509,9 +570,9 @@ describe("route inventory guard (apps/web/src/app/api/admin)", () => {
   const coveredKeys = COVERED_ENDPOINTS.map((e) => `${e.method} ${e.route}`);
 
   it("finds the admin API on disk (sanity floor)", () => {
-    // 18 handlers as of week 3 (business-facts GET/PUT/DELETE, agent-settings
-    // PUT, and playground/chat POST added) — an empty/renamed directory must
-    // fail loudly, not vacuously pass the coverage comparison below.
+    // 26 handlers as of weeks 4-5 (weeks 4/5 added billing checkout/grant/ledger/
+    // packs, usage, handoffs, and widget-settings GET/PUT) — an empty/renamed
+    // directory must fail loudly, not vacuously pass the coverage comparison below.
     expect(discoveredKeys.length).toBeGreaterThanOrEqual(18);
   });
 

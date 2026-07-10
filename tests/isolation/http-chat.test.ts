@@ -453,6 +453,10 @@ const COVERED_ALL: CoveredRoute[] = [
   { method: "POST", route: "/v1/anon-token" },
   { method: "POST", route: "/v1/chat" },
   { method: "POST", route: "/v1/handoff/contact" },
+  // GET /v1/widget/config (public, key-authed) + its CORS OPTIONS preflight are
+  // covered by http-billing.test.ts (no-secret-leak + unknown-key 401).
+  { method: "GET", route: "/v1/widget/config" },
+  { method: "OPTIONS", route: "/v1/widget/config" },
   // --- admin surface (app/api/admin/**) — matrix in http.test.ts ---
   { method: "PUT", route: "/api/admin/agent-settings" },
   { method: "POST", route: "/api/admin/bootstrap" },
@@ -472,6 +476,16 @@ const COVERED_ALL: CoveredRoute[] = [
   { method: "POST", route: "/api/admin/products/import-csv" },
   { method: "GET", route: "/api/admin/tenant" },
   { method: "PATCH", route: "/api/admin/tenant" },
+  // billing / usage / handoffs / widget-settings (SPEC §5/§6/§15.2) — 401 sweep
+  // in http.test.ts; cross-tenant + mass-assignment matrix in http-billing.test.ts.
+  { method: "POST", route: "/api/admin/billing/checkout" },
+  { method: "POST", route: "/api/admin/billing/grant" },
+  { method: "GET", route: "/api/admin/billing/ledger" },
+  { method: "GET", route: "/api/admin/billing/packs" },
+  { method: "GET", route: "/api/admin/handoffs" },
+  { method: "GET", route: "/api/admin/usage" },
+  { method: "GET", route: "/api/admin/widget-settings" },
+  { method: "PUT", route: "/api/admin/widget-settings" },
 ];
 
 describe("full-api route inventory guard (apps/web/src/app/{api,v1})", () => {
@@ -490,8 +504,9 @@ describe("full-api route inventory guard (apps/web/src/app/{api,v1})", () => {
   const coveredKeys = COVERED_ALL.map((e) => `${e.method} ${e.route}`);
 
   it("finds the widget + admin API on disk (sanity floor)", () => {
-    // 3 widget routes + 18 admin handlers as of week 3 — an empty/renamed
-    // directory must fail loudly, not vacuously pass the comparison below.
+    // 5 public /v1 handlers (incl. widget/config GET + OPTIONS) + 26 admin
+    // handlers as of weeks 4-5 — an empty/renamed directory must fail loudly,
+    // not vacuously pass the comparison below.
     expect(publicEndpoints.length).toBeGreaterThanOrEqual(3);
     expect(discoveredKeys.length).toBeGreaterThanOrEqual(21);
   });

@@ -66,8 +66,19 @@ export interface WebServer {
  * Boot `pnpm --filter @chaty/web dev` against chaty_test on :3100 and wait
  * for /api/health. Throws (after killing the process tree) if the port is
  * already taken, the child exits early, or health never comes up.
+ *
+ * `extraEnv` layers ON TOP of the fixed child env (winning over it) for a
+ * single suite's needs — e.g. http-billing.test.ts sets a DUMMY STRIPE_SECRET_KEY
+ * + STRIPE_WEBHOOK_SECRET (never real: `new Stripe(key)` + constructEvent are
+ * pure-local crypto, no network) so the webhook route reaches signature
+ * verification instead of the key-gated 503, and ALLOW_ADMIN_CREDIT_GRANTS=1 so
+ * the tenant-scoping of a real grant is observable. Each startWebServer() call
+ * builds its own env, so these overrides never leak into the other suites'
+ * servers (their checkout-503 / grants-disabled probes stay intact).
  */
-export async function startWebServer(): Promise<WebServer> {
+export async function startWebServer(
+  extraEnv: NodeJS.ProcessEnv = {},
+): Promise<WebServer> {
   // Preflight: refuse to silently reuse a foreign server (whatever is on
   // 3100 would NOT be wired to chaty_test — every assertion would be void).
   let portBusy = false;
@@ -109,6 +120,9 @@ export async function startWebServer(): Promise<WebServer> {
   };
   const ops = opsTestUrl();
   if (ops) env["DATABASE_URL_OPS"] = ops;
+
+  // Per-suite overrides win over the fixed env above.
+  Object.assign(env, extraEnv);
 
   // detached → own process group, so stop() can signal pnpm AND the next
   // dev server + workers underneath it in one process.kill(-pid).

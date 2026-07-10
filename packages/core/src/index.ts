@@ -16,3 +16,8 @@ export * from "./anon-token/index";
 // Owner-facing notification port (week 3 — SPEC §14.4/§5.5). Rides the root
 // barrel like ./facts and ./anon-token (the package.json exports map is frozen).
 export * from "./notify/index";
+// Credits & billing (week 5 — SPEC §5): credit packs, the idempotent ledger
+// grant, the §5.4 LiteLLM budget ratchet, usage analytics, and Stripe webhook
+// idempotency/settlement. Rides the root barrel (exports map frozen). The
+// Stripe SDK stays in apps/web; this layer is SDK-agnostic.
+export * from "./billing/index";
