@@ -371,6 +371,17 @@ export const messages = pgTable(
     inputTokens: integer("input_tokens"),
     outputTokens: integer("output_tokens"),
     costUsd: numeric("cost_usd", { precision: 10, scale: 6 }),
+    /**
+     * §11.4 monotonic replay cursor for the takeover SSE `Last-Event-ID`
+     * resume. `messages.id` is a random UUID (unorderable), so NOTIFY-woken
+     * reconnects need a strictly-increasing per-message sequence to replay the
+     * gap. Per-table identity sequence — GENERATED ALWAYS AS IDENTITY, so it
+     * backfills existing rows on ALTER (never null) and clients cannot forge
+     * it. Ordering for the resume is (conversation_id, seq); see the composite
+     * index below. Not globally gap-free across conversations (fine — resume
+     * is scoped to one conversation), just monotonic per insert.
+     */
+    seq: bigint("seq", { mode: "number" }).generatedAlwaysAsIdentity(),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -378,6 +389,8 @@ export const messages = pgTable(
   (t) => [
     index("messages_conv_idx").on(t.conversationId, t.createdAt),
     index("messages_tenant_idx").on(t.tenantId, t.createdAt),
+    // §11.4 Last-Event-ID resume: replay `where conversation_id = $c and seq > $last order by seq`.
+    index("messages_conv_seq_idx").on(t.conversationId, t.seq),
     tenantIsolation(),
   ],
 );
@@ -493,4 +506,133 @@ export const webhookEvents = pgTable(
       .defaultNow(),
   },
   (t) => [primaryKey({ columns: [t.provider, t.eventId] })],
+);
+
+/**
+ * SPEC §14.1 — the durable rate-limit counter store that replaces the
+ * in-process InMemoryRateLimiter (apps/web/src/lib/chat/rate-limit.ts), so caps
+ * hold across processes and survive any single web container restart.
+ *
+ * PLATFORM INFRA, NOT tenant-owned: buckets are opaque strings the limiter
+ * chooses (`chat:ip:1.2.3.4`, `chat:tenant:<uuid>`, `mint:ip:…`, `lowcredits:…`)
+ * and are written by the app pool with NO tenant GUC — so this table carries
+ * NO tenant_id and NO RLS. It is on the isolation suite's NON_TENANT_ALLOWLIST.
+ * chaty_app/chaty_ops get CRUD via the cluster's ALTER DEFAULT PRIVILEGES (same
+ * path as webhook_events), so incrementRateCounter() runs on getAppDb() without
+ * withTenant.
+ *
+ * UNLOGGED (applied in the hand-written migration 0005 — drizzle-kit 0.31 has
+ * no UNLOGGED DDL and does not diff persistence mode, so the logged snapshot
+ * never drifts back): counter state is disposable. On crash recovery Postgres
+ * truncates the table, which merely resets in-flight rate windows — acceptable
+ * and intended (§14.1 "adequate below ~10 req/s"). Never store anything durable
+ * here.
+ *
+ * Fixed windows aligned to the epoch: `window_start = floor(now/windowSec)*
+ * windowSec` and `expires_at = window_start + windowSec`. A bucket's primary
+ * key rotates every window; the hourly prune (pruneRateCounters) deletes any
+ * row whose window has fully elapsed (`expires_at < now()`), correctly across
+ * heterogeneous window sizes (hourly and daily caps coexist). See
+ * incrementRateCounter() in @chaty/db for the atomic upsert-increment.
+ */
+export const rateCounters = pgTable(
+  "rate_counters",
+  {
+    /** opaque limiter key (e.g. `chat:ip:1.2.3.4`) */
+    bucket: text("bucket").notNull(),
+    /** epoch-aligned start of the fixed window (floor(now/windowSec)*windowSec) */
+    windowStart: timestamp("window_start", { withTimezone: true }).notNull(),
+    /** window_start + windowSec — the prune boundary */
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    count: integer("count").notNull().default(0),
+  },
+  (t) => [
+    primaryKey({ columns: [t.bucket, t.windowStart] }),
+    // Hourly prune: DELETE ... WHERE expires_at < now() is an index scan.
+    index("rate_counters_expires_idx").on(t.expiresAt),
+  ],
+);
+
+/**
+ * SPEC §17.3 — single-source platform config, incl. the platform-wide kill
+ * switch. Key/value store; the reserved key `platform_paused` (a jsonb boolean)
+ * is the GLOBAL pause that halts every tenant's agent at once — distinct from
+ * the per-tenant tenants.agent_paused. Seeded `platform_paused=false` in
+ * migration 0005.
+ *
+ * PLATFORM-GLOBAL, NOT tenant-owned: no tenant_id, no RLS; on the isolation
+ * NON_TENANT_ALLOWLIST. Read on the app pool by the chat handler (no GUC);
+ * written by the platform console (authorized via platform_admins — the web
+ * layer's concern). Helpers isPlatformPaused()/setPlatformPaused() in @chaty/db.
+ */
+export const platformFlags = pgTable("platform_flags", {
+  key: text("key").primaryKey(),
+  value: jsonb("value").notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+});
+
+/**
+ * SPEC §15.4 — the owner-console identity: the allowlist of better-auth users
+ * who may reach /platform (the one god-mode surface). Membership here IS the
+ * platform authorization gate, checked before any tenant context via
+ * isPlatformAdmin(userId).
+ *
+ * PLATFORM-GLOBAL, NOT tenant-owned: no tenant_id, no RLS; on the isolation
+ * NON_TENANT_ALLOWLIST. FK to better-auth user(id) ON DELETE cascade so a
+ * deleted user automatically loses platform access. Bootstrapping the first
+ * admin is an ops/seed action (chaty_app can also write it via default
+ * privileges — the console adds/removes admins).
+ */
+export const platformAdmins = pgTable("platform_admins", {
+  userId: text("user_id")
+    .primaryKey()
+    .references(() => user.id, { onDelete: "cascade" }),
+  createdAt: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+});
+
+/**
+ * SPEC §14.5 — audited impersonation ("login as tenant"). One row per
+ * impersonation session: which platform admin, which tenant, when it
+ * started/ended, and why. A persistent banner shows while impersonating; this
+ * table is the tamper record behind it.
+ *
+ * TENANT-OWNED ON PURPOSE (has tenant_id → full ENABLE+FORCE RLS +
+ * tenant_isolation). Decision (documented for the isolation suite): rather than
+ * carving a tenant_id-bearing table out of the "every tenant table is
+ * RLS-isolated" invariant, admin_impersonations keeps that invariant universal.
+ *  - WRITE path: the platform console always knows the target tenant at
+ *    impersonation time, so it writes each row under
+ *    withTenant(impersonatedTenantId) — the tenant GUC is naturally present and
+ *    the WITH CHECK passes. No bypass needed for writes.
+ *  - GLOBAL AUDIT read (all admins × all tenants — the console's audit view)
+ *    goes through dangerouslyCrossTenantDb(): the sanctioned platform-audit
+ *    cross-tenant read ("why read every tenant's rows?" → "it is the audit
+ *    log"). Per-tenant reads use withTenant like everything else.
+ * platform_admin_user_id is a plain text actor id with NO FK: an audit record
+ * is an immutable historical fact and must survive deletion of the acting user.
+ */
+export const adminImpersonations = pgTable(
+  "admin_impersonations",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    /** better-auth user id of the impersonating platform admin (no FK — immutable audit) */
+    platformAdminUserId: text("platform_admin_user_id").notNull(),
+    reason: text("reason"),
+    startedAt: timestamp("started_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    /** set when "hand back"/session ends; NULL while an impersonation is live */
+    endedAt: timestamp("ended_at", { withTimezone: true }),
+  },
+  (t) => [
+    index("admin_impersonations_tenant_idx").on(t.tenantId, t.startedAt),
+    tenantIsolation(),
+  ],
 );

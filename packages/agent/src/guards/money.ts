@@ -21,6 +21,8 @@ export const CURRENCY_WORD_SOURCE =
   "usd|eur|gbp|gel|lari|tetri|dollars?|euros?|pounds?|cents?";
 
 const CURRENCY_WORD_AT_START = new RegExp(`^(?:${CURRENCY_WORD_SOURCE})\\b`, "i");
+/** A currency word sitting immediately BEFORE a number ("GEL 199", "USD 50"). */
+const CURRENCY_WORD_AT_END = new RegExp(`\\b(?:${CURRENCY_WORD_SOURCE})\\s?$`, "i");
 
 /** Number-words that, paired with a currency term, are a spelled-out price. */
 const NUMBER_WORD_SOURCE =
@@ -115,6 +117,11 @@ function currencyBefore(text: string, i: number): boolean {
   return k >= 0 && CURRENCY_SYMBOLS.includes(text[k] as string);
 }
 
+/** A currency WORD (not symbol) immediately before the number: "GEL 199", "USD 50". */
+function currencyWordBefore(text: string, i: number): boolean {
+  return CURRENCY_WORD_AT_END.test(text.slice(Math.max(0, i - 14), i));
+}
+
 function currencyAfter(text: string, j: number): boolean {
   let k = j;
   if (k < text.length && text[k] === " ") k++;
@@ -127,20 +134,88 @@ function isMoneyShaped(token: string): boolean {
   return /[.,]\d{2}$/.test(token);
 }
 
+/** Options for extractMoneyAmounts. */
+export interface ExtractMoneyOptions {
+  /**
+   * Product/zone labels from the current turn's tool results (lowercased). When
+   * provided, a BARE product-magnitude integer that sits in a price-cue position
+   * next to one of these names ALSO counts as money — catching "the Aurora lamp
+   * is 199" (no currency symbol, no cents). Off by default so union-harvesting in
+   * results.ts is unaffected; only the price guard passes labels.
+   */
+  labels?: readonly string[];
+}
+
+/**
+ * A price cue immediately before a bare integer: "is/are/costs/priced/for/at/…".
+ * This, plus product-name adjacency, is what separates a bare price ("the lamp
+ * is 199") from a bare quantity ("has 12 modes", "size 42").
+ */
+const PRICE_CUE_BEFORE =
+  /(?:\b(?:is|are|was|were|costs?|priced?|price|sells?|selling|from|for|at|only|just|about|around|approximately)\b|['’]s|[:=])\s*$/i;
+/** A price cue immediately after a bare integer: "199 for", "199 each". */
+const PRICE_CUE_AFTER = /^\s*(?:for|per|each|apiece)\b/i;
+/** How close (chars) a product/zone name must sit for a bare integer to read as its price. */
+const LABEL_WINDOW = 40;
+
+/**
+ * A bare, separator-free integer of product-price magnitude (2–6 digits) that
+ * sits in a price-cue position AND within LABEL_WINDOW chars of a product/zone
+ * name from the tool results. Fail-closed by design: a real price here traces to
+ * the union and passes; a fabricated one ("Aurora lamp is 199" when it is 249)
+ * does not. The two gates (price cue + name adjacency) keep quantities, sizes,
+ * counts, and years from being mistaken for prices.
+ */
+function bareIntegerPriceNearLabel(
+  text: string,
+  lower: string,
+  labels: readonly string[],
+  token: string,
+  index: number,
+  end: number,
+): boolean {
+  if (!/^\d{2,6}$/.test(token)) return false;
+  const before = text.slice(Math.max(0, index - 24), index);
+  const after = text.slice(end, end + 10);
+  if (!PRICE_CUE_BEFORE.test(before) && !PRICE_CUE_AFTER.test(after)) return false;
+  for (const label of labels) {
+    if (label.length < 3) continue;
+    let from = 0;
+    for (;;) {
+      const pos = lower.indexOf(label, from);
+      if (pos === -1) break;
+      const lend = pos + label.length;
+      const dist = lend <= index ? index - lend : pos >= end ? pos - end : 0;
+      if (dist <= LABEL_WINDOW) return true;
+      from = lend;
+    }
+  }
+  return false;
+}
+
 /**
  * Extract every money amount from arbitrary text. A numeric token counts as
- * money when it is currency-adjacent OR money-shaped (a trailing 2-decimal
- * group). Bare integers ("size 42", "2 days") are ignored. Each hit carries the
- * canonical amount and its position.
+ * money when it is currency-adjacent (symbol OR word, either side), money-shaped
+ * (a trailing 2-decimal group), or — when tool-result `labels` are supplied — a
+ * bare product-magnitude integer in a price-cue position next to one of those
+ * names. Bare integers with none of those signals ("size 42", "2 days") are
+ * ignored. Each hit carries the canonical amount and its position.
  */
-export function extractMoneyAmounts(text: string): MoneyHit[] {
+export function extractMoneyAmounts(text: string, opts?: ExtractMoneyOptions): MoneyHit[] {
   const hits: MoneyHit[] = [];
+  const labels = opts?.labels ?? [];
+  const lower = labels.length > 0 ? text.toLowerCase() : "";
   for (const match of text.matchAll(NUMBER_TOKEN_RE)) {
     const token = match[0];
     const index = match.index ?? 0;
     const end = index + token.length;
     const isMoney =
-      currencyBefore(text, index) || currencyAfter(text, end) || isMoneyShaped(token);
+      currencyBefore(text, index) ||
+      currencyWordBefore(text, index) ||
+      currencyAfter(text, end) ||
+      isMoneyShaped(token) ||
+      (labels.length > 0 &&
+        bareIntegerPriceNearLabel(text, lower, labels, token, index, end));
     if (!isMoney) continue;
     const canonical = canonicalMoney(token);
     if (canonical !== null) hits.push({ amount: canonical, index });

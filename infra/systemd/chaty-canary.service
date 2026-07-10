@@ -1,0 +1,26 @@
+[Unit]
+Description=chaty synthetic canary probe (one scripted chat vs a canary tenant, §14.5)
+Documentation=file:///var/chaty/scripts/canary.mts
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/var/chaty
+EnvironmentFile=/var/chaty/.env
+Environment=HOME=/root
+# REQUIRED: the canary tenant's widget public key. Supplied via the EnvironmentFile
+# above (CANARY_PUBLIC_KEY=... in /var/chaty/.env) so this tracked unit stays
+# environment-agnostic. If you prefer to pin it here instead, uncomment:
+# Environment=CANARY_PUBLIC_KEY=pk_live_REPLACE_WITH_CANARY_TENANT
+# Optional grounding assertion (probe fails if the reply omits this substring):
+# Environment=CANARY_EXPECT=
+# Invocation contract is defined by scripts/canary.mts (health agent): runs the
+# real agent core in playground mode (no tenant credit, internal LiteLLM key).
+ExecStart=/usr/bin/pnpm --filter @chaty/agent exec tsx ../../scripts/canary.mts
+# A non-zero exit (unhealthy reply) is captured by the journal; hook alerting via
+# an OnFailure= unit or a journal/log scrape.
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

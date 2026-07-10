@@ -1,0 +1,6 @@
+# Backups hold pg_dump output = the billing ledger + all tenant PII. NEVER commit.
+# The root .gitignore also lists `backups/`; this is belt-and-suspenders so a dump
+# can never be added even if that line is ever removed.
+*
+!.gitignore
+!README.md

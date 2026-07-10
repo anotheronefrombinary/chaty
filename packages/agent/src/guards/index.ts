@@ -14,6 +14,7 @@ export {
   runOutputGuards,
   smalltalkTripped,
   SMALLTALK_TRIPWIRE_RE,
+  SMALLTALK_COMMITMENT_RE,
   type GuardResult,
   type OutputGuardContext,
   type ToolResultForGuard,
@@ -24,6 +25,7 @@ export {
   extractMoneyAmounts,
   spelledOutMoneyViolation,
   type MoneyHit,
+  type ExtractMoneyOptions,
   CURRENCY_SYMBOLS,
 } from "./money";
 export {

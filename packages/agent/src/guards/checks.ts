@@ -88,7 +88,13 @@ export function priceIntegrity(
   const { rows, union } = parseToolResults(toolResults);
   const lower = draft.toLowerCase();
 
-  for (const hit of extractMoneyAmounts(draft)) {
+  // Product/zone names from this turn's tool results let the extractor also flag
+  // a BARE product-magnitude integer next to a name ("the Aurora lamp is 199" —
+  // no symbol, no cents), which would otherwise slip past currency detection.
+  const labels: string[] = [];
+  for (const row of rows) for (const label of row.labels) labels.push(label);
+
+  for (const hit of extractMoneyAmounts(draft, labels.length > 0 ? { labels } : undefined)) {
     if (!union.has(hit.amount)) {
       return {
         ok: false,
@@ -248,6 +254,24 @@ export function runOutputGuards(
  */
 export const SMALLTALK_TRIPWIRE_RE = /[\d$€£₾]/;
 
+/**
+ * A commitment/discount/refund/guarantee/free phrase, drawn from the SAME lexicon
+ * the §16.4 commitment guard uses. A "smalltalk" turn is supposed to carry zero
+ * business facts, so any such phrase is unbacked by construction on this path —
+ * hence a tripwire signal, closing the gap where an unbacked commitment with no
+ * digit ("Sure, I'll throw in free shipping!") streamed unguarded.
+ */
+export const SMALLTALK_COMMITMENT_RE = new RegExp(
+  COMMITMENT_CATEGORIES.map((c) => c.draft.source).join("|"),
+  "i",
+);
+
+/**
+ * True when a "smalltalk"-classified draft must be rerouted through the guarded
+ * factual path: it emits a digit/currency symbol (a real answer needs evidence)
+ * OR an unbacked commitment phrase (discount/refund/guarantee/free) — either is
+ * proof the classifier was wrong. As wide as the guard battery, not just digits.
+ */
 export function smalltalkTripped(text: string): boolean {
-  return SMALLTALK_TRIPWIRE_RE.test(text);
+  return SMALLTALK_TRIPWIRE_RE.test(text) || SMALLTALK_COMMITMENT_RE.test(text);
 }

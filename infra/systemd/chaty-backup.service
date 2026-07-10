@@ -1,0 +1,24 @@
+[Unit]
+Description=chaty nightly Postgres logical backup (pg_dump chaty + litellm)
+Documentation=file:///var/chaty/docs/ops/backup-restore.md
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/var/chaty
+# Runs docker exec pg_dump against the compose Postgres container. Root is used so
+# it can talk to the docker socket; the script itself never handles DB passwords
+# (dumps go over the container's local trust socket).
+ExecStart=/var/chaty/scripts/backup.sh
+# Tunables (uncomment to override the script defaults):
+# Environment=BACKUP_KEEP_DAYS=14
+# Environment=BACKUP_DBS=chaty litellm
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+# A slow/large dump should not hang the timer forever.
+TimeoutStartSec=1800
+
+[Install]
+WantedBy=multi-user.target

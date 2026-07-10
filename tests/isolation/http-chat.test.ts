@@ -463,6 +463,12 @@ const COVERED_ALL: CoveredRoute[] = [
   { method: "GET", route: "/api/admin/business-facts" },
   { method: "PUT", route: "/api/admin/business-facts" },
   { method: "DELETE", route: "/api/admin/business-facts" },
+  // conversations inbox + onboarding (SPEC §15.2) — cross-tenant matrix in http.test.ts.
+  { method: "GET", route: "/api/admin/conversations" },
+  { method: "GET", route: "/api/admin/conversations/[id]" },
+  { method: "GET", route: "/api/admin/conversations/insights" },
+  { method: "GET", route: "/api/admin/onboarding" },
+  { method: "PATCH", route: "/api/admin/onboarding" },
   { method: "GET", route: "/api/admin/documents" },
   { method: "POST", route: "/api/admin/documents" },
   { method: "DELETE", route: "/api/admin/documents/[id]" },
@@ -486,6 +492,16 @@ const COVERED_ALL: CoveredRoute[] = [
   { method: "GET", route: "/api/admin/usage" },
   { method: "GET", route: "/api/admin/widget-settings" },
   { method: "PUT", route: "/api/admin/widget-settings" },
+  // --- platform owner console (app/api/platform/**) — the SECURITY-CRITICAL
+  // god-mode surface. Full 404-for-normal-user sweep + audited/tenant-scoped
+  // impersonation matrix live in http-platform.test.ts. ---
+  { method: "GET", route: "/api/platform/admins" },
+  { method: "POST", route: "/api/platform/admins" },
+  { method: "DELETE", route: "/api/platform/admins" },
+  { method: "POST", route: "/api/platform/dead-letters/[id]/reenqueue" },
+  { method: "POST", route: "/api/platform/impersonation/stop" },
+  { method: "POST", route: "/api/platform/kill-switch" },
+  { method: "POST", route: "/api/platform/tenants/[id]/impersonate" },
 ];
 
 describe("full-api route inventory guard (apps/web/src/app/{api,v1})", () => {
@@ -504,11 +520,12 @@ describe("full-api route inventory guard (apps/web/src/app/{api,v1})", () => {
   const coveredKeys = COVERED_ALL.map((e) => `${e.method} ${e.route}`);
 
   it("finds the widget + admin API on disk (sanity floor)", () => {
-    // 5 public /v1 handlers (incl. widget/config GET + OPTIONS) + 26 admin
-    // handlers as of weeks 4-5 — an empty/renamed directory must fail loudly,
-    // not vacuously pass the comparison below.
+    // 5 public /v1 handlers (incl. widget/config GET + OPTIONS) + 31 admin +
+    // 7 platform handlers as of week 6 (conversations, onboarding, and the whole
+    // /api/platform/* console) — an empty/renamed directory must fail loudly, not
+    // vacuously pass the comparison below.
     expect(publicEndpoints.length).toBeGreaterThanOrEqual(3);
-    expect(discoveredKeys.length).toBeGreaterThanOrEqual(21);
+    expect(discoveredKeys.length).toBeGreaterThanOrEqual(40);
   });
 
   it("every route on disk (api/** + v1/**) is covered by an isolation matrix", () => {

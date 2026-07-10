@@ -8,7 +8,9 @@ import type { AgentRun, RunAgentInput } from "@chaty/agent";
 import {
   executePlaygroundChat,
   PlaygroundCapError,
+  PlaygroundGlobalCapError,
   PLAYGROUND_DAILY_CAP,
+  PLAYGROUND_GLOBAL_DAILY_CAP,
   type PlaygroundBackend,
   type PlaygroundTenant,
 } from "./_lib";
@@ -52,6 +54,7 @@ function makeRun(overrides: Partial<AgentRun> = {}): AgentRun {
 
 interface Recorder {
   countCalls: number;
+  globalBumpCalls: number;
   startTurnArgs: Array<{ conversationId: string | undefined; text: string; isPlayground: boolean }>;
   finishTurnArgs: Array<{ conversationId: string; isPlayground: boolean }>;
   runInputs: RunAgentInput[];
@@ -59,14 +62,25 @@ interface Recorder {
 
 function makeBackend(opts: {
   todaysReplies?: number;
+  globalUsed?: number;
   conversationId?: string;
   run?: AgentRun;
 }): { backend: PlaygroundBackend; rec: Recorder } {
-  const rec: Recorder = { countCalls: 0, startTurnArgs: [], finishTurnArgs: [], runInputs: [] };
+  const rec: Recorder = {
+    countCalls: 0,
+    globalBumpCalls: 0,
+    startTurnArgs: [],
+    finishTurnArgs: [],
+    runInputs: [],
+  };
   const backend: PlaygroundBackend = {
     async countTodaysReplies() {
       rec.countCalls++;
       return opts.todaysReplies ?? 0;
+    },
+    async bumpGlobalDaily() {
+      rec.globalBumpCalls++;
+      return opts.globalUsed ?? 1;
     },
     async startTurn(turn) {
       rec.startTurnArgs.push(turn);
@@ -95,7 +109,7 @@ describe("executePlaygroundChat", () => {
     expect(result.usage.totalTokens).toBe(20);
     // The whole PlaygroundBackend surface is DB/model only — no reserve/refund.
     expect(Object.keys(backend).sort()).toEqual(
-      ["countTodaysReplies", "finishTurn", "run", "startTurn"].sort(),
+      ["bumpGlobalDaily", "countTodaysReplies", "finishTurn", "run", "startTurn"].sort(),
     );
     expect(rec.runInputs).toHaveLength(1);
   });
@@ -131,6 +145,29 @@ describe("executePlaygroundChat", () => {
 
     expect(rec.runInputs).toHaveLength(0); // no inference spent past the cap
     expect(rec.startTurnArgs).toHaveLength(0); // and nothing persisted
+    expect(rec.globalBumpCalls).toBe(0); // per-tenant cap trips first — no global slot consumed
+  });
+
+  it("enforces the platform-wide global cap: over it rejects after bumping, before running", async () => {
+    // Under the per-tenant cap, but the shared global counter is already over.
+    const { backend, rec } = makeBackend({
+      todaysReplies: 0,
+      globalUsed: PLAYGROUND_GLOBAL_DAILY_CAP + 1,
+    });
+    await expect(
+      executePlaygroundChat(TENANT, { message: "abuse across many tenants" }, backend),
+    ).rejects.toBeInstanceOf(PlaygroundGlobalCapError);
+
+    expect(rec.globalBumpCalls).toBe(1); // the bump IS the gate
+    expect(rec.runInputs).toHaveLength(0); // no inference past the global cap
+    expect(rec.startTurnArgs).toHaveLength(0); // nothing persisted
+  });
+
+  it("allows the reply exactly AT the global cap (bump == cap is still within budget)", async () => {
+    const { backend, rec } = makeBackend({ globalUsed: PLAYGROUND_GLOBAL_DAILY_CAP });
+    const result = await executePlaygroundChat(TENANT, { message: "last global slot" }, backend);
+    expect(result.reply.text).toContain("49.99");
+    expect(rec.runInputs).toHaveLength(1);
   });
 
   it("allows the last reply under the cap and reports usage telemetry", async () => {

@@ -1,0 +1,62 @@
+# chaty STAGING overlay (SPEC §17.4 "a staging environment in the deploy pipeline";
+# §14.5 online-migration discipline). Brings up an ISOLATED Postgres alongside prod
+# on the same host — separate volume, separate port (5433), so you can rehearse
+# migrations, the restore drill, and the load test against a real-but-throwaway DB
+# WITHOUT a second host and WITHOUT touching prod data.
+#
+# The ideal staging is a second cheap host running the full compose. This overlay
+# is the pragmatic on-box stand-in for the pre-first-external-tenant gate.
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f infra/compose.staging.yml \
+#     --profile staging up -d postgres-staging
+#   # migrate staging (expand step) — point the admin URL at :5433:
+#   DATABASE_URL_ADMIN=postgres://chaty_admin:$POSTGRES_PASSWORD@127.0.0.1:5433/chaty \
+#     pnpm db:migrate
+#   # run a mock-model web against staging on :3100 (never bill, never call a provider):
+#   MODEL_PROVIDER=mock EMBEDDINGS_PROVIDER=fake ALLOW_MOCK_MODEL=1 ALLOW_FAKE_EMBEDDINGS=1 \
+#     DATABASE_URL=postgres://chaty_app:$CHATY_APP_DB_PASSWORD@127.0.0.1:5433/chaty \
+#     PORT=3100 pnpm --filter @chaty/web start
+#   # tear down (throwaway) — SAFE: removes ONLY the staging container + volume:
+#   docker compose -f docker-compose.yml -f infra/compose.staging.yml \
+#     --profile staging rm -sf postgres-staging
+#   docker volume rm chaty_pgdata_staging
+#
+# SAFETY: this file sets `name: chaty-staging`, a SEPARATE compose project from
+# prod (`name: chaty`). Volumes are namespaced by project, so any command run with
+# this file — including `docker compose -f docker-compose.yml -f infra/compose.staging.yml
+# down -v` — operates ONLY on the `chaty-staging` project and its `chaty-staging_*`
+# volumes. It physically CANNOT remove the prod `chaty_pgdata` volume. (This guard
+# was added after an incident where `down -v` on the merged project wiped prod;
+# the project-name split makes that command safe now.) Prefer the standalone form:
+#   docker compose -f infra/compose.staging.yml --profile staging up -d postgres-staging
+#   docker compose -f infra/compose.staging.yml --profile staging down -v   # safe
+
+name: chaty-staging
+
+services:
+  postgres-staging:
+    image: pgvector/pgvector:0.8.3-pg18
+    profiles: ["staging"]
+    restart: "no"
+    environment:
+      POSTGRES_USER: chaty_admin
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: chaty
+      CHATY_APP_DB_PASSWORD: ${CHATY_APP_DB_PASSWORD}
+      CHATY_OPS_DB_PASSWORD: ${CHATY_OPS_DB_PASSWORD}
+    ports:
+      - "127.0.0.1:5433:5432"   # localhost only, distinct port from prod (5432)
+    volumes:
+      - pgdata_staging:/var/lib/postgresql
+      # absolute so it resolves the same whether run standalone or as an overlay
+      - /var/chaty/infra/postgres/init:/docker-entrypoint-initdb.d:ro   # same 3-role init as prod
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U chaty_admin -d chaty"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    shm_size: 128mb
+
+volumes:
+  pgdata_staging:

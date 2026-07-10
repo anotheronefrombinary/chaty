@@ -36,6 +36,13 @@
       "when": 1783654039910,
       "tag": "0004_shallow_starhawk",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1783699283391,
+      "tag": "0005_youthful_rockslide",
+      "breakpoints": true
     }
   ]
 }

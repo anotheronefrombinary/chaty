@@ -73,7 +73,7 @@ export async function notifyLowCreditsThrottled(
   tenant: Pick<PublicTenant, "id" | "name" | "creditBalance">,
   kind: LowCreditsAlert["kind"] = "zero",
 ): Promise<void> {
-  const { allowed } = rateLimiter.hit(`lowcredits:${tenant.id}`, 1, DAY_MS);
+  const { allowed } = await rateLimiter.hit(`lowcredits:${tenant.id}`, 1, DAY_MS);
   if (!allowed) return; // already alerted today
   try {
     await core.lowCredits({

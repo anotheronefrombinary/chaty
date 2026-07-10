@@ -15,6 +15,13 @@
  * (Known gap, flagged in the build report: two perfectly concurrent first
  * calls could double-provision — a unique index on tenant_members(user_id)
  * in packages/db is the proper v1 "one tenant per user" backstop.)
+ *
+ * §10 wk6 anti-abuse: public signup + a credit-free playground on the internal
+ * LiteLLM key is an unbounded platform-cost vector, so provisioning is gated by
+ * bootstrapAntiAbuse() — a per-IP rate limit (durable rate_counters) plus a
+ * Cloudflare Turnstile check that arms itself the moment TURNSTILE_SECRET_KEY is
+ * set. EMAIL-VERIFIED signup is DEFERRED (no email provider yet, §17.4); when the
+ * provider lands, gate provisioning on session.user.emailVerified here too.
  */
 import {
   createTenantForUser,
@@ -31,10 +38,19 @@ import { ensureTenantKey } from "@chaty/agent/model";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { guardResponse, requireSession } from "../../../../lib/guard";
+import { rateLimiter } from "../../../../lib/chat/rate-limit";
+import { verifyTurnstile } from "../../../../lib/chat/turnstile";
+import { bootstrapAntiAbuse } from "./_guard";
 
 const bootstrapSchema = z.strictObject({
   businessName: z.string().trim().min(1).max(120),
   currency: currencySchema,
+  /**
+   * §10 wk6: Cloudflare Turnstile solution. Verified server-side ONLY when
+   * TURNSTILE_SECRET_KEY is set (currently empty → skipped, but wired). Kept in
+   * the strict schema so a token is accepted, never rejected as an extra field.
+   */
+  turnstileToken: z.string().min(1).max(4096).optional(),
 });
 
 export async function POST(request: Request): Promise<NextResponse> {
@@ -64,6 +80,15 @@ export async function POST(request: Request): Promise<NextResponse> {
         { status: 400 },
       );
     }
+
+    // §10 wk6 anti-abuse: per-IP provisioning cap + Turnstile (when configured),
+    // before any tenant/key is created.
+    const blocked = await bootstrapAntiAbuse(request.headers, parsed.data.turnstileToken, {
+      rateLimiter,
+      verifyTurnstile,
+      env: process.env,
+    });
+    if (blocked) return blocked;
 
     const existing = await resolveTenantForUser(user.id);
     if (existing) {

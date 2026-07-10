@@ -20,19 +20,26 @@
  * carries a belt-and-suspenders tenant_id predicate (iron rule 4).
  */
 import { runAgent } from "@chaty/agent";
-import { conversations, messages, withTenant } from "@chaty/db";
+import { conversations, incrementRateCounter, messages, withTenant } from "@chaty/db";
 import { isCoreError } from "@chaty/core";
 import { type NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { GuardError, guardResponse, requireTenant } from "@/lib/guard";
+import { DAY_MS } from "@/lib/chat/constants";
 import type { Tenant } from "@chaty/core/tenants";
 import {
   executePlaygroundChat,
   PlaygroundCapError,
+  PlaygroundGlobalCapError,
+  PLAYGROUND_GLOBAL_DAILY_CAP,
   playgroundChatBodySchema,
   type PlaygroundBackend,
   type PlaygroundTenant,
 } from "../_lib";
+
+/** Shared bucket for the platform-wide daily playground cap (all tenants). */
+const GLOBAL_PLAYGROUND_BUCKET = "playground:global:daily";
+const DAY_SEC = Math.round(DAY_MS / 1000);
 
 /** Start of the current UTC day — the daily-cap window boundary. */
 function startOfUtcDay(): Date {
@@ -59,6 +66,19 @@ function makeDbBackend(tenantId: string): PlaygroundBackend {
         }),
       );
       return rows.length;
+    },
+
+    async bumpGlobalDaily(): Promise<number> {
+      // Platform-global counter — NOT tenant-scoped, so it runs on the app pool
+      // with no tenant GUC (rate_counters is a non-tenant table). Atomic upsert
+      // in the durable §14.1 store; the returned post-increment count is the
+      // platform-wide total for today's UTC-aligned window.
+      const r = await incrementRateCounter(
+        GLOBAL_PLAYGROUND_BUCKET,
+        DAY_SEC,
+        PLAYGROUND_GLOBAL_DAILY_CAP,
+      );
+      return r.count;
     },
 
     async startTurn({ conversationId, text, isPlayground }): Promise<string> {
@@ -158,6 +178,12 @@ export async function POST(request: NextRequest): Promise<Response> {
     if (error instanceof PlaygroundCapError) {
       return NextResponse.json(
         { error: "daily_cap", message: error.message, cap: error.cap, used: error.used },
+        { status: 429 },
+      );
+    }
+    if (error instanceof PlaygroundGlobalCapError) {
+      return NextResponse.json(
+        { error: "global_daily_cap", message: error.message, cap: error.cap, used: error.used },
         { status: 429 },
       );
     }

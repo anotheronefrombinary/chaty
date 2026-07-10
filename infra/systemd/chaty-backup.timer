@@ -1,0 +1,16 @@
+[Unit]
+Description=chaty nightly Postgres backup timer (03:30 UTC)
+Documentation=file:///var/chaty/docs/ops/backup-restore.md
+
+[Timer]
+# 03:30 every day, local server time. The box runs UTC (see §14.5 note); adjust if
+# the host TZ differs. Persistent=true runs a missed backup after downtime.
+OnCalendar=*-*-* 03:30:00
+Persistent=true
+# Spread load if this box ever joins others on the same schedule.
+RandomizedDelaySec=300
+AccuracySec=1min
+Unit=chaty-backup.service
+
+[Install]
+WantedBy=timers.target

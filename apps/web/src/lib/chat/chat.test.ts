@@ -13,6 +13,7 @@ import {
   closePools,
   creditLedger,
   getAppDb,
+  rateCounters,
   tenants,
   withTenant,
 } from "@chaty/db";
@@ -24,11 +25,13 @@ import {
   type NotifyLogRecord,
 } from "@chaty/core";
 import type { AgentRun, RunAgentInput } from "@chaty/agent";
+import { HOUR_MS } from "./constants";
 import {
   handleAnonToken,
   handleChat,
   handleContact,
   InMemoryRateLimiter,
+  PostgresRateLimiter,
   isBudgetExceeded,
   checkOrigin,
   reserveCredit,
@@ -42,6 +45,8 @@ import {
 // ---------------------------------------------------------------------------
 
 const createdTenantIds: string[] = [];
+/** rate_counters bucket keys created by the durable-limiter tests, cleaned up after. */
+const createdBuckets: string[] = [];
 
 async function createTenant(opts: {
   creditBalance?: number;
@@ -127,9 +132,15 @@ beforeAll(() => {
 });
 
 afterAll(async () => {
-  const { eq } = drizzleOperators();
+  const { eq, inArray } = drizzleOperators();
   for (const id of createdTenantIds) {
     await getAppDb().delete(tenants).where(eq(tenants.id, id)).catch(() => {});
+  }
+  if (createdBuckets.length > 0) {
+    await getAppDb()
+      .delete(rateCounters)
+      .where(inArray(rateCounters.bucket, createdBuckets))
+      .catch(() => {});
   }
   await closePools();
 });
@@ -139,14 +150,81 @@ afterAll(async () => {
 // ---------------------------------------------------------------------------
 
 describe("InMemoryRateLimiter", () => {
-  it("allows up to the limit then blocks, and resets after the window", () => {
+  it("allows up to the limit then blocks, and resets after the window", async () => {
     let now = 1_000;
     const rl = new InMemoryRateLimiter(() => now);
-    expect(rl.hit("k", 2, 100).allowed).toBe(true);
-    expect(rl.hit("k", 2, 100).allowed).toBe(true);
-    expect(rl.hit("k", 2, 100).allowed).toBe(false); // 3rd over the cap
+    expect((await rl.hit("k", 2, 100)).allowed).toBe(true);
+    expect((await rl.hit("k", 2, 100)).allowed).toBe(true);
+    expect((await rl.hit("k", 2, 100)).allowed).toBe(false); // 3rd over the cap
     now += 101;
-    expect(rl.hit("k", 2, 100).allowed).toBe(true); // window rolled over
+    expect((await rl.hit("k", 2, 100)).allowed).toBe(true); // window rolled over
+  });
+});
+
+// ---------------------------------------------------------------------------
+// PostgresRateLimiter — the durable §14.1 store (live DB)
+// ---------------------------------------------------------------------------
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/** Sum of all window rows for a bucket (should equal total hits in one window). */
+async function bucketTotal(bucket: string): Promise<number> {
+  const { eq } = drizzleOperators();
+  const rows = await getAppDb()
+    .select({ count: rateCounters.count })
+    .from(rateCounters)
+    .where(eq(rateCounters.bucket, bucket));
+  return rows.reduce((sum, r) => sum + r.count, 0);
+}
+
+describe("PostgresRateLimiter (durable)", () => {
+  it("N concurrent increments → exact count, cap enforced (no lost updates)", async () => {
+    const rl = new PostgresRateLimiter();
+    const key = `test:conc:${crypto.randomUUID()}`;
+    createdBuckets.push(key);
+    const limit = 10;
+    const N = 25;
+
+    const results = await Promise.all(
+      Array.from({ length: N }, () => rl.hit(key, limit, HOUR_MS)),
+    );
+
+    // Atomicity: if any increment were lost, MORE than `limit` would report
+    // allowed; if over-counted, fewer. Exactly `limit` proves the count is exact.
+    const allowed = results.filter((r) => r.allowed).length;
+    expect(allowed).toBe(limit);
+    // And the durable counter recorded every single hit.
+    expect(await bucketTotal(key)).toBe(N);
+  });
+
+  it("blocks once the cap is reached, then rolls over to a fresh window", async () => {
+    const rl = new PostgresRateLimiter();
+    const key = `test:roll:${crypto.randomUUID()}`;
+    createdBuckets.push(key);
+
+    // Align to just after a whole-second boundary so both hits below land in the
+    // SAME 1s window (well clear of any localhost app/DB clock skew).
+    const intoSecond = Date.now() % 1000;
+    if (intoSecond > 120) await sleep(1000 - intoSecond + 30);
+
+    expect((await rl.hit(key, 1, 1000)).allowed).toBe(true); // count 1 — within cap
+    expect((await rl.hit(key, 1, 1000)).allowed).toBe(false); // count 2 — over cap, same window
+
+    // Cross firmly into the next fixed window.
+    await sleep(1000 - (Date.now() % 1000) + 250);
+    expect((await rl.hit(key, 1, 1000)).allowed).toBe(true); // fresh window → allowed again
+  });
+
+  it("fails OPEN on a transient DB error (abuse limiting is one gate of many)", async () => {
+    const rl = new PostgresRateLimiter({
+      increment: async () => {
+        throw new Error("simulated counter store outage");
+      },
+      prune: async () => 0,
+    });
+    const r = await rl.hit("test:failopen", 5, HOUR_MS);
+    expect(r.allowed).toBe(true); // request proceeds despite the store being down
+    expect(r.remaining).toBe(5);
   });
 });
 
@@ -251,6 +329,21 @@ describe("handleChat", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("X-Chaty-Outcome")).toBe("fallback");
     expect(await res.json()).toMatchObject({ fallback: expect.any(String) });
+  });
+
+  it("platform paused (§17.3) → offline fallback for every tenant, before any spend", async () => {
+    // A healthy, credit-rich, NOT-agent-paused tenant still degrades when the
+    // platform-wide kill switch is on — the global lever halts everyone at once.
+    const tenant = await createTenant({ creditBalance: 100, agentPaused: false });
+    const token = signAnonToken(tenant.id, { anonId: "anonPAUSE" });
+    const res = await handleChat(
+      makeRequest({ publicKey: tenant.publicKey, anonToken: token, message: "hi" }),
+      servedDeps("unused", { isPlatformPaused: async () => true }),
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get("X-Chaty-Outcome")).toBe("fallback");
+    expect(await res.json()).toMatchObject({ fallback: expect.any(String) });
+    expect(await balanceOf(tenant.id)).toBe(100); // nothing reserved or spent
   });
 
   it("missing/invalid anonToken → 401", async () => {

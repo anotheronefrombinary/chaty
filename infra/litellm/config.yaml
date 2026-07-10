@@ -1,4 +1,4 @@
-# LiteLLM proxy config — SPEC §1/§5.4.
+# LiteLLM proxy config — SPEC §1/§5.4/§14.5.
 # Requires a provider API key in the environment (OPENAI_API_KEY) — see .env.
 # Embeddings (§7.1) + chat models (§4/§16.7). Per-tenant virtual keys with model
 # allowlists + budgets are minted via the admin API at tenant creation (§5.4).
@@ -9,6 +9,9 @@ model_list:
     litellm_params:
       model: openai/text-embedding-3-small
       api_key: os.environ/OPENAI_API_KEY
+    # SECOND EMBEDDINGS PROVIDER (one-line add, §14.5): duplicate this block with
+    # the SAME model_name and a second key/api_base to load-balance + fail over the
+    # embeddings group. Until then, embeddings resilience is num_retries (below).
 
   # --- chat (default = the cheap tier; matches DEFAULT_MODEL / MODEL_ALLOWLIST in .env) ---
   - model_name: gpt-4o-mini
@@ -20,11 +23,40 @@ model_list:
       model: openai/gpt-4o
       api_key: os.environ/OPENAI_API_KEY
 
+  # --- SECOND CHAT PROVIDER (dormant; §14.5 "one-line add") -----------------
+  # When the founder adds a second provider key, uncomment a block per model
+  # GROUP below (same model_name = same routing group). LiteLLM then automatically
+  # load-balances across deployments in the group and cools down a failing one
+  # (allowed_fails / cooldown_time), so a single-provider outage no longer downs
+  # every tenant. The explicit cross-model `fallbacks` below is the last resort,
+  # firing only when the whole primary group is unavailable.
+  # - model_name: gpt-4o-mini
+  #   litellm_params:
+  #     model: <second-provider>/<equivalent-cheap-model>
+  #     api_key: os.environ/SECOND_PROVIDER_API_KEY
+  # - model_name: gpt-4o
+  #   litellm_params:
+  #     model: <second-provider>/<equivalent-strong-model>
+  #     api_key: os.environ/SECOND_PROVIDER_API_KEY
+
+router_settings:
+  # §14.5 fallback routing. Keys/values are model_name GROUPS above.
+  # A primary-model error or timeout on gpt-4o-mini falls back to gpt-4o. Once a
+  # second provider is added to a group, intra-group failover happens first and
+  # this cross-model hop is the final safety net.
+  fallbacks: [{ "gpt-4o-mini": ["gpt-4o"] }]
+  # Context-window overflow escalates to the larger-context tier before erroring.
+  context_window_fallbacks: [{ "gpt-4o-mini": ["gpt-4o"] }]
+  # Cool a deployment down after repeated failures so retries/fallbacks route away
+  # from it instead of hammering a degraded endpoint.
+  allowed_fails: 3
+  cooldown_time: 30
+
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
 
 litellm_settings:
-  num_retries: 2                      # §14.5 reliability
+  num_retries: 2                      # §14.5 reliability — applies to chat AND embeddings
   request_timeout: 30
   drop_params: true                   # tolerate provider param differences on model swap
   set_verbose: false                  # never log prompt/response bodies (PII, §14.6)

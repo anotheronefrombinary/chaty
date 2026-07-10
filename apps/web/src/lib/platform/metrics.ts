@@ -1,0 +1,399 @@
+/**
+ * Platform owner analytics (SPEC §14.7 + §15.4): per-tenant usage, margin,
+ * churn flag, and the anomaly feed.
+ *
+ * Data sources (reuse what already exists — the brief): messages.cost_usd (the
+ * real, nightly-reconciled per-reply cost, §5.6/§14.7) and credit_ledger (credit
+ * revenue). LiteLLM spend logs are the reconciliation source for cost_usd
+ * upstream; here we read the reconciled column, so no live LiteLLM coupling is
+ * needed for the console to work.
+ *
+ * ROLE: the tenant LIST and the anomaly feed are genuinely cross-tenant
+ * aggregates — exactly the "platform analytics" use dangerouslyCrossTenantDb()
+ * (chaty_ops, BYPASSRLS) is sanctioned for (see @chaty/db). Single-tenant reads
+ * (detail, deep inspection) go through withTenant(tenantId) like everything else.
+ */
+import { getCreditPack } from "@chaty/core";
+import { drizzleOperators } from "@chaty/core";
+import { dangerouslyCrossTenantDb, withTenant } from "@chaty/db";
+
+// ---------------------------------------------------------------------------
+// Tunables + pure helpers (unit-tested; no DB).
+// ---------------------------------------------------------------------------
+
+/**
+ * Revenue proxy: credits are prepaid but the ledger stores only credit deltas,
+ * not the USD a tenant paid (the pack→USD map isn't recoverable from a ledger
+ * row). We value purchased credits at the RETAIL list rate — the starter pack's
+ * per-credit price ($0.02) — so "margin" is a defensible internal estimate, not
+ * an invoice. Documented as an estimate in the UI. When a real payment gateway
+ * lands, swap this for actual transaction amounts.
+ */
+export const USD_PER_CREDIT = (() => {
+  const starter = getCreditPack("starter");
+  if (starter && starter.credits > 0) return starter.priceCents / 100 / starter.credits;
+  return 0.02;
+})();
+
+/** §14.7: daily cost exceeding this multiple of the trailing-30-day mean is an anomaly. */
+export const ANOMALY_MULTIPLIER = 5;
+
+/**
+ * §15.4 churn flag from the 14-day usage slope. A tenant is flagged when replies
+ * are trending DOWN (slope below the threshold) AND they had enough recent
+ * volume to make the trend meaningful (a tenant with 2 replies isn't "churning").
+ * slope is replies-per-day change from an OLS fit over daily reply counts.
+ */
+export const CHURN_SLOPE_THRESHOLD = -0.5;
+export const CHURN_MIN_REPLIES_14D = 14;
+
+/** Value purchased credits in USD at the estimate rate above. */
+export function estimateRevenueUsd(purchasedCredits: number): number {
+  return purchasedCredits * USD_PER_CREDIT;
+}
+
+/** Margin = credit revenue − true reply cost (§14.7). */
+export function computeMargin(revenueUsd: number, costUsd: number): number {
+  return revenueUsd - costUsd;
+}
+
+/** Churn risk: downward 14-day slope with enough volume to trust it. */
+export function isChurnRisk(slope14d: number | null, replies14d: number): boolean {
+  if (slope14d === null || !Number.isFinite(slope14d)) return false;
+  return slope14d < CHURN_SLOPE_THRESHOLD && replies14d >= CHURN_MIN_REPLIES_14D;
+}
+
+/** Anomalous when today's cost exceeds ANOMALY_MULTIPLIER × the trailing mean. */
+export function isAnomalous(todayCostUsd: number, trailingMeanUsd: number | null): boolean {
+  if (trailingMeanUsd === null || trailingMeanUsd <= 0) return false;
+  return todayCostUsd > ANOMALY_MULTIPLIER * trailingMeanUsd;
+}
+
+// ---------------------------------------------------------------------------
+// Row shapes.
+// ---------------------------------------------------------------------------
+
+export interface TenantMetrics {
+  id: string;
+  name: string;
+  slug: string;
+  /** settings.plan if the tenant set one, else null (no plan model in v1). */
+  plan: string | null;
+  creditBalance: number;
+  agentPaused: boolean;
+  creditsPurchased: number;
+  creditsUsed: number;
+  /** Lifetime true reply cost (non-playground). */
+  costUsd: number;
+  /** Last-30-day true reply cost. */
+  costUsd30d: number;
+  replies30d: number;
+  replies14d: number;
+  slope14d: number | null;
+  /** Estimated lifetime credit revenue (see USD_PER_CREDIT). */
+  revenueUsd: number;
+  /** revenueUsd − costUsd (lifetime). */
+  marginUsd: number;
+  churnRisk: boolean;
+}
+
+type MetricsSqlRow = {
+  id: string;
+  name: string;
+  slug: string;
+  settings: unknown;
+  credit_balance: number | string;
+  agent_paused: boolean;
+  replies_30d: number | string;
+  replies_14d: number | string;
+  cost_30d: number | string;
+  cost_life: number | string;
+  purchased: number | string;
+  used: number | string;
+  slope_14d: number | string | null;
+};
+
+function planOf(settings: unknown): string | null {
+  if (settings && typeof settings === "object" && "plan" in settings) {
+    const p = (settings as { plan?: unknown }).plan;
+    if (typeof p === "string" && p.trim() !== "") return p;
+  }
+  return null;
+}
+
+function toMetrics(r: MetricsSqlRow): TenantMetrics {
+  const creditsPurchased = Number(r.purchased ?? 0);
+  const costUsd = Number(r.cost_life ?? 0);
+  const revenueUsd = estimateRevenueUsd(creditsPurchased);
+  const replies14d = Number(r.replies_14d ?? 0);
+  const slope14d = r.slope_14d === null || r.slope_14d === undefined ? null : Number(r.slope_14d);
+  return {
+    id: r.id,
+    name: r.name,
+    slug: r.slug,
+    plan: planOf(r.settings),
+    creditBalance: Number(r.credit_balance ?? 0),
+    agentPaused: Boolean(r.agent_paused),
+    creditsPurchased,
+    creditsUsed: Number(r.used ?? 0),
+    costUsd,
+    costUsd30d: Number(r.cost_30d ?? 0),
+    replies30d: Number(r.replies_30d ?? 0),
+    replies14d,
+    slope14d,
+    revenueUsd,
+    marginUsd: computeMargin(revenueUsd, costUsd),
+    churnRisk: isChurnRisk(slope14d, replies14d),
+  };
+}
+
+/**
+ * The per-tenant metrics SELECT. Scope is either the full tenants set (list) or
+ * a single-id filter (detail); everything else is identical so the two paths can
+ * never drift.
+ */
+function metricsQuery(tenantId?: string) {
+  const { sql } = drizzleOperators();
+  const scope = tenantId ? sql`t.id = ${tenantId}` : sql`true`;
+  return sql`
+    select
+      t.id, t.name, t.slug, t.settings, t.credit_balance, t.agent_paused,
+      coalesce(msg.replies_30d, 0)  as replies_30d,
+      coalesce(msg.replies_14d, 0)  as replies_14d,
+      coalesce(msg.cost_30d, 0)     as cost_30d,
+      coalesce(life.cost_life, 0)   as cost_life,
+      coalesce(led.purchased, 0)    as purchased,
+      coalesce(led.used, 0)         as used,
+      slope.slope_14d               as slope_14d
+    from tenants t
+    left join lateral (
+      select
+        count(*) filter (where m.created_at >= now() - interval '30 days') as replies_30d,
+        count(*) filter (where m.created_at >= now() - interval '14 days') as replies_14d,
+        coalesce(sum(m.cost_usd) filter (where m.created_at >= now() - interval '30 days'), 0) as cost_30d
+      from messages m
+      where m.tenant_id = t.id and m.role = 'assistant' and m.is_playground = false
+    ) msg on true
+    left join lateral (
+      select coalesce(sum(m.cost_usd), 0) as cost_life
+      from messages m
+      where m.tenant_id = t.id and m.role = 'assistant' and m.is_playground = false
+    ) life on true
+    left join lateral (
+      select
+        coalesce(sum(cl.delta) filter (where cl.reason = 'purchase' and cl.delta > 0), 0) as purchased,
+        coalesce(-sum(cl.delta) filter (where cl.reason = 'ai_reply'), 0) as used
+      from credit_ledger cl
+      where cl.tenant_id = t.id
+    ) led on true
+    left join lateral (
+      select regr_slope(d.cnt, d.day_num) as slope_14d
+      from (
+        select
+          floor(extract(epoch from date_trunc('day', m.created_at)) / 86400) as day_num,
+          count(*) as cnt
+        from messages m
+        where m.tenant_id = t.id and m.role = 'assistant' and m.is_playground = false
+          and m.created_at >= now() - interval '14 days'
+        group by 1
+      ) d
+    ) slope on true
+    where ${scope}
+    order by cost_life desc, t.created_at desc
+  `;
+}
+
+/**
+ * Every tenant's metrics for the console table. Cross-tenant aggregate → ops
+ * pool (the sanctioned platform-analytics path). Callers must have passed
+ * requirePlatformAdmin already.
+ */
+export async function listTenantMetrics(): Promise<TenantMetrics[]> {
+  const res = await dangerouslyCrossTenantDb().execute<MetricsSqlRow>(metricsQuery());
+  return (res.rows as MetricsSqlRow[]).map(toMetrics);
+}
+
+/**
+ * One tenant's metrics for the detail page. Runs under withTenant so the
+ * message/ledger aggregates are RLS-scoped to that tenant; returns null when the
+ * id is unknown.
+ */
+export async function getTenantMetrics(tenantId: string): Promise<TenantMetrics | null> {
+  const res = await withTenant(tenantId, (tx) =>
+    tx.execute<MetricsSqlRow>(metricsQuery(tenantId)),
+  );
+  const row = (res.rows as MetricsSqlRow[])[0];
+  return row ? toMetrics(row) : null;
+}
+
+// ---------------------------------------------------------------------------
+// Anomaly feed (§14.7).
+// ---------------------------------------------------------------------------
+
+export interface AnomalyRow {
+  tenantId: string;
+  tenantName: string;
+  todayCostUsd: number;
+  trailingMeanUsd: number;
+  /** todayCostUsd / trailingMeanUsd — how far past the mean. */
+  ratio: number;
+}
+
+type AnomalySqlRow = {
+  tenant_id: string;
+  tenant_name: string;
+  today_cost: number | string;
+  mean_prev: number | string;
+};
+
+/**
+ * Tenants whose most-recent-day cost exceeds ANOMALY_MULTIPLIER × their
+ * trailing-30-day mean daily cost (§14.7 — "catch abuse or a runaway loop before
+ * the LiteLLM budget cap does"). Cross-tenant → ops pool.
+ */
+export async function listAnomalies(): Promise<AnomalyRow[]> {
+  const { sql } = drizzleOperators();
+  const res = await dangerouslyCrossTenantDb().execute<AnomalySqlRow>(sql`
+    with daily as (
+      select
+        m.tenant_id,
+        date_trunc('day', m.created_at) as day,
+        coalesce(sum(m.cost_usd), 0) as cost
+      from messages m
+      where m.is_playground = false and m.cost_usd is not null
+        and m.created_at >= now() - interval '31 days'
+      group by m.tenant_id, date_trunc('day', m.created_at)
+    ),
+    agg as (
+      select
+        d.tenant_id,
+        coalesce(sum(d.cost) filter (where d.day >= date_trunc('day', now())), 0) as today_cost,
+        avg(d.cost) filter (
+          where d.day <  date_trunc('day', now())
+            and d.day >= date_trunc('day', now()) - interval '30 days'
+        ) as mean_prev
+      from daily d
+      group by d.tenant_id
+    )
+    select a.tenant_id, t.name as tenant_name, a.today_cost, a.mean_prev
+    from agg a
+    join tenants t on t.id = a.tenant_id
+    where a.mean_prev is not null and a.mean_prev > 0
+      and a.today_cost > ${ANOMALY_MULTIPLIER} * a.mean_prev
+    order by (a.today_cost / a.mean_prev) desc
+  `);
+  return (res.rows as AnomalySqlRow[]).map((r) => {
+    const today = Number(r.today_cost ?? 0);
+    const mean = Number(r.mean_prev ?? 0);
+    return {
+      tenantId: r.tenant_id,
+      tenantName: r.tenant_name,
+      todayCostUsd: today,
+      trailingMeanUsd: mean,
+      ratio: mean > 0 ? today / mean : 0,
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Deep tenant inspection — PII. Caller MUST gate on an active impersonation
+// bound to this exact tenant before rendering any of this (impersonation.ts).
+// ---------------------------------------------------------------------------
+
+export interface InspectionConversation {
+  id: string;
+  status: string;
+  channel: string;
+  createdAt: string;
+  lastMessageAt: string | null;
+  lastMessagePreview: string | null;
+  customerName: string | null;
+  customerEmail: string | null;
+}
+
+export interface TenantInspection {
+  recentConversations: InspectionConversation[];
+  businessFactsCount: number;
+  productCount: number;
+  documentCount: number;
+}
+
+type ConvSqlRow = {
+  id: string;
+  status: string;
+  channel: string;
+  created_at: string | Date;
+  last_at: string | Date | null;
+  last_content: string | null;
+  customer_name: string | null;
+  customer_email: string | null;
+};
+
+function iso(value: string | Date | null | undefined): string | null {
+  if (value == null) return null;
+  return value instanceof Date ? value.toISOString() : String(value);
+}
+
+function preview(content: string | null): string | null {
+  if (content == null) return null;
+  const flat = content.replace(/\s+/g, " ").trim();
+  if (flat === "") return null;
+  return flat.length > 140 ? `${flat.slice(0, 139)}…` : flat;
+}
+
+/**
+ * The impersonation-gated deep read: recent real conversations (with the last
+ * line + customer contact) plus a few catalog counts. withTenant(tenantId) —
+ * RLS-scoped to the impersonated tenant. Excludes playground traffic.
+ */
+export async function getTenantInspection(tenantId: string): Promise<TenantInspection> {
+  const { sql } = drizzleOperators();
+  return withTenant(tenantId, async (tx) => {
+    const convRes = await tx.execute<ConvSqlRow>(sql`
+      select
+        c.id, c.status, c.channel, c.created_at,
+        e.name as customer_name, e.email as customer_email,
+        lm.content as last_content, lm.created_at as last_at
+      from conversations c
+      left join end_users e on e.id = c.end_user_id and e.tenant_id = ${tenantId}
+      left join lateral (
+        select m.content, m.created_at
+        from messages m
+        where m.conversation_id = c.id and m.tenant_id = ${tenantId}
+        order by m.seq desc
+        limit 1
+      ) lm on true
+      where c.tenant_id = ${tenantId} and c.channel <> 'playground'
+      order by coalesce(lm.created_at, c.created_at) desc
+      limit 10
+    `);
+
+    const counts = await tx.execute<{
+      facts: number | string;
+      products: number | string;
+      documents: number | string;
+    }>(sql`
+      select
+        (select count(*) from business_facts where tenant_id = ${tenantId}) as facts,
+        (select count(*) from products where tenant_id = ${tenantId}) as products,
+        (select count(*) from documents where tenant_id = ${tenantId}) as documents
+    `);
+    const c = counts.rows[0];
+
+    return {
+      recentConversations: (convRes.rows as ConvSqlRow[]).map((r) => ({
+        id: r.id,
+        status: r.status,
+        channel: r.channel,
+        createdAt: iso(r.created_at)!,
+        lastMessageAt: iso(r.last_at),
+        lastMessagePreview: preview(r.last_content),
+        customerName: r.customer_name,
+        customerEmail: r.customer_email,
+      })),
+      businessFactsCount: Number(c?.facts ?? 0),
+      productCount: Number(c?.products ?? 0),
+      documentCount: Number(c?.documents ?? 0),
+    };
+  });
+}

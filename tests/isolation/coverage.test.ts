@@ -28,10 +28,34 @@ import { adminPool, closeHelperPools, discoverTenantTables } from "./helpers.js"
  *    "platform-global tables like webhook_events excepted"). The tenant is
  *    resolved from the verified payload AFTER the fact, so the row carries no
  *    tenant_id and no RLS; idempotency is the (provider, event_id) primary key.
+ *  - rate_counters: §14.1 durable rate-limiter counters (UNLOGGED). Keyed by an
+ *    opaque bucket string, written by the app pool with no tenant GUC —
+ *    platform infra, no tenant_id, no RLS.
+ *  - platform_flags: §17.3 platform-global config incl. the platform-wide kill
+ *    switch (platform_paused). Single source of truth for the whole platform,
+ *    not any one tenant — no tenant_id, no RLS.
+ *  - platform_admins: §15.4 owner-console identity — the allowlist of users who
+ *    may reach /platform. Platform-global authz, checked pre-tenant — no
+ *    tenant_id, no RLS.
+ * NOTE: admin_impersonations (§14.5) is deliberately NOT here — it carries
+ * tenant_id and keeps full ENABLE+FORCE RLS like every other tenant table (the
+ * platform console writes it under withTenant(impersonatedTenantId) and reads
+ * the global audit via dangerouslyCrossTenantDb). Keeping the "every tenant_id
+ * table is RLS-isolated" invariant universal is the whole point of this guard.
  * Drizzle migrations meta lives in schema "drizzle" and pg-boss in schema
  * "pgboss" — both outside public, covered by the known-schemas test below.
  */
-const NON_TENANT_ALLOWLIST = ["account", "session", "tenants", "user", "verification", "webhook_events"];
+const NON_TENANT_ALLOWLIST = [
+  "account",
+  "platform_admins",
+  "platform_flags",
+  "rate_counters",
+  "session",
+  "tenants",
+  "user",
+  "verification",
+  "webhook_events",
+];
 
 const pool = adminPool();
 

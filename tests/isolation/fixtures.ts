@@ -162,4 +162,15 @@ export const TABLE_FIXTURES: Record<string, TableFixture> = {
       value: JSON.stringify({ note: "isolation fixture" }),
     }),
   },
+  // §14.5 impersonation audit — tenant-owned (RLS-isolated) like every other
+  // tenant_id table. platform_admin_user_id has no FK (immutable audit actor),
+  // so any text id is valid here.
+  admin_impersonations: {
+    pk: ["id"],
+    row: (t) => ({
+      tenant_id: t.tenantId,
+      platform_admin_user_id: `iso-admin-${nonce()}`,
+      reason: "isolation fixture",
+    }),
+  },
 };

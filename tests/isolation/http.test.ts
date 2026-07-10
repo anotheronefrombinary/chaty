@@ -40,6 +40,7 @@ import {
   startWebServer,
   type WebServer,
 } from "./http-helpers.js";
+import { adminPool } from "./helpers.js";
 
 const SKIP_HTTP = process.env["CHATY_SKIP_HTTP"] === "1";
 const httpDescribe = SKIP_HTTP ? describe.skip : describe.sequential;
@@ -70,6 +71,8 @@ let tenantBId: string | undefined;
 let publicKeyA: string | undefined;
 let productAId: string | undefined;
 let docAId: string | undefined;
+/** A widget conversation seeded for A (the §15.2 inbox matrix target). */
+let convAId: string | undefined;
 
 /**
  * THE COVERED LIST — single source of truth for both the 401 sweep and the
@@ -106,8 +109,35 @@ const COVERED_ENDPOINTS: CoveredEndpoint[] = [
     route: "/api/admin/business-facts",
     probePath: () => "/api/admin/business-facts?key=custom:matrix",
   },
+  // --- conversations inbox (SPEC §15.2) — cross-tenant matrix below ---
+  {
+    method: "GET",
+    route: "/api/admin/conversations",
+    probePath: () => "/api/admin/conversations",
+  },
+  {
+    method: "GET",
+    route: "/api/admin/conversations/[id]",
+    probePath: () => `/api/admin/conversations/${convAId ?? FALLBACK_UUID}`,
+  },
+  {
+    method: "GET",
+    route: "/api/admin/conversations/insights",
+    probePath: () => "/api/admin/conversations/insights",
+  },
   { method: "GET", route: "/api/admin/documents", probePath: () => "/api/admin/documents" },
   { method: "POST", route: "/api/admin/documents", probePath: () => "/api/admin/documents" },
+  // --- onboarding write path (SPEC §15.2) — owner-gated, strict slice ---
+  {
+    method: "GET",
+    route: "/api/admin/onboarding",
+    probePath: () => "/api/admin/onboarding",
+  },
+  {
+    method: "PATCH",
+    route: "/api/admin/onboarding",
+    probePath: () => "/api/admin/onboarding",
+  },
   {
     method: "DELETE",
     route: "/api/admin/documents/[id]",
@@ -200,6 +230,91 @@ const factValue = (
   rows: Record<string, unknown>[],
   key: string,
 ): unknown => rows.find((r) => r["key"] === key)?.["value"];
+
+/**
+ * Seed A a widget conversation directly as chaty_admin (bypassing RLS) — the
+ * §15.2 inbox has no HTTP write path in this suite (widget traffic creates
+ * conversations in http-chat.test.ts). Two threads:
+ *   1. a normal answered thread — the list + transcript target;
+ *   2. a knowledge-gap "miss" (the assistant punts) — the insights target.
+ * Returns the first conversation id and the normalized "miss" question so the
+ * insights assertion can look it up.
+ */
+async function seedConversationsForA(): Promise<{
+  conversationId: string;
+  missQuestion: string;
+}> {
+  if (!tenantAId) throw new Error("seedConversationsForA: tenant A not provisioned yet");
+  const pool = adminPool();
+  const client = await pool.connect();
+  const conversationId = randomUUID();
+  const endUserId = randomUUID();
+  const missConvId = randomUUID();
+  const missEndUserId = randomUUID();
+  // Already lowercase + trimmed → equals the insights route's lower(trim(content)).
+  const missQuestion = `what is your return policy? (${runNonce})`;
+  try {
+    await client.query("begin");
+    // Thread 1 — answered.
+    await client.query(
+      `insert into end_users (id, tenant_id, anon_id, name, email)
+       values ($1, $2, $3, $4, $5)`,
+      [
+        endUserId,
+        tenantAId,
+        `http-conv-a-${runNonce}`,
+        "Conv Visitor A",
+        `conv-a-${runNonce}@isolation.test`,
+      ],
+    );
+    await client.query(
+      `insert into conversations (id, tenant_id, end_user_id, channel, status)
+       values ($1, $2, $3, 'widget', 'ai')`,
+      [conversationId, tenantAId, endUserId],
+    );
+    await client.query(
+      `insert into messages (id, tenant_id, conversation_id, role, content)
+       values ($1, $2, $3, 'user', $4), ($5, $2, $3, 'assistant', $6)`,
+      [
+        randomUUID(),
+        tenantAId,
+        conversationId,
+        `do you ship to georgia? (${runNonce})`,
+        randomUUID(),
+        "Yes — we ship nationwide.",
+      ],
+    );
+    // Thread 2 — a "miss" (fallback wording → an unanswered-question insight).
+    await client.query(
+      `insert into end_users (id, tenant_id, anon_id) values ($1, $2, $3)`,
+      [missEndUserId, tenantAId, `http-conv-a-miss-${runNonce}`],
+    );
+    await client.query(
+      `insert into conversations (id, tenant_id, end_user_id, channel, status)
+       values ($1, $2, $3, 'widget', 'ai')`,
+      [missConvId, tenantAId, missEndUserId],
+    );
+    await client.query(
+      `insert into messages (id, tenant_id, conversation_id, role, content)
+       values ($1, $2, $3, 'user', $4), ($5, $2, $3, 'assistant', $6)`,
+      [
+        randomUUID(),
+        tenantAId,
+        missConvId,
+        missQuestion,
+        randomUUID(),
+        "I'm not sure about that — let me connect you with the team.",
+      ],
+    );
+    await client.query("commit");
+  } catch (err) {
+    await client.query("rollback").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+  return { conversationId, missQuestion };
+}
 
 let server: WebServer | undefined;
 
@@ -499,6 +614,128 @@ httpDescribe("admin API over HTTP (real app on :3100, chaty_test)", () => {
     });
   });
 
+  describe("conversations inbox cross-tenant (SPEC §15.2)", () => {
+    let missQuestion: string | undefined;
+
+    it("seed: A gets a widget conversation + a knowledge-gap 'miss' (direct as chaty_admin)", async () => {
+      const seeded = await seedConversationsForA();
+      convAId = seeded.conversationId;
+      missQuestion = seeded.missQuestion;
+      expect(convAId).toMatch(/^[0-9a-f-]{36}$/);
+    });
+
+    it("A lists its conversations and reads the full transcript", async () => {
+      const list = await api(jarA, "GET", "/api/admin/conversations");
+      expect(list.status, JSON.stringify(list.body)).toBe(200);
+      expect(itemsOf(list).map((c) => c["id"])).toContain(convAId);
+
+      const detail = await api(jarA, "GET", `/api/admin/conversations/${convAId}`);
+      expect(detail.status, JSON.stringify(detail.body)).toBe(200);
+      expect(rec(rec(detail.body)["conversation"])["id"]).toBe(convAId);
+      const messages = rec(detail.body)["messages"];
+      expect(Array.isArray(messages) ? messages.length : 0).toBeGreaterThanOrEqual(2);
+    });
+
+    it("GET /api/admin/conversations under B is list-scoped empty — A's threads invisible", async () => {
+      const res = await api(jarB, "GET", "/api/admin/conversations");
+      expect(res.status).toBe(200);
+      expect(itemsOf(res), "tenant B must start with an empty inbox").toEqual([]);
+      expect(rec(res.body)["total"]).toBe(0);
+    });
+
+    it("GET /api/admin/conversations/:idA under B → 404, and A's thread survives", async () => {
+      const res = await api(jarB, "GET", `/api/admin/conversations/${convAId}`);
+      expect(res.status, JSON.stringify(res.body)).toBe(404);
+      expect(errorCode(res)).toBe("not_found");
+
+      // Foreign == nonexistent, but the row is provably intact for its owner.
+      const own = await api(jarA, "GET", `/api/admin/conversations/${convAId}`);
+      expect(own.status).toBe(200);
+      expect(rec(rec(own.body)["conversation"])["id"]).toBe(convAId);
+    });
+
+    it("unknown AND malformed ids answer the same uniform 404 (no existence oracle)", async () => {
+      const unknown = await api(jarA, "GET", `/api/admin/conversations/${FALLBACK_UUID}`);
+      expect(unknown.status, JSON.stringify(unknown.body)).toBe(404);
+      const malformed = await api(jarA, "GET", "/api/admin/conversations/not-a-uuid");
+      expect(malformed.status, JSON.stringify(malformed.body)).toBe(404);
+    });
+
+    it("insights surfaces A's knowledge gap; B never sees it (tenant-scoped)", async () => {
+      const a = await api(jarA, "GET", "/api/admin/conversations/insights");
+      expect(a.status, JSON.stringify(a.body)).toBe(200);
+      const aQuestions = (
+        Array.isArray(rec(a.body)["unanswered"]) ? (rec(a.body)["unanswered"] as unknown[]) : []
+      ).map((u) => rec(u)["question"]);
+      expect(aQuestions).toContain(missQuestion);
+
+      const b = await api(jarB, "GET", "/api/admin/conversations/insights");
+      expect(b.status).toBe(200);
+      const bQuestions = (
+        Array.isArray(rec(b.body)["unanswered"]) ? (rec(b.body)["unanswered"] as unknown[]) : []
+      ).map((u) => rec(u)["question"]);
+      expect(bQuestions).not.toContain(missQuestion);
+    });
+  });
+
+  describe("onboarding write path (SPEC §15.2 — resumable, owner-gated, strict slice)", () => {
+    it("A reads its onboarding state and advances the step (progress only moves forward)", async () => {
+      const before = await api(jarA, "GET", "/api/admin/onboarding");
+      expect(before.status, JSON.stringify(before.body)).toBe(200);
+      expect(rec(before.body)["onboarded"]).toBe(false);
+
+      const adv = await api(jarA, "PATCH", "/api/admin/onboarding", { step: 3 });
+      expect(adv.status, JSON.stringify(adv.body)).toBe(200);
+      expect(rec(rec(adv.body)["onboarding"])["step"]).toBe(3);
+
+      // A resume never rewinds a further-along wizard.
+      const rewind = await api(jarA, "PATCH", "/api/admin/onboarding", { step: 1 });
+      expect(rewind.status).toBe(200);
+      expect(rec(rec(rewind.body)["onboarding"])["step"]).toBe(3);
+    });
+
+    it("B's onboarding slice is independent of A's (tenant-scoped settings)", async () => {
+      const b = await api(jarB, "GET", "/api/admin/onboarding");
+      expect(b.status).toBe(200);
+      expect(rec(b.body)["step"]).toBe(0);
+      expect(rec(b.body)["onboarded"]).toBe(false);
+    });
+
+    it("a privileged/unknown key in the PATCH body is rejected wholesale (§5.4) → 400, nothing applied", async () => {
+      const probes: Record<string, unknown>[] = [
+        { step: 2, credit_balance: 999_999 },
+        { step: 2, onboarded: true },
+        { completed: true, litellm_key: "sk-evil" },
+        { settings: { model: "gpt-evil" } },
+      ];
+      for (const body of probes) {
+        const res = await api(jarA, "PATCH", "/api/admin/onboarding", body);
+        expect(
+          res.status,
+          `${Object.keys(body).join("+")} must be rejected, got ${JSON.stringify(res.body)}`,
+        ).toBe(400);
+        expect(errorCode(res)).toBe("invalid_body");
+      }
+      // The rejected patches applied nothing — A is still un-onboarded at step 3.
+      const after = await api(jarA, "GET", "/api/admin/onboarding");
+      expect(rec(after.body)["onboarded"]).toBe(false);
+      expect(rec(after.body)["step"]).toBe(3);
+    });
+
+    it("a session with no tenant cannot touch onboarding → 403 no_tenant", async () => {
+      const jarNoTenant = new CookieJar();
+      const signup = await api(jarNoTenant, "POST", "/api/auth/sign-up/email", {
+        name: "Onboarding No-Tenant",
+        email: `http-onb-${runNonce}@isolation.test`,
+        password: PASSWORD,
+      });
+      expect(signup.status).toBe(200);
+      const res = await api(jarNoTenant, "PATCH", "/api/admin/onboarding", { step: 1 });
+      expect(res.status, JSON.stringify(res.body)).toBe(403);
+      expect(errorCode(res)).toBe("no_tenant");
+    });
+  });
+
   describe("tenant PATCH mass-assignment probes (SPEC §5.4 whitelist)", () => {
     // Each probe pairs a legitimate field with one privileged/unknown key:
     // the strict schema must reject the WHOLE request (400), never strip the
@@ -570,10 +807,11 @@ describe("route inventory guard (apps/web/src/app/api/admin)", () => {
   const coveredKeys = COVERED_ENDPOINTS.map((e) => `${e.method} ${e.route}`);
 
   it("finds the admin API on disk (sanity floor)", () => {
-    // 26 handlers as of weeks 4-5 (weeks 4/5 added billing checkout/grant/ledger/
-    // packs, usage, handoffs, and widget-settings GET/PUT) — an empty/renamed
-    // directory must fail loudly, not vacuously pass the coverage comparison below.
-    expect(discoveredKeys.length).toBeGreaterThanOrEqual(18);
+    // 31 handlers as of week 6 (week 6 added conversations GET list/[id]/insights
+    // and onboarding GET/PATCH on top of the weeks 4-5 billing/usage/handoffs/
+    // widget-settings set) — an empty/renamed directory must fail loudly, not
+    // vacuously pass the coverage comparison below.
+    expect(discoveredKeys.length).toBeGreaterThanOrEqual(26);
   });
 
   it("every admin route handler on disk is covered by this matrix", () => {

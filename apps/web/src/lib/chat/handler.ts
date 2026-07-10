@@ -43,6 +43,7 @@ import {
   resolveNotifier,
 } from "./notify";
 import { checkOrigin, readAllowedDomains } from "./origin";
+import { isPlatformPausedCached } from "./platform";
 import { rateLimiter, type RateLimiter } from "./rate-limit";
 import { reserveCredit, refundCredit } from "./reservation";
 import { getTenantByPublicKey, type PublicTenant } from "./tenant";
@@ -57,6 +58,8 @@ export interface WidgetDeps {
   notifier: Notifier;
   rateLimiter: RateLimiter;
   verifyTurnstile: typeof verifyTurnstile;
+  /** §17.3 platform-wide kill switch — cached read; true → degrade every tenant. */
+  isPlatformPaused: () => Promise<boolean>;
   env: Record<string, string | undefined>;
 }
 
@@ -66,6 +69,7 @@ function withDefaults(deps?: Partial<WidgetDeps>): WidgetDeps {
     notifier: deps?.notifier ?? resolveNotifier(),
     rateLimiter: deps?.rateLimiter ?? rateLimiter,
     verifyTurnstile: deps?.verifyTurnstile ?? verifyTurnstile,
+    isPlatformPaused: deps?.isPlatformPaused ?? (() => isPlatformPausedCached()),
     env: deps?.env ?? process.env,
   };
 }
@@ -137,8 +141,13 @@ export async function handleChat(req: Request, depsInput?: Partial<WidgetDeps>):
   const tenant = await getTenantByPublicKey(body.publicKey);
   if (!tenant) return jsonWithOutcome({ error: "unknown_tenant" }, 401, "error");
 
-  // §17.3 kill switch — degrade to the contact form before spending anything.
-  if (tenant.agentPaused) {
+  // §17.3 kill switches — degrade to the contact form before spending anything.
+  // Two levers, same graceful fallback: the per-tenant agent_paused button and
+  // the platform-wide pause (cached read) that halts EVERY tenant's agent at
+  // once. The offline fallback (not an error) means /v1/anon-token and the
+  // /v1/handoff/contact form still work, so customers can still leave details
+  // during a global incident.
+  if (tenant.agentPaused || (await deps.isPlatformPaused())) {
     return jsonWithOutcome({ fallback: OFFLINE_FALLBACK }, 200, "fallback");
   }
 
@@ -160,7 +169,7 @@ export async function handleChat(req: Request, depsInput?: Partial<WidgetDeps>):
   const ipLimit = numSetting(tenant.settings, "rate_limit_ip_per_hour", LIMITS.chatIpPerHour);
   const tenantLimit = numSetting(tenant.settings, "rate_limit_tenant_per_day", LIMITS.chatTenantPerDay);
 
-  const anonHit = deps.rateLimiter.hit(`chat:anon:${tenant.id}:${anonId}`, LIMITS.chatAnonPerHour, HOUR_MS);
+  const anonHit = await deps.rateLimiter.hit(`chat:anon:${tenant.id}:${anonId}`, LIMITS.chatAnonPerHour, HOUR_MS);
   if (!anonHit.allowed) {
     // §14.1 step 6: a fresh, verified Turnstile token lets this request through.
     const solved = await deps.verifyTurnstile(body.turnstileToken, { remoteIp: ip, env: deps.env });
@@ -168,9 +177,9 @@ export async function handleChat(req: Request, depsInput?: Partial<WidgetDeps>):
       return jsonWithOutcome({ challenge: true }, 429, "challenge");
     }
   }
-  const ipHit = deps.rateLimiter.hit(`chat:ip:${ip}`, ipLimit, HOUR_MS);
+  const ipHit = await deps.rateLimiter.hit(`chat:ip:${ip}`, ipLimit, HOUR_MS);
   if (!ipHit.allowed) return jsonWithOutcome({ error: "rate_limited" }, 429, "rate_limited");
-  const tenantHit = deps.rateLimiter.hit(`chat:tenant:${tenant.id}`, tenantLimit, DAY_MS);
+  const tenantHit = await deps.rateLimiter.hit(`chat:tenant:${tenant.id}`, tenantLimit, DAY_MS);
   if (!tenantHit.allowed) return jsonWithOutcome({ error: "rate_limited" }, 429, "rate_limited");
 
   // resolve/create the conversation bound to the token's anonId (403 on foreign).
@@ -275,7 +284,7 @@ export async function handleAnonToken(req: Request, depsInput?: Partial<WidgetDe
   if (!tenant) return jsonWithOutcome({ error: "unknown_tenant" }, 401, "error");
 
   const ip = clientIp(req.headers);
-  const mintHit = deps.rateLimiter.hit(`mint:ip:${ip}`, LIMITS.mintIpPerHour, HOUR_MS);
+  const mintHit = await deps.rateLimiter.hit(`mint:ip:${ip}`, LIMITS.mintIpPerHour, HOUR_MS);
   if (!mintHit.allowed) return jsonWithOutcome({ error: "rate_limited" }, 429, "rate_limited");
 
   // Renewal (§17.2): a token within its grace window re-mints the SAME anonId,
@@ -313,7 +322,7 @@ export async function handleContact(req: Request, depsInput?: Partial<WidgetDeps
   const anonId = claim.anonId;
 
   const ip = clientIp(req.headers);
-  const hit = deps.rateLimiter.hit(`contact:anon:${tenant.id}:${anonId}`, LIMITS.contactAnonPerHour, HOUR_MS);
+  const hit = await deps.rateLimiter.hit(`contact:anon:${tenant.id}:${anonId}`, LIMITS.contactAnonPerHour, HOUR_MS);
   if (!hit.allowed) return jsonWithOutcome({ error: "rate_limited" }, 429, "rate_limited");
 
   if (!body.email && !body.phone) {

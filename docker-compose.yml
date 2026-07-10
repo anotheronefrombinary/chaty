@@ -15,12 +15,39 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql
       - ./infra/postgres/init:/docker-entrypoint-initdb.d:ro
+      # --- PITR / WAL archiving (STAGED — see docs/ops/backup-restore.md) ------
+      # Uncomment to mount the local WAL archive target, then apply the `command`
+      # block below. Enabling archiving requires a Postgres RESTART (archive_mode
+      # is a postmaster-level setting) — the integrator schedules that; this agent
+      # does NOT restart the live DB. wal_level is already `replica` (sufficient).
+      # - ./backups/wal-archive:/wal-archive
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U chaty_admin -d chaty"]
       interval: 5s
       timeout: 3s
       retries: 10
     shm_size: 256mb
+    # --- PITR / WAL archiving (STAGED — REQUIRES A SCHEDULED RESTART) ----------
+    # Turn logical nightly dumps (≤24h RPO) into point-in-time recovery. Steps:
+    #   1. uncomment the `./backups/wal-archive` mount above,
+    #   2. uncomment this `command:` block,
+    #   3. `docker compose up -d postgres` during a maintenance window (restart!),
+    #   4. take a fresh base backup so the archive has a restore anchor.
+    # The archive_command is fail-safe: it refuses to overwrite an existing
+    # segment (`test ! -f …`) so a misconfig can never silently corrupt history.
+    # OFF-HOST: cp-to-local is NOT disaster recovery — /wal-archive must then be
+    # replicated to another host (rsync/object storage). Founder must provide the
+    # target + credentials. See docs/ops/backup-restore.md → "Off-host".
+    # command:
+    #   - "postgres"
+    #   - "-c"
+    #   - "archive_mode=on"
+    #   - "-c"
+    #   - "archive_command=test ! -f /wal-archive/%f && cp %p /wal-archive/%f"
+    #   - "-c"
+    #   - "wal_level=replica"
+    #   - "-c"
+    #   - "archive_timeout=300"
 
   litellm:
     image: ghcr.io/berriai/litellm:v1.91.1
@@ -35,6 +62,16 @@ services:
       # LiteLLM's own key/budget/spend store (§5.4) — dedicated DB, reached over the
       # compose network by service name. Enables per-tenant virtual keys + spend logs.
       DATABASE_URL: postgresql://chaty_admin:${POSTGRES_PASSWORD}@postgres:5432/litellm
+      # --- Langfuse tracing (STAGED — Langfuse is DEFERRED, see docs/ops/observability.md).
+      # When a Langfuse host exists, set these + have the HEALTH agent add
+      # `success_callback: ["langfuse"]` to infra/litellm/config.yaml (that file is
+      # theirs, not this agent's). The agent must pass metadata {tenant_id,
+      # conversation_id} on each call so traces are tagged (§14.5). Until then,
+      # structured generation logging = LiteLLM's Postgres spend logs + the
+      # in-request debug payload (§14.2).
+      # LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      # LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      # LANGFUSE_HOST: ${LANGFUSE_HOST:-}
     ports:
       - "127.0.0.1:4000:4000"   # localhost only
     volumes:
@@ -42,6 +79,41 @@ services:
     profiles: ["llm"]           # start with: docker compose --profile llm up -d
 
   # web + worker run as systemd units (infra/systemd/) behind nginx in production
+
+  # ---------------------------------------------------------------------------
+  # Langfuse (LLM observability, §14.5) — DEFERRED, NOT enabled on this box.
+  # ---------------------------------------------------------------------------
+  # Decision (2026-07-10): current Langfuse (v3) self-host needs SIX containers —
+  # langfuse-web, langfuse-worker, ClickHouse, Redis/Valkey, MinIO (S3), and its
+  # own Postgres — and ~4 vCPU / 8 GB RAM / ~100 GB disk of its OWN. This single
+  # host already runs postgres + litellm + web + worker; co-locating that stack
+  # would bloat and risk the production box. v2 (Postgres-only) is lightweight but
+  # EOL/unmaintained — not worth adopting new. So Langfuse ships on a SEPARATE
+  # observability host as a follow-up (exact compose in docs/ops/observability.md),
+  # wired via the STAGED litellm success_callback env above. Until then, generation
+  # logging is LiteLLM's Postgres spend logs (litellm DB) + the §14.2 debug payload.
+  #
+  # DO NOT uncomment on this host. This block is the reference footprint for the
+  # dedicated observability host only:
+  #
+  # langfuse-web:
+  #   image: langfuse/langfuse:3
+  #   depends_on: [langfuse-clickhouse, langfuse-redis, langfuse-minio]
+  #   environment:
+  #     DATABASE_URL: postgresql://<user>:<pw>@<pg-host>:5432/langfuse
+  #     CLICKHOUSE_URL: http://langfuse-clickhouse:8123
+  #     CLICKHOUSE_MIGRATION_URL: clickhouse://langfuse-clickhouse:9000
+  #     REDIS_CONNECTION_STRING: redis://langfuse-redis:6379
+  #     LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+  #     LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://langfuse-minio:9000
+  #     NEXTAUTH_SECRET: <secret>
+  #     SALT: <secret>
+  #     ENCRYPTION_KEY: <32-byte-hex>
+  #   ports: ["3001:3000"]
+  # langfuse-worker:   { image: langfuse/langfuse-worker:3, ... }
+  # langfuse-clickhouse: { image: clickhouse/clickhouse-server, ... }   # 8 GiB RAM
+  # langfuse-redis:    { image: valkey/valkey:8, ... }
+  # langfuse-minio:    { image: minio/minio, ... }
 
 volumes:
   pgdata:

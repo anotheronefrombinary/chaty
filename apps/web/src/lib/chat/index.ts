@@ -19,10 +19,17 @@ export { checkOrigin, readAllowedDomains } from "./origin";
 export { verifyTurnstile, turnstileConfigured } from "./turnstile";
 export {
   InMemoryRateLimiter,
+  PostgresRateLimiter,
   rateLimiter,
   type RateLimiter,
   type RateLimitResult,
 } from "./rate-limit";
+export {
+  isPlatformPausedCached,
+  PLATFORM_PAUSE_TTL_MS,
+  __resetPlatformPauseCache,
+  type PlatformPauseOptions,
+} from "./platform";
 export {
   createHandoffNotifier,
   notifyLowCreditsThrottled,

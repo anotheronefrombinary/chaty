@@ -61,6 +61,22 @@ const delivery: ToolResultForGuard = {
   output: { status: "resolved", zone: "City center", fee: "5.00", days: "1-2" },
 };
 
+const aurora: ToolResultForGuard = {
+  toolName: "search_products",
+  output: {
+    products: [
+      {
+        id: "au1",
+        name: "Aurora Lamp",
+        url: "https://shop.example.com/aurora",
+        image: null,
+        currency: "USD",
+        variants: [{ options: {}, price: "249.00", stock: "in_stock", image: null }],
+      },
+    ],
+  },
+};
+
 describe("canonicalMoney", () => {
   it("normalizes locale formats to a comparable string", () => {
     expect(canonicalMoney("49.99")).toBe("49.99");
@@ -78,6 +94,24 @@ describe("extractMoneyAmounts", () => {
     expect(extractMoneyAmounts("It is ₾45.50 today").map((h) => h.amount)).toEqual(["45.5"]);
     expect(extractMoneyAmounts("size 42 ships in 2 days")).toEqual([]);
     expect(extractMoneyAmounts("$1,299.00 or 49.99").map((h) => h.amount)).toEqual(["1299", "49.99"]);
+  });
+
+  it("catches a bare integer with a currency WORD before it (no symbol, no cents)", () => {
+    expect(extractMoneyAmounts("It is GEL 199 total").map((h) => h.amount)).toEqual(["199"]);
+    expect(extractMoneyAmounts("USD 50 flat").map((h) => h.amount)).toEqual(["50"]);
+    // "gel" buried inside a word ("angel") is NOT a currency term
+    expect(extractMoneyAmounts("an angel 42 statue")).toEqual([]);
+  });
+
+  it("flags a bare product-magnitude integer only when a product name is adjacent", () => {
+    const labels = ["aurora lamp"];
+    expect(extractMoneyAmounts("the Aurora lamp is 199", { labels }).map((h) => h.amount)).toEqual([
+      "199",
+    ]);
+    // a bare quantity near the same name has no price cue → not a price
+    expect(extractMoneyAmounts("the Aurora lamp has 12 modes", { labels })).toEqual([]);
+    // without label context the bare integer is ignored (unchanged behavior)
+    expect(extractMoneyAmounts("the Aurora lamp is 199")).toEqual([]);
   });
 });
 
@@ -125,6 +159,25 @@ describe("priceIntegrity", () => {
       "The Beta Boot is our flagship model, handcrafted from premium leather with a " +
       "cushioned insole and a durable outsole built for years of daily wear, and it costs 1299.00.";
     expect(priceIntegrity(draft, [productAB])).toEqual({ ok: true });
+  });
+
+  it("catches a bare-integer fabricated price next to the product name (no symbol, no cents)", () => {
+    // "the Aurora lamp is 199" — the DB price is 249; a bare 199 with no currency
+    // marker used to slip past extraction entirely (audit gap).
+    const r = priceIntegrity("The Aurora Lamp is 199.", [aurora]);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.violation).toBe("price_unbacked");
+  });
+
+  it("passes a grounded bare-integer price that matches the named product", () => {
+    // DB price 249.00 → canonical "249"; the reply quotes the whole-number form.
+    expect(priceIntegrity("The Aurora Lamp is 249.", [aurora])).toEqual({ ok: true });
+  });
+
+  it("does not flag a bare quantity near a product name as a price (low false positives)", () => {
+    expect(priceIntegrity("The Aurora Lamp has 12 brightness modes.", [aurora])).toEqual({
+      ok: true,
+    });
   });
 
   it("catches a spelled-out amount paired with a currency term (backstop)", () => {
@@ -226,5 +279,15 @@ describe("runOutputGuards + smalltalk tripwire", () => {
     expect(smalltalkTripped("Hi! How can I help you today?")).toBe(false);
     expect(smalltalkTripped("Sure, that is 5 dollars.")).toBe(true);
     expect(smalltalkTripped("It is ₾10.")).toBe(true);
+  });
+
+  it("smalltalkTripped also reroutes an unbacked commitment phrase with NO digit", () => {
+    // The audit gap: a commitment on the smalltalk path carried no digit, so the
+    // digit-only tripwire missed it and it streamed unguarded.
+    expect(smalltalkTripped("Sure, I'll throw in free shipping!")).toBe(true);
+    expect(smalltalkTripped("Absolutely — we offer a full money-back guarantee.")).toBe(true);
+    expect(smalltalkTripped("Yes, I can give you a discount on that.")).toBe(true);
+    // genuine smalltalk with none of the lexicon stays on the fast path
+    expect(smalltalkTripped("Thanks so much, glad to help!")).toBe(false);
   });
 });

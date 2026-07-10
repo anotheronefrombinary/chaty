@@ -31,6 +31,16 @@ import type {
 /** SPEC §14.2 "daily cap ~100/tenant" — bounds free internal-key inference. */
 export const PLAYGROUND_DAILY_CAP = 100;
 
+/**
+ * PLATFORM-WIDE daily playground cap (audit "global playground budget cap").
+ * The per-tenant cap alone is defeated by mass signups — many tenants × 100
+ * each = unbounded free inference on the internal LiteLLM key (§5.4). This is a
+ * single global rate_counters bucket across ALL tenants, sized well above
+ * legitimate aggregate testing so it only ever trips on abuse. Backed by the
+ * durable §14.1 counter store, so it holds across processes and restarts.
+ */
+export const PLAYGROUND_GLOBAL_DAILY_CAP = 5000;
+
 // ---------------------------------------------------------------------------
 // Request/response contract (the playground page codes against this).
 // ---------------------------------------------------------------------------
@@ -91,6 +101,13 @@ export interface PlaygroundBackend {
   /** Today's is_playground assistant replies for this tenant (cap counter). */
   countTodaysReplies(): Promise<number>;
   /**
+   * Atomically bump and return the PLATFORM-WIDE daily playground counter (all
+   * tenants, one shared rate_counters bucket). Returns the post-increment count
+   * so the orchestrator can compare it to PLAYGROUND_GLOBAL_DAILY_CAP. DB-only,
+   * no credit involvement — keeps the §14.2 credit-bypass invariant intact.
+   */
+  bumpGlobalDaily(): Promise<number>;
+  /**
    * Ensure a playground conversation (create if missing/unknown), persist the
    * user message with the given is_playground flag, and return the id used.
    */
@@ -122,6 +139,19 @@ export class PlaygroundCapError extends Error {
   }
 }
 
+/** Thrown when the PLATFORM-WIDE daily playground budget is spent → 429 at the route. */
+export class PlaygroundGlobalCapError extends Error {
+  constructor(
+    readonly used: number,
+    readonly cap: number,
+  ) {
+    super(
+      `The shared playground budget is spent for today (${used}/${cap}). Please try again tomorrow.`,
+    );
+    this.name = "PlaygroundGlobalCapError";
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Orchestration
 // ---------------------------------------------------------------------------
@@ -140,6 +170,14 @@ export async function executePlaygroundChat(
   const used = await backend.countTodaysReplies();
   if (used >= PLAYGROUND_DAILY_CAP) {
     throw new PlaygroundCapError(used, PLAYGROUND_DAILY_CAP);
+  }
+
+  // Platform-wide cap AFTER the per-tenant check, so a tenant already at its own
+  // cap never consumes a global slot. Bump-then-compare: the increment is the
+  // gate (atomic in the durable store), and it counts this attempt.
+  const globalUsed = await backend.bumpGlobalDaily();
+  if (globalUsed > PLAYGROUND_GLOBAL_DAILY_CAP) {
+    throw new PlaygroundGlobalCapError(globalUsed, PLAYGROUND_GLOBAL_DAILY_CAP);
   }
 
   const conversationId = await backend.startTurn({

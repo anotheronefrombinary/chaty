@@ -23,6 +23,13 @@ export const LIMITS = {
   chatTenantPerDay: 2000,
   mintIpPerHour: 30,
   contactAnonPerHour: 10,
+  /**
+   * §10 wk6 public-signup anti-abuse: tenant provisioning per source IP per
+   * hour. A legit user signs up once; this bounds a script that creates many
+   * tenants (each = a LiteLLM key + credit-free playground access). Generous
+   * enough for a shared NAT, tight enough to cap the abuse cost vector.
+   */
+  signupIpPerHour: 10,
 } as const;
 
 export const HOUR_MS = 60 * 60 * 1000;
