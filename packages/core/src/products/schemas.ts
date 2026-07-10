@@ -203,6 +203,12 @@ export type ParsedUpdateProductInput = z.output<
  */
 export const listProductsQuerySchema = z.object({
   search: z.string().trim().min(1).max(200).optional(),
+  /** category match (case-insensitive ilike) — pushed into SQL, not JS-filtered */
+  category: z.string().trim().min(1).max(120).optional(),
+  /** attribute containment; keys+values must be pre-normalized (lowercased) by the caller */
+  filters: z.record(z.string(), z.string()).optional(),
+  /** parent price_min <= maxPrice (denormalized from active variants) */
+  maxPrice: z.coerce.number().nonnegative().optional(),
   active: z
     .union([
       z.boolean(),

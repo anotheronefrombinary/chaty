@@ -106,6 +106,27 @@ export function priceIntegrity(
           detail: `the amount "${hit.amount}" is attributed to "${near.label}", whose tool-result price(s) do not include it`,
         };
       }
+    } else {
+      // No product/zone name within the window of this amount. In a MULTI-row
+      // union that's the laundering hole §16.4 warns about: the number is present
+      // somewhere but bound to nothing — product B's price can be quoted for
+      // product A. Fail closed unless the amount belongs to a row whose label the
+      // reply actually names (plausible attribution). A single labeled row (or a
+      // fact with no label) has nothing to launder, so it passes.
+      const labeledRows = rows.filter((r) => r.labels.length > 0);
+      if (labeledRows.length > 1) {
+        const bearing = rows.filter((r) => r.amounts.has(hit.amount));
+        const anyNamed = bearing.some((r) =>
+          r.labels.some((l) => l.length >= 3 && lower.includes(l)),
+        );
+        if (bearing.length > 0 && !anyNamed) {
+          return {
+            ok: false,
+            violation: "price_unattributed",
+            detail: `the amount "${hit.amount}" is not attributed to any product named in the reply (possible cross-product price)`,
+          };
+        }
+      }
     }
   }
   return { ok: true };

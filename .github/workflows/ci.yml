@@ -113,3 +113,11 @@ jobs:
 
       - name: Test (all packages, includes the isolation gate)
         run: pnpm -r test
+
+      # §7.4/§16.8 eval rails — not a workspace package, so run explicitly. Under
+      # CI's fake/mock providers these are deterministic regression gates
+      # (retrieval hit-rate + groundedness traps); a leak or hit-rate drop fails CI.
+      - name: Retrieval evals (§7.4)
+        run: pnpm --filter @chaty/agent exec tsx ../../evals/run-retrieval.ts
+      - name: Hallucination trap suite (§16.8)
+        run: pnpm --filter @chaty/agent exec tsx ../../evals/run-traps.ts

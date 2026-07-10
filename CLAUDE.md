@@ -34,6 +34,8 @@ Multi-tenant AI customer-support/sales SaaS. **The spec is `docs/SPEC.md` (v1.1,
 - `apps/web` — Next 16 App Router: admin UI + API routes. Routes are thin: validate (zod) → call core service inside `withTenant` → respond.
 - `apps/worker` — pg-boss queues (ingest, sync, webhook, analysis, rollup).
 - `tests/isolation` — the cross-tenant 403/404 matrix + RLS tests. **This suite is the week-1 definition of done.**
+
+**Test env note:** the box `.env` is live-litellm (`MODEL_PROVIDER=litellm`, `EMBEDDINGS_PROVIDER=litellm`). Run local test suites with `EMBEDDINGS_PROVIDER=fake MODEL_PROVIDER=mock ALLOW_FAKE_EMBEDDINGS=1 ALLOW_MOCK_MODEL=1` prefixed — a few core/agent tests are provider-sensitive by design. CI already uses fake/mock. Green baselines (2026-07-10): core 240, agent 117, worker 12, web 66, widget 58, isolation 198; eval rails run-retrieval + run-traps are CI gates. The `evals/` scripts seed throwaway tenants into `DATABASE_URL` — point them at `chaty_test` locally, not the dev DB.
 - `infra/` — compose init SQL, nginx vhost, litellm config.
 
 ## Iron rules (SPEC §3 — every agent, every file)

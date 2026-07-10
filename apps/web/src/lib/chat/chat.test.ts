@@ -158,6 +158,19 @@ describe("checkOrigin", () => {
     expect(checkOrigin({ origin: "https://evil.com", referer: null }, ["shop.example.com"])).toBe(false);
     expect(checkOrigin({ origin: null, referer: null }, ["shop.example.com"])).toBe(false); // missing → fail closed
   });
+
+  it("always exempts the app host so the same-origin widget iframe never 403s", () => {
+    // The widget iframe is served from the app host, so its /v1/chat Origin is the
+    // app host — not the tenant storefront. Even with an allowlist that omits it,
+    // the app host must pass, or a tenant would 403 their own widget.
+    const app = "app.chaty.ge";
+    expect(checkOrigin({ origin: "https://app.chaty.ge", referer: null }, ["shop.example.com"], app)).toBe(true);
+    expect(checkOrigin({ origin: "https://app.chaty.ge", referer: null }, ["shop.example.com"], null)).toBe(false); // no app host configured → not exempt
+    // a real storefront on the allowlist still works
+    expect(checkOrigin({ origin: "https://shop.example.com", referer: null }, ["shop.example.com"], app)).toBe(true);
+    // and a random site is still rejected
+    expect(checkOrigin({ origin: "https://evil.com", referer: null }, ["shop.example.com"], app)).toBe(false);
+  });
 });
 
 describe("isBudgetExceeded", () => {

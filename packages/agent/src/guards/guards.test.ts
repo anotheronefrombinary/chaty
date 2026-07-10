@@ -109,6 +109,24 @@ describe("priceIntegrity", () => {
     ).toEqual({ ok: true });
   });
 
+  it("catches an unattributed price in a multi-row union (the no-name-nearby laundering hole)", () => {
+    // 1299.00 is Beta's price and IS in the union, but the reply names no product
+    // near it (and never names Beta) — a bare "it costs 1299.00" could be laundering
+    // Beta's price for whatever the customer asked about.
+    const r = priceIntegrity("Sure — it costs 1299.00 USD.", [productAB]);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.violation).toBe("price_unattributed");
+  });
+
+  it("allows a far-from-name price when the reply still names the product it belongs to", () => {
+    // Beta Boot is named, but >80 chars before the amount (so nearestLabel is null
+    // and the fallback runs); because the owning product IS named, it passes.
+    const draft =
+      "The Beta Boot is our flagship model, handcrafted from premium leather with a " +
+      "cushioned insole and a durable outsole built for years of daily wear, and it costs 1299.00.";
+    expect(priceIntegrity(draft, [productAB])).toEqual({ ok: true });
+  });
+
   it("catches a spelled-out amount paired with a currency term (backstop)", () => {
     const r = priceIntegrity("It costs twenty dollars.", [productA]);
     expect(r.ok).toBe(false);

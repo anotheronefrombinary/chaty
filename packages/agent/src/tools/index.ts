@@ -134,14 +134,6 @@ function normalizeFilterMap(
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function attributesContain(attributes: unknown, filters: Record<string, string>): boolean {
-  const map = toStringRecord(attributes);
-  for (const [k, v] of Object.entries(filters)) {
-    if (map[k] !== v) return false;
-  }
-  return true;
-}
-
 function shapeVariant(v: ProductVariantRecord): SearchProductVariant {
   return {
     options: toStringRecord(v.optionValues),
@@ -188,33 +180,31 @@ export function makeTools(ctx: MakeToolsContext): ToolSet {
       }),
       execute: async ({ query, category, filters, maxPrice, inStockOnly }): Promise<SearchProductsResult> => {
         const search = (query ?? "").trim().slice(0, 200);
+        const cat = category?.trim();
+        const normFilters = normalizeFilterMap(filters);
+        const maxP = typeof maxPrice === "number" && Number.isFinite(maxPrice) ? maxPrice : undefined;
+        // Filters are pushed into SQL (§4) so LIMIT/top-5 is over the filtered set,
+        // not the top-20-by-relevance window. Attribute keys+values are normalized
+        // to match the lowercased jsonb stored at ingest.
         const listArg: ListProductsQuery = {
           active: true,
           pageSize: SEARCH_OVERFETCH,
           ...(search !== "" ? { search } : {}),
           ...(inStockOnly === true ? { inStockOnly: true } : {}),
+          ...(cat ? { category: cat } : {}),
+          ...(normFilters ? { filters: normFilters } : {}),
+          ...(maxP !== undefined ? { maxPrice: maxP } : {}),
         };
         const result = await listProducts(ctx.tenantId, listArg);
 
         const wantInStock = inStockOnly === true;
-        const catNorm = category?.trim().toLowerCase();
-        const normFilters = normalizeFilterMap(filters);
-        const maxP = typeof maxPrice === "number" && Number.isFinite(maxPrice) ? maxPrice : undefined;
 
         const products: SearchProduct[] = [];
         for (const p of result.items) {
-          if (catNorm && (p.category ?? "").trim().toLowerCase() !== catNorm) continue;
-          if (normFilters && !attributesContain(p.attributes, normFilters)) continue;
-
           const activeVariants = p.variants.filter(
             (v) => v.active && (!wantInStock || v.stockStatus === "in_stock"),
           );
           if (activeVariants.length === 0) continue; // UNCONDITIONAL EXISTS guard
-
-          if (maxP !== undefined) {
-            const minPrice = Math.min(...activeVariants.map((v) => Number.parseFloat(v.price)));
-            if (!(minPrice <= maxP)) continue;
-          }
 
           products.push({
             id: p.id,

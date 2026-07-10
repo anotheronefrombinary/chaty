@@ -368,6 +368,46 @@ describe("listProducts", () => {
     ).rejects.toThrowError();
     await expect(listProducts(tenantId, { pageSize: 1000 })).rejects.toThrowError();
   });
+
+  it("pushes category / attribute / maxPrice filters into SQL (not JS over a window)", async () => {
+    const marker = randomUUID().slice(0, 8);
+    await createProduct(tenantId, {
+      name: `Leather Bag ${marker}`,
+      category: `Bags ${marker}`,
+      attributes: { material: "Leather", color: "Brown" },
+      variants: [{ price: "40.00" }],
+    });
+    await createProduct(tenantId, {
+      name: `Canvas Bag ${marker}`,
+      category: `Bags ${marker}`,
+      attributes: { material: "Canvas" },
+      variants: [{ price: "90.00" }],
+    });
+
+    // category is case-insensitive (ilike)
+    const byCat = await listProducts(tenantId, { category: `bags ${marker}` });
+    expect(byCat.total).toBe(2);
+
+    // attribute containment on normalized (lowercased) values, scoped by the
+    // marker category so sibling tests' leather products don't bleed in
+    const leather = await listProducts(tenantId, {
+      category: `bags ${marker}`,
+      filters: { material: "leather" },
+    });
+    expect(leather.items.map((i) => i.name)).toEqual([`Leather Bag ${marker}`]);
+
+    // maxPrice against the denormalized parent price_min
+    const cheap = await listProducts(tenantId, { category: `bags ${marker}`, maxPrice: 50 });
+    expect(cheap.items.map((i) => i.name)).toEqual([`Leather Bag ${marker}`]);
+
+    // combined filter is applied in SQL, so total reflects the filtered set
+    const combined = await listProducts(tenantId, {
+      category: `bags ${marker}`,
+      filters: { material: "canvas" },
+    });
+    expect(combined.total).toBe(1);
+    expect(combined.items[0]!.name).toBe(`Canvas Bag ${marker}`);
+  });
 });
 
 describe("CoreError shape", () => {

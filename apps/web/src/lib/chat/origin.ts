@@ -56,17 +56,33 @@ function hostAllowed(candidate: string, allowed: string[]): boolean {
   return allowed.some((a) => candidate === a || candidate.endsWith(`.${a}`));
 }
 
+/** The host that serves the widget iframe (NEXT_PUBLIC_APP_URL), or null. */
+export function appHost(): string | null {
+  const url = process.env["NEXT_PUBLIC_APP_URL"];
+  return url ? normalizeHost(url) : null;
+}
+
 /**
  * True when the request may proceed. Passes when no allowlist is configured.
  * When one is configured, the Origin/Referer host must match (subdomains ok); a
  * missing header on a configured tenant fails closed (403).
+ *
+ * The widget iframe is served same-origin from our own app host, so its /v1/chat
+ * requests always carry Origin = the app host, never the tenant's storefront. We
+ * therefore ALWAYS exempt the app host — otherwise a tenant who sets
+ * allowed_domains without listing chaty.ge would 403 their own widget on every
+ * message. (This is a weak hint anyway; the anon token + caps are the real gate.)
  */
 export function checkOrigin(
   headers: { origin: string | null; referer: string | null },
   allowedDomains: string[],
+  ownAppHost: string | null = appHost(),
 ): boolean {
   if (allowedDomains.length === 0) return true;
   const host = requestHost(headers);
   if (!host) return false;
+  if (ownAppHost && (host === ownAppHost || host.endsWith(`.${ownAppHost}`))) {
+    return true; // same-origin widget iframe
+  }
   return hostAllowed(host, allowedDomains);
 }

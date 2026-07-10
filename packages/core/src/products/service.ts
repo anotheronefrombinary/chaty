@@ -625,6 +625,18 @@ export async function listProducts(
            and v.active
            and v.stock_status = 'in_stock')`);
     }
+    // §4: category / attribute / price filters belong in SQL so LIMIT is taken
+    // over the FILTERED set — filtering the top-N-by-relevance in JS drops
+    // matches ranked past the fetch window.
+    if (query.category !== undefined) {
+      clauses.push(sql`${products.category} ilike ${query.category}`);
+    }
+    if (query.filters !== undefined && Object.keys(query.filters).length > 0) {
+      clauses.push(sql`${products.attributes} @> ${JSON.stringify(query.filters)}::jsonb`);
+    }
+    if (query.maxPrice !== undefined) {
+      clauses.push(sql`${products.priceMin} is not null and ${products.priceMin} <= ${query.maxPrice}`);
+    }
     const where = and(...clauses);
 
     // Blended relevance rank for search (ts_rank NULL-safe when tsq is null:
