@@ -1,0 +1,14 @@
+[Unit]
+Description=chaty off-host encrypted backup (restic → S3-compatible object store)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/var/chaty
+# RESTIC_REPOSITORY / RESTIC_PASSWORD / AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY
+# come from .env — the script no-ops cleanly if RESTIC_REPOSITORY is unset.
+EnvironmentFile=/var/chaty/.env
+ExecStart=/var/chaty/scripts/backup-offsite.sh
+Nice=10
+IOSchedulingClass=idle
