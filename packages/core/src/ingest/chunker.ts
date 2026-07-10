@@ -180,50 +180,40 @@ function collectTextSections(text: string): Section[] {
 
 const SENTENCE_SPLIT = /(?<=[.!?…])\s+/u;
 
-/** Split one paragraph into units of ≤ unitMax tokens (sentences, then words). */
+/**
+ * Split one paragraph into units: short paragraphs stay whole, long ones
+ * split to SENTENCES (words only for pathological unbroken runs). Sentence
+ * granularity matters for the overlap contract — seeding "~10%" (60 tokens)
+ * only works when tail units are sentence-sized, not 150-token blocks.
+ */
 function splitToUnits(part: string, unitMax: number): Unit[] {
   const whole = estimateTokens(part);
   if (whole <= unitMax) return [{ text: part, tokens: whole }];
 
-  const pieces = part.split(SENTENCE_SPLIT).filter((s) => s.trim() !== "");
   const units: Unit[] = [];
-  let buffer = "";
-  let bufferTokens = 0;
-
-  const flush = (): void => {
-    if (buffer !== "") units.push({ text: buffer, tokens: bufferTokens });
-    buffer = "";
-    bufferTokens = 0;
-  };
-
-  for (const piece of pieces) {
-    let sentence = piece;
-    let sentenceTokens = estimateTokens(sentence);
-    if (sentenceTokens > unitMax) {
-      // Pathological unbroken run — hard-split by words.
-      flush();
-      const words = sentence.split(" ");
-      let chunkWords: string[] = [];
-      for (const word of words) {
-        chunkWords.push(word);
-        if (estimateTokens(chunkWords.join(" ")) >= unitMax) {
-          const joined = chunkWords.join(" ");
-          units.push({ text: joined, tokens: estimateTokens(joined) });
-          chunkWords = [];
-        }
-      }
-      if (chunkWords.length > 0) {
-        sentence = chunkWords.join(" ");
-        sentenceTokens = estimateTokens(sentence);
-      } else {
-        continue;
+  for (const piece of part.split(SENTENCE_SPLIT)) {
+    const sentence = piece.trim();
+    if (sentence === "") continue;
+    const tokens = estimateTokens(sentence);
+    if (tokens <= unitMax) {
+      units.push({ text: sentence, tokens });
+      continue;
+    }
+    // Pathological unbroken run — hard-split by words.
+    let chunkWords: string[] = [];
+    for (const word of sentence.split(" ")) {
+      chunkWords.push(word);
+      if (estimateTokens(chunkWords.join(" ")) >= unitMax) {
+        const joined = chunkWords.join(" ");
+        units.push({ text: joined, tokens: estimateTokens(joined) });
+        chunkWords = [];
       }
     }
-    if (buffer !== "" && bufferTokens + sentenceTokens > unitMax) flush();
-    buffer = buffer === "" ? sentence : `${buffer} ${sentence}`;
-    bufferTokens += sentenceTokens;
+    if (chunkWords.length > 0) {
+      const joined = chunkWords.join(" ");
+      units.push({ text: joined, tokens: estimateTokens(joined) });
+    }
   }
-  flush();
   return units;
 }
 
@@ -255,11 +245,13 @@ function packSection(section: Section, title: string, options: Required<ChunkOpt
     if (current.length > 0 && currentTokens + unit.tokens > bodyBudget) {
       groups.push(current);
       // ~10% overlap: seed the next chunk with the closed chunk's tail units.
+      // At least ONE tail unit always carries over (a lone overlong sentence
+      // must not silently zero the overlap); beyond that the budget governs.
       const seed: Unit[] = [];
       let seedTokens = 0;
       for (let i = current.length - 1; i >= 0; i--) {
         const tail = current[i] as Unit;
-        if (seedTokens + tail.tokens > options.overlapTokens) break;
+        if (seed.length > 0 && seedTokens + tail.tokens > options.overlapTokens) break;
         seed.unshift(tail);
         seedTokens += tail.tokens;
       }

@@ -9,5 +9,6 @@ coverage/
 !.env.example
 .DS_Store
 pgdata/
+data/          # tenant uploads (UPLOADS_DIR) — PII, never committed
 *.log
 .turbo/

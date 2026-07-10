@@ -20,9 +20,17 @@
  * reads; both absolute-inside-UPLOADS_DIR and relative-to-UPLOADS_DIR paths
  * resolve, anything escaping UPLOADS_DIR is rejected as a permanent failure.
  *
+ * SSRF (ssrf.ts, SPEC §13): every outbound hop — seed, robots.txt, sitemap,
+ * page, and EACH redirect (redirect: "manual", re-validated per hop) — passes
+ * assertPublicUrl before it is fetched, so tenant-supplied seeds cannot pivot
+ * the worker into localhost/RFC1918/metadata services. A blocked seed is a
+ * permanent failure with the reason as the admin hint; a blocked mid-crawl
+ * URL just counts as a per-page error. Test escape hatch:
+ * INGEST_ALLOW_PRIVATE_TARGETS=1 (the local-fixture suites + dev e2e crawl
+ * 127.0.0.1) — REFUSED under NODE_ENV=production, never set it in prod .env.
+ *
  * v1 notes: robots Crawl-delay is not honored (concurrency 2 + tiny caps keep
- * us polite); SSRF hardening for customer-supplied seeds (private-IP blocks)
- * lands with the §13 abuse work — flagged, not silently dropped.
+ * us polite).
  */
 import { readFile } from "node:fs/promises";
 import path from "node:path";
@@ -33,6 +41,7 @@ import robotsParser from "robots-parser";
 import { extractText, getDocumentProxy } from "unpdf";
 import { IngestError } from "./errors";
 import { contentHashOf, normalizeWhitespace } from "./hash";
+import { assertPublicUrl, SsrfBlockedError } from "./ssrf";
 
 export const CRAWL_USER_AGENT = "chatybot/1.0 (+https://chaty.ge)";
 export const CRAWL_PAGE_CAP = 50;
@@ -77,22 +86,64 @@ export interface CrawlOptions {
   pageCap?: number;
   /** Injectable for tests; defaults to global fetch. */
   fetchImpl?: typeof fetch;
+  /** Env source for the SSRF escape hatch; defaults to process.env. */
+  env?: Record<string, string | undefined>;
 }
 
 /* ------------------------------------------------------------- plumbing */
 
 type FetchImpl = typeof fetch;
 
+/** Redirect hops we follow per request (each hop re-validated for SSRF). */
+const MAX_REDIRECT_HOPS = 5;
+
+/**
+ * Test/dev-only SSRF bypass — the local-fixture suites and the dev e2e crawl
+ * 127.0.0.1. Hard-refused under NODE_ENV=production: a stray flag in a prod
+ * .env must not reopen the hole.
+ */
+function ssrfGuardDisabled(env: Record<string, string | undefined>): boolean {
+  return (
+    env["INGEST_ALLOW_PRIVATE_TARGETS"] === "1" &&
+    env["NODE_ENV"] !== "production"
+  );
+}
+
+/**
+ * Guarded fetch: SSRF-validate the URL, fetch with redirect:"manual", and on
+ * a 3xx re-validate the resolved Location before following (bounded hops).
+ * A hop that fails validation throws SsrfBlockedError — callers' existing
+ * catch paths turn that into a per-page error/skip. A 3xx with no usable
+ * Location (or hops exhausted) is returned as-is; callers' !res.ok handling
+ * applies.
+ */
 async function fetchWithTimeout(
   fetchImpl: FetchImpl,
   url: string,
   accept: string,
+  guarded: boolean,
 ): Promise<Response> {
-  return fetchImpl(url, {
-    headers: { "user-agent": CRAWL_USER_AGENT, accept },
-    redirect: "follow",
-    signal: AbortSignal.timeout(PAGE_TIMEOUT_MS),
-  });
+  let current = url;
+  for (let hop = 0; ; hop++) {
+    if (guarded) await assertPublicUrl(current);
+    const res = await fetchImpl(current, {
+      headers: { "user-agent": CRAWL_USER_AGENT, accept },
+      redirect: "manual",
+      signal: AbortSignal.timeout(PAGE_TIMEOUT_MS),
+    });
+    if (res.status < 300 || res.status >= 400) return res;
+    const location = res.headers.get("location");
+    if (location === null || hop >= MAX_REDIRECT_HOPS) return res;
+    let next: URL;
+    try {
+      next = new URL(location, current);
+    } catch {
+      return res;
+    }
+    // Drain the 3xx body so the connection can be reused.
+    await res.body?.cancel().catch(() => undefined);
+    current = next.href;
+  }
 }
 
 /** Same-prefix scope (SPEC §7.1): same origin + pathname under the seed's
@@ -132,11 +183,15 @@ interface RobotsGate {
   isAllowed(url: string): boolean;
 }
 
-async function loadRobots(fetchImpl: FetchImpl, seed: URL): Promise<RobotsGate> {
+async function loadRobots(
+  fetchImpl: FetchImpl,
+  seed: URL,
+  guarded: boolean,
+): Promise<RobotsGate> {
   const robotsUrl = `${seed.origin}/robots.txt`;
   let body: string | null = null;
   try {
-    const res = await fetchWithTimeout(fetchImpl, robotsUrl, "text/plain,*/*;q=0.8");
+    const res = await fetchWithTimeout(fetchImpl, robotsUrl, "text/plain,*/*;q=0.8", guarded);
     if (res.ok) body = await res.text();
   } catch {
     // Unreachable robots.txt → crawl proceeds (same as absent).
@@ -167,11 +222,15 @@ function locsOf(entries: unknown): string[] {
   return out;
 }
 
-async function fetchSitemapUrls(fetchImpl: FetchImpl, seed: URL): Promise<string[]> {
+async function fetchSitemapUrls(
+  fetchImpl: FetchImpl,
+  seed: URL,
+  guarded: boolean,
+): Promise<string[]> {
   const fetchOne = async (url: string): Promise<{ pageUrls: string[]; childSitemaps: string[] } | null> => {
     let xml: string;
     try {
-      const res = await fetchWithTimeout(fetchImpl, url, "application/xml,text/xml,*/*;q=0.8");
+      const res = await fetchWithTimeout(fetchImpl, url, "application/xml,text/xml,*/*;q=0.8", guarded);
       if (!res.ok) return null;
       xml = await res.text();
     } catch {
@@ -274,10 +333,11 @@ export function extractPage(pageUrl: string, html: string): ExtractedPage {
 async function fetchHtml(
   fetchImpl: FetchImpl,
   url: string,
+  guarded: boolean,
 ): Promise<{ finalUrl: string; html: string } | "non-html" | "error"> {
   let res: Response;
   try {
-    res = await fetchWithTimeout(fetchImpl, url, "text/html,application/xhtml+xml,*/*;q=0.8");
+    res = await fetchWithTimeout(fetchImpl, url, "text/html,application/xhtml+xml,*/*;q=0.8", guarded);
   } catch {
     return "error";
   }
@@ -304,9 +364,22 @@ async function fetchHtml(
 export async function crawlSite(seedUrl: string, options: CrawlOptions = {}): Promise<CrawlResult> {
   const fetchImpl = options.fetchImpl ?? fetch;
   const pageCap = options.pageCap ?? CRAWL_PAGE_CAP;
+  const guarded = !ssrfGuardDisabled(options.env ?? process.env);
   const seed = normalizeUrl(seedUrl);
   if (seed === null) {
     throw new IngestError(`invalid seed URL: ${JSON.stringify(seedUrl)}`, { permanent: true });
+  }
+  if (guarded) {
+    // A non-public seed is a hopeless input, not a transient flake — fail the
+    // document permanently with the reason as the admin-facing hint.
+    try {
+      await assertPublicUrl(seed.href);
+    } catch (err) {
+      if (err instanceof SsrfBlockedError) {
+        throw new IngestError(`URL refused: ${err.message}`, { permanent: true, cause: err });
+      }
+      throw err;
+    }
   }
 
   const stats: CrawlStats = {
@@ -319,7 +392,7 @@ export async function crawlSite(seedUrl: string, options: CrawlOptions = {}): Pr
     errors: 0,
     usedSitemap: false,
   };
-  const robots = await loadRobots(fetchImpl, seed);
+  const robots = await loadRobots(fetchImpl, seed, guarded);
   const pages: CrawledPage[] = [];
   const seenUrls = new Set<string>();
   const seenContent = new Set<string>();
@@ -346,7 +419,7 @@ export async function crawlSite(seedUrl: string, options: CrawlOptions = {}): Pr
 
   /** Fetch + extract one URL; dedupe by content; queue discovered links. */
   const processUrl = async (url: string): Promise<void> => {
-    const fetched = await fetchHtml(fetchImpl, url);
+    const fetched = await fetchHtml(fetchImpl, url, guarded);
     if (fetched === "error") {
       stats.errors++;
       return;
@@ -386,7 +459,7 @@ export async function crawlSite(seedUrl: string, options: CrawlOptions = {}): Pr
   // Sitemap-first: seed the frontier from /sitemap.xml when it yields
   // in-scope URLs; otherwise BFS from the seed page. Either way the loop
   // below also follows in-scope links, so a sparse sitemap still expands.
-  const sitemapUrls = await fetchSitemapUrls(fetchImpl, seed);
+  const sitemapUrls = await fetchSitemapUrls(fetchImpl, seed, guarded);
   if (sitemapUrls.length > 0) {
     stats.usedSitemap = true;
     for (const url of sitemapUrls) admit(url);

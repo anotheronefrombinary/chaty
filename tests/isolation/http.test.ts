@@ -1,0 +1,439 @@
+/**
+ * HTTP-level cross-tenant matrix — the automated version of the week-1
+ * manual curl script (integrator flag #4). Everything here goes through the
+ * REAL stack: better-auth signup routes → session cookies → Next route
+ * handlers → guard.ts → core services → withTenant/RLS on chaty_test.
+ *
+ * Boot: beforeAll (not globalSetup) spawns `pnpm --filter @chaty/web dev` on
+ * :3100 via http-helpers.ts — scoped to this file so the DB-only suites never
+ * pay for a web server; the shared globalSetup (setup.ts) has already
+ * migrated/truncated/seeded chaty_test. See http-helpers.ts for the
+ * dev-vs-start rationale and the child env contract.
+ *
+ * The matrix (SPEC §3 item 4 semantics — foreign must be indistinguishable
+ * from nonexistent):
+ *   - user A + tenant A and user B + tenant B provisioned through the real
+ *     auth + bootstrap routes; A creates a product and a text document;
+ *   - B's cookie against A's resource ids → 404 on every id route; A's rows
+ *     invisible in every collection GET under B's cookie;
+ *   - destructive probes verify A's rows SURVIVED, not just the status code;
+ *   - PATCH /api/admin/tenant mass-assignment probes (credit_balance,
+ *     litellm_key, public_key, agent_paused, settings.model, …) → 400, and
+ *     the privileged fields provably unchanged;
+ *   - bootstrap double-call → 409;
+ *   - every covered endpoint without a cookie → 401 (guard runs before any
+ *     body parsing), forged cookie → 401;
+ *   - ROUTE INVENTORY GUARD: every (method, route) implemented on disk under
+ *     apps/web/src/app/api/admin must appear in COVERED_ENDPOINTS below, and
+ *     vice versa — a future admin route cannot ship without matrix coverage.
+ *
+ * Fast-skip: CHATY_SKIP_HTTP=1 skips the server-backed blocks (the inventory
+ * guard still runs — it needs no server). Tagged describe.sequential: later
+ * blocks consume state created by earlier ones.
+ */
+import { randomUUID } from "node:crypto";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  api,
+  CookieJar,
+  discoverAdminEndpoints,
+  startWebServer,
+  type WebServer,
+} from "./http-helpers.js";
+
+const SKIP_HTTP = process.env["CHATY_SKIP_HTTP"] === "1";
+const httpDescribe = SKIP_HTTP ? describe.skip : describe.sequential;
+
+/** Valid-but-nonexistent uuid for 401 probes fired before ids exist. */
+const FALLBACK_UUID = "00000000-0000-4000-8000-000000000000";
+
+// --- per-run actors (unique emails: watch-mode re-runs must not collide) ---
+const runNonce = randomUUID().slice(0, 8);
+const PASSWORD = "correct-horse-battery";
+const jarA = new CookieJar();
+const jarB = new CookieJar();
+const emailA = `http-a-${runNonce}@isolation.test`;
+const emailB = `http-b-${runNonce}@isolation.test`;
+const TENANT_A_NAME = "HTTP Isolation A";
+const PRODUCT_A_NAME = "HTTP Matrix Widget A";
+const DOC_A_TITLE = "HTTP matrix doc A";
+
+// --- state produced by the onboarding block, consumed by the matrix ---
+let tenantAId: string | undefined;
+let tenantBId: string | undefined;
+let publicKeyA: string | undefined;
+let productAId: string | undefined;
+let docAId: string | undefined;
+
+/**
+ * THE COVERED LIST — single source of truth for both the 401 sweep and the
+ * route inventory guard. Adding an admin route to apps/web makes the guard
+ * fail until the route appears here WITH real matrix coverage above it.
+ */
+interface CoveredEndpoint {
+  method: string;
+  /** Route pattern exactly as discovered from the filesystem. */
+  route: string;
+  /** Concrete path for the unauthenticated sweep (ids resolved lazily). */
+  probePath: () => string;
+}
+
+const COVERED_ENDPOINTS: CoveredEndpoint[] = [
+  { method: "POST", route: "/api/admin/bootstrap", probePath: () => "/api/admin/bootstrap" },
+  { method: "GET", route: "/api/admin/documents", probePath: () => "/api/admin/documents" },
+  { method: "POST", route: "/api/admin/documents", probePath: () => "/api/admin/documents" },
+  {
+    method: "DELETE",
+    route: "/api/admin/documents/[id]",
+    probePath: () => `/api/admin/documents/${docAId ?? FALLBACK_UUID}`,
+  },
+  {
+    method: "POST",
+    route: "/api/admin/documents/[id]/refresh",
+    probePath: () => `/api/admin/documents/${docAId ?? FALLBACK_UUID}/refresh`,
+  },
+  { method: "GET", route: "/api/admin/products", probePath: () => "/api/admin/products" },
+  { method: "POST", route: "/api/admin/products", probePath: () => "/api/admin/products" },
+  {
+    method: "GET",
+    route: "/api/admin/products/[id]",
+    probePath: () => `/api/admin/products/${productAId ?? FALLBACK_UUID}`,
+  },
+  {
+    method: "PATCH",
+    route: "/api/admin/products/[id]",
+    probePath: () => `/api/admin/products/${productAId ?? FALLBACK_UUID}`,
+  },
+  {
+    method: "DELETE",
+    route: "/api/admin/products/[id]",
+    probePath: () => `/api/admin/products/${productAId ?? FALLBACK_UUID}`,
+  },
+  {
+    method: "POST",
+    route: "/api/admin/products/import-csv",
+    probePath: () => "/api/admin/products/import-csv",
+  },
+  { method: "GET", route: "/api/admin/tenant", probePath: () => "/api/admin/tenant" },
+  { method: "PATCH", route: "/api/admin/tenant", probePath: () => "/api/admin/tenant" },
+];
+
+// --- tiny unknown-body accessors (route responses are untyped JSON) ---
+const rec = (v: unknown): Record<string, unknown> =>
+  typeof v === "object" && v !== null ? (v as Record<string, unknown>) : {};
+const errorCode = (res: { body: unknown }): unknown => rec(res.body)["error"];
+const tenantOf = (res: { body: unknown }): Record<string, unknown> =>
+  rec(rec(res.body)["tenant"]);
+const itemsOf = (res: { body: unknown }): Record<string, unknown>[] => {
+  const items = rec(res.body)["items"];
+  return Array.isArray(items) ? items.map(rec) : [];
+};
+
+let server: WebServer | undefined;
+
+httpDescribe("admin API over HTTP (real app on :3100, chaty_test)", () => {
+  beforeAll(async () => {
+    server = await startWebServer();
+  }, 150_000);
+
+  afterAll(async () => {
+    await server?.stop();
+  }, 30_000);
+
+  describe("signup + onboarding through the real auth routes", () => {
+    it("POST /api/auth/sign-up/email signs up A and B and sets session cookies", async () => {
+      const resA = await api(jarA, "POST", "/api/auth/sign-up/email", {
+        name: "HTTP User A",
+        email: emailA,
+        password: PASSWORD,
+      });
+      expect(resA.status, JSON.stringify(resA.body)).toBe(200);
+      expect(jarA.size, "signup A must set a session cookie").toBeGreaterThan(0);
+      expect(jarA.header()).toContain("session_token");
+
+      const resB = await api(jarB, "POST", "/api/auth/sign-up/email", {
+        name: "HTTP User B",
+        email: emailB,
+        password: PASSWORD,
+      });
+      expect(resB.status, JSON.stringify(resB.body)).toBe(200);
+      expect(jarB.header()).toContain("session_token");
+    });
+
+    it("POST /api/admin/bootstrap provisions tenant A and tenant B (201, owner)", async () => {
+      const resA = await api(jarA, "POST", "/api/admin/bootstrap", {
+        businessName: TENANT_A_NAME,
+        currency: "USD",
+      });
+      expect(resA.status, JSON.stringify(resA.body)).toBe(201);
+      expect(rec(resA.body)["role"]).toBe("owner");
+      tenantAId = tenantOf(resA)["id"] as string;
+      publicKeyA = tenantOf(resA)["publicKey"] as string;
+      expect(tenantAId).toMatch(/^[0-9a-f-]{36}$/);
+      expect(publicKeyA).toMatch(/^pk_/);
+
+      const resB = await api(jarB, "POST", "/api/admin/bootstrap", {
+        businessName: "HTTP Isolation B",
+        currency: "GEL",
+      });
+      expect(resB.status, JSON.stringify(resB.body)).toBe(201);
+      tenantBId = tenantOf(resB)["id"] as string;
+      expect(tenantBId).toMatch(/^[0-9a-f-]{36}$/);
+      expect(tenantBId).not.toBe(tenantAId);
+    });
+
+    it("bootstrap double-call → 409 already_provisioned (returns own tenant, unchanged)", async () => {
+      const res = await api(jarA, "POST", "/api/admin/bootstrap", {
+        businessName: "Second Workspace Attempt",
+        currency: "EUR",
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(errorCode(res)).toBe("already_provisioned");
+      expect(tenantOf(res)["id"]).toBe(tenantAId);
+    });
+
+    it("a session with no tenant gets 403 no_tenant, never someone else's workspace", async () => {
+      const jarC = new CookieJar();
+      const resSignup = await api(jarC, "POST", "/api/auth/sign-up/email", {
+        name: "HTTP User C",
+        email: `http-c-${runNonce}@isolation.test`,
+        password: PASSWORD,
+      });
+      expect(resSignup.status).toBe(200);
+      const res = await api(jarC, "GET", "/api/admin/tenant");
+      expect(res.status, JSON.stringify(res.body)).toBe(403);
+      expect(errorCode(res)).toBe("no_tenant");
+    });
+
+    it("A creates a product and a text document (the matrix targets)", async () => {
+      const product = await api(jarA, "POST", "/api/admin/products", {
+        name: PRODUCT_A_NAME,
+        variants: [{ price: "49.90" }],
+      });
+      expect(product.status, JSON.stringify(product.body)).toBe(201);
+      productAId = rec(product.body)["id"] as string;
+      expect(productAId).toMatch(/^[0-9a-f-]{36}$/);
+
+      const doc = await api(jarA, "POST", "/api/admin/documents", {
+        type: "text",
+        title: DOC_A_TITLE,
+        content: `Tenant A secret over HTTP: the vault code is HTTP-A-${runNonce}.`,
+      });
+      expect(doc.status, JSON.stringify(doc.body)).toBe(201);
+      docAId = rec(doc.body)["id"] as string;
+      expect(docAId).toMatch(/^[0-9a-f-]{36}$/);
+    });
+  });
+
+  describe("cross-tenant probes: B's cookie against A's resources", () => {
+    it("GET /api/admin/products under B is list-scoped empty — A's product invisible", async () => {
+      const res = await api(jarB, "GET", "/api/admin/products");
+      expect(res.status).toBe(200);
+      expect(itemsOf(res), "tenant B must start with an empty catalog").toEqual([]);
+      expect(rec(res.body)["total"]).toBe(0);
+    });
+
+    it("GET /api/admin/products/:idA under B → 404", async () => {
+      const res = await api(jarB, "GET", `/api/admin/products/${productAId}`);
+      expect(res.status, JSON.stringify(res.body)).toBe(404);
+      expect(errorCode(res)).toBe("not_found");
+    });
+
+    it("PATCH and DELETE /api/admin/products/:idA under B → 404, and A's product survives untouched", async () => {
+      const patch = await api(jarB, "PATCH", `/api/admin/products/${productAId}`, {
+        name: "pwned by B",
+      });
+      expect(patch.status, JSON.stringify(patch.body)).toBe(404);
+
+      const del = await api(jarB, "DELETE", `/api/admin/products/${productAId}`);
+      expect(del.status, JSON.stringify(del.body)).toBe(404);
+
+      // Not just the status code — the row must be provably unharmed.
+      const own = await api(jarA, "GET", `/api/admin/products/${productAId}`);
+      expect(own.status).toBe(200);
+      expect(rec(own.body)["name"]).toBe(PRODUCT_A_NAME);
+      expect(rec(own.body)["active"], "B's DELETE must not have deactivated A's product").toBe(true);
+    });
+
+    it("POST /api/admin/products cannot smuggle a foreign tenant_id (strict schema → 400)", async () => {
+      for (const key of ["tenant_id", "tenantId"]) {
+        const res = await api(jarB, "POST", "/api/admin/products", {
+          name: `Trojan ${runNonce}`,
+          variants: [{ price: "1.00" }],
+          [key]: tenantAId,
+        });
+        expect(res.status, `${key} in body must be rejected, got ${JSON.stringify(res.body)}`).toBe(400);
+      }
+      const aList = await api(jarA, "GET", "/api/admin/products");
+      expect(
+        itemsOf(aList).filter((p) => String(p["name"]).startsWith("Trojan")),
+        "no trojan product may exist in A's catalog",
+      ).toEqual([]);
+    });
+
+    it("CSV import lands only in the importer's tenant", async () => {
+      const importedName = `Imported Gadget ${runNonce}`;
+      const res = await api(jarB, "POST", "/api/admin/products/import-csv", {
+        mapping: { name: "Name", price: "Price", sku: "SKU" },
+        rows: [
+          ["Name", "Price", "SKU"],
+          [importedName, "19.90", `IMP-${runNonce}`],
+        ],
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(rec(res.body)["created"]).toBe(1);
+      expect(rec(res.body)["errors"]).toEqual([]);
+
+      const bList = await api(jarB, "GET", "/api/admin/products");
+      const bNames = itemsOf(bList).map((p) => p["name"]);
+      expect(bNames).toContain(importedName);
+      expect(
+        itemsOf(bList).filter((p) => p["id"] === productAId),
+        "A's product must never appear in B's list",
+      ).toEqual([]);
+
+      const aList = await api(jarA, "GET", "/api/admin/products");
+      expect(itemsOf(aList).map((p) => p["name"])).not.toContain(importedName);
+      expect(rec(aList.body)["total"], "A's catalog must still hold exactly its own product").toBe(1);
+    });
+
+    it("GET /api/admin/documents under B is list-scoped empty — A's document invisible", async () => {
+      const res = await api(jarB, "GET", "/api/admin/documents");
+      expect(res.status).toBe(200);
+      expect(itemsOf(res)).toEqual([]);
+    });
+
+    it("POST /api/admin/documents/:idA/refresh under B → 404", async () => {
+      const res = await api(jarB, "POST", `/api/admin/documents/${docAId}/refresh`);
+      expect(res.status, JSON.stringify(res.body)).toBe(404);
+    });
+
+    it("DELETE /api/admin/documents/:idA under B → 404, and A's document survives", async () => {
+      const res = await api(jarB, "DELETE", `/api/admin/documents/${docAId}`);
+      expect(res.status, JSON.stringify(res.body)).toBe(404);
+
+      const own = await api(jarA, "GET", "/api/admin/documents");
+      const survivor = itemsOf(own).find((d) => d["id"] === docAId);
+      expect(survivor, "A's document must still exist after B's DELETE probe").toBeDefined();
+      expect(survivor?.["title"]).toBe(DOC_A_TITLE);
+    });
+
+    it("GET /api/admin/tenant returns the caller's own tenant only", async () => {
+      const res = await api(jarB, "GET", "/api/admin/tenant");
+      expect(res.status).toBe(200);
+      expect(tenantOf(res)["id"]).toBe(tenantBId);
+      expect(tenantOf(res)["id"]).not.toBe(tenantAId);
+      expect(tenantOf(res)["publicKey"]).not.toBe(publicKeyA);
+    });
+
+    it("PATCH /api/admin/tenant under B renames only B", async () => {
+      const res = await api(jarB, "PATCH", "/api/admin/tenant", {
+        name: "HTTP Isolation B Renamed",
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(tenantOf(res)["name"]).toBe("HTTP Isolation B Renamed");
+
+      const aTenant = await api(jarA, "GET", "/api/admin/tenant");
+      expect(tenantOf(aTenant)["name"], "A's tenant must be untouched by B's PATCH").toBe(TENANT_A_NAME);
+    });
+  });
+
+  describe("tenant PATCH mass-assignment probes (SPEC §5.4 whitelist)", () => {
+    // Each probe pairs a legitimate field with one privileged/unknown key:
+    // the strict schema must reject the WHOLE request (400), never strip the
+    // bad key and apply the rest.
+    const probes: Record<string, unknown>[] = [
+      { name: "Evil Corp A", credit_balance: 999_999 },
+      { name: "Evil Corp A", creditBalance: 999_999 },
+      { name: "Evil Corp A", litellm_key: "sk-evil" },
+      { name: "Evil Corp A", public_key: "pk_live_evil" },
+      { name: "Evil Corp A", publicKey: "pk_live_evil" },
+      { name: "Evil Corp A", agent_paused: true },
+      { name: "Evil Corp A", agentPaused: true },
+      { settings: { currency: "USD", model: "gpt-5-evil" } },
+      { settings: { litellm_key: "sk-evil" } },
+    ];
+
+    it.each(probes.map((p) => [Object.keys(p).join("+"), p] as const))(
+      "PATCH body with %s → 400, nothing applied",
+      async (_label, body) => {
+        const res = await api(jarA, "PATCH", "/api/admin/tenant", body);
+        expect(res.status, JSON.stringify(res.body)).toBe(400);
+        expect(errorCode(res)).toBe("invalid_body");
+      },
+    );
+
+    it("privileged fields are provably unchanged after all probes", async () => {
+      const res = await api(jarA, "GET", "/api/admin/tenant");
+      expect(res.status).toBe(200);
+      const tenant = tenantOf(res);
+      expect(tenant["name"], "partial application of a rejected patch").toBe(TENANT_A_NAME);
+      expect(tenant["creditBalance"]).toBe(0);
+      expect(tenant["publicKey"]).toBe(publicKeyA);
+      expect(tenant["agentPaused"]).toBe(false);
+      const settings = rec(tenant["settings"]);
+      expect(settings["model"]).toBeUndefined();
+      expect(settings["litellm_key"]).toBeUndefined();
+      expect(settings["currency"]).toBe("USD");
+    });
+  });
+
+  describe("unauthenticated requests → 401 on every covered endpoint", () => {
+    for (const endpoint of COVERED_ENDPOINTS) {
+      it(`${endpoint.method} ${endpoint.route} without a cookie → 401`, async () => {
+        const res = await api(null, endpoint.method, endpoint.probePath());
+        expect(res.status, JSON.stringify(res.body)).toBe(401);
+        expect(errorCode(res)).toBe("unauthenticated");
+      });
+    }
+
+    it("a forged session cookie → 401", async () => {
+      const forged = new CookieJar();
+      forged.absorb(
+        new Response(null, {
+          headers: { "set-cookie": "better-auth.session_token=forged-garbage-token" },
+        }),
+      );
+      const res = await api(forged, "GET", "/api/admin/tenant");
+      expect(res.status, JSON.stringify(res.body)).toBe(401);
+    });
+  });
+});
+
+// Pure filesystem checks — run even under CHATY_SKIP_HTTP=1 and even if the
+// server failed to boot: a route can never be missing from the covered list
+// without SOMETHING in CI going red.
+describe("route inventory guard (apps/web/src/app/api/admin)", () => {
+  const discovered = discoverAdminEndpoints();
+  const discoveredKeys = discovered.map((e) => `${e.method} ${e.route}`);
+  const coveredKeys = COVERED_ENDPOINTS.map((e) => `${e.method} ${e.route}`);
+
+  it("finds the admin API on disk (sanity floor)", () => {
+    // 13 handlers as of week 2 — an empty/renamed directory must fail loudly,
+    // not vacuously pass the coverage comparison below.
+    expect(discoveredKeys.length).toBeGreaterThanOrEqual(13);
+  });
+
+  it("every admin route handler on disk is covered by this matrix", () => {
+    const covered = new Set(coveredKeys);
+    const uncovered = discoveredKeys.filter((key) => !covered.has(key));
+    expect(
+      uncovered,
+      `admin endpoint(s) NOT covered by the HTTP isolation matrix — add cross-tenant + 401 coverage ` +
+        `(and a COVERED_ENDPOINTS entry) in tests/isolation/http.test.ts before shipping: ${uncovered.join(", ")}`,
+    ).toEqual([]);
+  });
+
+  it("no stale covered entries (every covered endpoint still exists on disk)", () => {
+    const onDisk = new Set(discoveredKeys);
+    const stale = coveredKeys.filter((key) => !onDisk.has(key));
+    expect(
+      stale,
+      `COVERED_ENDPOINTS entries for endpoints that no longer exist — remove them: ${stale.join(", ")}`,
+    ).toEqual([]);
+  });
+
+  it("covered list has no duplicates", () => {
+    expect(new Set(coveredKeys).size).toBe(coveredKeys.length);
+  });
+});

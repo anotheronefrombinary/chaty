@@ -85,7 +85,7 @@ async function fetchAndChunk(doc: DocumentRow, deps: IngestDeps): Promise<Fetche
       if (doc.sourceUrl === null || doc.sourceUrl.trim() === "") {
         throw new IngestError("document has no source URL", { permanent: true });
       }
-      const { pages, stats } = await crawlSite(doc.sourceUrl);
+      const { pages, stats } = await crawlSite(doc.sourceUrl, { env });
       if (pages.length === 0) {
         throw new IngestError(
           "no crawlable pages found — check that the URL is reachable and robots.txt allows chatybot",
