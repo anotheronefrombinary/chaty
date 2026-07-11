@@ -1,14 +1,19 @@
 import Link from "next/link";
-import { ArrowRight, MessageSquareText } from "lucide-react";
+import { headers } from "next/headers";
+import { ArrowRight, LayoutDashboard, MessageSquareText } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import { auth } from "@/lib/auth";
 
 /**
  * Minimal public landing. The full marketing site (SPEC §15.1 — live demo
  * widget, pricing, FAQ) is a separate pre-pilot task; this page just routes
- * visitors to the product.
+ * visitors to the product — signed-in visitors to their dashboard.
  */
-export default function LandingPage() {
+export default async function LandingPage() {
+  const session = await auth.api.getSession({ headers: await headers() });
+  const signedIn = !!session;
+
   return (
     <div className="flex min-h-dvh flex-col">
       <header className="flex items-center justify-between px-6 py-4 sm:px-10">
@@ -17,12 +22,23 @@ export default function LandingPage() {
           chaty
         </div>
         <nav className="flex items-center gap-2">
-          <Link href="/login">
-            <Button variant="ghost">Log in</Button>
-          </Link>
-          <Link href="/signup">
-            <Button>Get started</Button>
-          </Link>
+          {signedIn ? (
+            <Link href="/overview">
+              <Button>
+                <LayoutDashboard aria-hidden />
+                Dashboard
+              </Button>
+            </Link>
+          ) : (
+            <>
+              <Link href="/login">
+                <Button variant="ghost">Log in</Button>
+              </Link>
+              <Link href="/signup">
+                <Button>Get started</Button>
+              </Link>
+            </>
+          )}
         </nav>
       </header>
 
@@ -40,17 +56,28 @@ export default function LandingPage() {
             invented answers, ever.
           </p>
           <div className="mt-8 flex items-center justify-center gap-3">
-            <Link href="/signup">
-              <Button size="lg">
-                Create your agent
-                <ArrowRight aria-hidden />
-              </Button>
-            </Link>
-            <Link href="/login">
-              <Button size="lg" variant="outline">
-                Log in
-              </Button>
-            </Link>
+            {signedIn ? (
+              <Link href="/overview">
+                <Button size="lg">
+                  Go to your dashboard
+                  <ArrowRight aria-hidden />
+                </Button>
+              </Link>
+            ) : (
+              <>
+                <Link href="/signup">
+                  <Button size="lg">
+                    Create your agent
+                    <ArrowRight aria-hidden />
+                  </Button>
+                </Link>
+                <Link href="/login">
+                  <Button size="lg" variant="outline">
+                    Log in
+                  </Button>
+                </Link>
+              </>
+            )}
           </div>
         </div>
       </main>
