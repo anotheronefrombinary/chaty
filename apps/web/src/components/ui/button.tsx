@@ -13,19 +13,16 @@ type ButtonVariant =
 type ButtonSize = "default" | "sm" | "lg" | "icon";
 
 const variantClasses: Record<ButtonVariant, string> = {
-  default:
-    "bg-primary text-primary-foreground shadow-xs hover:bg-primary/90",
-  // The one deliberate Iris action per view (DESIGN.md §2) — primary intent,
-  // used sparingly. Everything else stays the ink `default`.
-  brand:
-    "bg-brand text-brand-foreground shadow-xs hover:bg-brand-strong hover:shadow-[0_8px_24px_-10px_var(--brand)]",
-  secondary:
-    "bg-secondary text-secondary-foreground shadow-xs hover:bg-secondary/80",
+  default: "bg-primary text-primary-foreground hover:bg-primary/90",
+  // The one deliberate Emerald action per view (DESIGN.md §2) — primary intent,
+  // used sparingly. Everything else stays the ink `default`. Flat (no shadow).
+  brand: "bg-brand text-brand-foreground hover:bg-brand-strong",
+  secondary: "bg-secondary text-secondary-foreground hover:bg-secondary/80",
   outline:
-    "border border-input bg-transparent shadow-xs hover:bg-accent hover:text-accent-foreground",
+    "border border-input bg-transparent hover:bg-accent hover:text-accent-foreground",
   ghost: "hover:bg-accent hover:text-accent-foreground",
   destructive:
-    "bg-destructive text-destructive-foreground shadow-xs hover:bg-destructive/90",
+    "bg-destructive text-destructive-foreground hover:bg-destructive/90",
   link: "text-brand underline-offset-4 hover:underline",
 };
 
@@ -52,7 +49,7 @@ export function Button({
     <button
       type={type}
       className={cn(
-        "inline-flex shrink-0 cursor-pointer items-center justify-center gap-2 rounded-md text-sm font-medium whitespace-nowrap transition-[color,background-color,box-shadow,transform] duration-150 active:translate-y-px outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0",
+        "inline-flex shrink-0 cursor-pointer items-center justify-center gap-2 rounded-md text-sm font-medium whitespace-nowrap transition-[color,background-color,transform] duration-150 active:translate-y-px outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0",
         variantClasses[variant],
         sizeClasses[size],
         className,

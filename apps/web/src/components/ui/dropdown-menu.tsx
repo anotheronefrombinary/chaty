@@ -92,7 +92,7 @@ export function DropdownMenuContent({
     <div
       role="menu"
       className={cn(
-        "absolute top-full z-50 mt-1.5 min-w-44 overflow-hidden rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-md",
+        "absolute top-full z-50 mt-1.5 min-w-44 overflow-hidden rounded-md border border-border bg-popover p-1 text-popover-foreground",
         align === "end" ? "right-0" : "left-0",
         className,
       )}

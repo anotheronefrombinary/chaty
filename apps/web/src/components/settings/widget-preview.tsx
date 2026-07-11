@@ -70,7 +70,7 @@ export function WidgetPreview({
       {/* Chat panel */}
       <div
         className={cn(
-          "absolute bottom-20 flex w-[280px] max-w-[80%] flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-xl",
+          "absolute bottom-20 flex w-[280px] max-w-[80%] flex-col overflow-hidden rounded-2xl border border-border bg-card",
           left ? "left-4" : "right-4",
         )}
       >
@@ -124,7 +124,7 @@ export function WidgetPreview({
       {/* Launcher */}
       <div
         className={cn(
-          "absolute bottom-4 flex size-14 items-center justify-center rounded-full shadow-lg",
+          "absolute bottom-4 flex size-14 items-center justify-center rounded-full",
           left ? "left-4" : "right-4",
         )}
         style={{ backgroundColor: brandColor, color: fg }}

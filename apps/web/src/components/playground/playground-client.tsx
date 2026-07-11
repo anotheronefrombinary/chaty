@@ -196,7 +196,7 @@ export function PlaygroundClient() {
                   }}
                   rows={1}
                   placeholder="Ask your agent anything…"
-                  className="max-h-32 min-h-10 flex-1 resize-none rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-xs outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40"
+                  className="max-h-32 min-h-10 flex-1 resize-none rounded-md border border-input bg-transparent px-3 py-2 text-sm outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40"
                 />
                 <Button type="submit" size="icon" disabled={mutation.isPending || input.trim() === ""}>
                   <Send aria-hidden />

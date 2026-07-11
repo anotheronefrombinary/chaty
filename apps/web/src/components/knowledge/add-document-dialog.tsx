@@ -205,7 +205,7 @@ export function AddDocumentDialog({
               className={cn(
                 "flex cursor-pointer items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
                 tab === key
-                  ? "bg-card text-foreground shadow-xs"
+                  ? "bg-card text-foreground"
                   : "text-muted-foreground hover:text-foreground",
               )}
             >

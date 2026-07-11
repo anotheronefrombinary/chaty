@@ -5,76 +5,88 @@
 
 /*
  * Design tokens — chaty DESIGN.md (docs/design/DESIGN.md).
- * "Grounded intelligence for commerce": warm-neutral base (a hair of chroma at
- * H≈286 so grays read chosen, not dead) carried by ONE signature accent — Iris
- * (electric violet). Raw values live on :root/.dark; the @theme inline block
- * maps them onto Tailwind utility names so `bg-background`, `text-brand`,
- * `ring-brand`, `bg-brand-soft`, `rounded-lg`, … all work. Dark is the hero.
+ * "Grounded intelligence for commerce": warm-neutral base carried by ONE
+ * signature accent — Emerald. FLAT: no box-shadows anywhere; elevation is a 1px
+ * border + a surface-tone step. @theme inline maps these onto Tailwind utility
+ * names so `bg-background`, `text-brand`, `ring-brand`, `bg-brand-soft`, … work.
  *
- * Discipline: --primary stays the ink workhorse (most buttons); Iris is applied
- * deliberately via --brand + the focus ring + the `brand` Button/Badge variant —
- * one Iris moment per view, never a wash.
+ * ┌─────────────────────────────────────────────────────────────────────────┐
+ * │ SINGLE SOURCE OF TRUTH. To reskin the ENTIRE product's accent, change the │
+ * │ ONE line `--brand-hue` below. Everything — buttons, links, focus ring,    │
+ * │ badges, selected rows, the pulse, and the neutral bias — derives from it. │
+ * │   Emerald 160 · Teal 195 · Cobalt 255 · Coral 35 · Amber 78 · Rose 12     │
+ * └─────────────────────────────────────────────────────────────────────────┘
  */
 :root {
-  --background: oklch(0.991 0.003 286);
-  --foreground: oklch(0.17 0.008 286);
+  --brand-hue: 160; /* ← CHANGE THIS ONE VALUE to reskin the whole brand. */
+
+  /* Neutrals: a whisper of the brand hue at near-zero chroma so grays read
+     cohesive, never tinted. Cards stay pure white. */
+  --background: oklch(0.991 0.003 var(--brand-hue));
+  --foreground: oklch(0.17 0.006 var(--brand-hue));
   --card: oklch(1 0 0);
-  --card-foreground: oklch(0.17 0.008 286);
+  --card-foreground: oklch(0.17 0.006 var(--brand-hue));
   --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.17 0.008 286);
-  --primary: oklch(0.21 0.01 286);
-  --primary-foreground: oklch(0.985 0.002 286);
-  --secondary: oklch(0.968 0.004 286);
-  --secondary-foreground: oklch(0.21 0.01 286);
-  --muted: oklch(0.968 0.004 286);
-  --muted-foreground: oklch(0.52 0.012 286);
-  --accent: oklch(0.966 0.013 286);
-  --accent-foreground: oklch(0.30 0.06 286);
+  --popover-foreground: oklch(0.17 0.006 var(--brand-hue));
+  --primary: oklch(0.21 0.008 var(--brand-hue));
+  --primary-foreground: oklch(0.985 0.002 var(--brand-hue));
+  --secondary: oklch(0.968 0.004 var(--brand-hue));
+  --secondary-foreground: oklch(0.21 0.008 var(--brand-hue));
+  --muted: oklch(0.968 0.004 var(--brand-hue));
+  --muted-foreground: oklch(0.52 0.008 var(--brand-hue));
+  --border: oklch(0.922 0.004 var(--brand-hue));
+  --input: oklch(0.922 0.004 var(--brand-hue));
+
+  /* Signature accent — derived from --brand-hue; only the base L/C is set here. */
+  --brand: oklch(0.56 0.14 var(--brand-hue));
+  --brand-strong: color-mix(in oklch, var(--brand), black 14%);
+  --brand-soft: color-mix(in oklch, var(--brand) 12%, var(--card));
+  --brand-foreground: oklch(0.99 0.01 var(--brand-hue));
+  --ring: var(--brand);
+  --accent: color-mix(in oklch, var(--brand) 9%, var(--secondary));
+  --accent-foreground: var(--foreground);
+
+  /* Semantic — fixed meanings, independent of the brand knob. */
   --destructive: oklch(0.577 0.245 27.325);
   --destructive-foreground: oklch(0.985 0 0);
-  --success: oklch(0.578 0.148 149.2);
+  --success: oklch(0.60 0.15 150);
   --success-foreground: oklch(0.985 0 0);
   --warning: oklch(0.75 0.16 75);
   --warning-foreground: oklch(0.205 0 0);
-  /* Signature — Iris (the "chaty" color) */
-  --brand: oklch(0.55 0.23 286);
-  --brand-strong: oklch(0.47 0.24 286);
-  --brand-soft: oklch(0.965 0.03 286);
-  --brand-foreground: oklch(0.99 0.005 286);
-  --border: oklch(0.922 0.005 286);
-  --input: oklch(0.922 0.005 286);
-  --ring: oklch(0.55 0.20 286);
+
   --radius: 0.625rem;
 }
 
 .dark {
-  --background: oklch(0.165 0.008 286);
-  --foreground: oklch(0.97 0.004 286);
-  --card: oklch(0.205 0.01 286);
-  --card-foreground: oklch(0.97 0.004 286);
-  --popover: oklch(0.205 0.01 286);
-  --popover-foreground: oklch(0.97 0.004 286);
-  --primary: oklch(0.92 0.004 286);
-  --primary-foreground: oklch(0.19 0.01 286);
-  --secondary: oklch(0.27 0.008 286);
-  --secondary-foreground: oklch(0.97 0.004 286);
-  --muted: oklch(0.25 0.008 286);
-  --muted-foreground: oklch(0.70 0.012 286);
-  --accent: oklch(0.28 0.022 286);
-  --accent-foreground: oklch(0.97 0.004 286);
+  --background: oklch(0.165 0.008 var(--brand-hue));
+  --foreground: oklch(0.97 0.004 var(--brand-hue));
+  --card: oklch(0.205 0.01 var(--brand-hue));
+  --card-foreground: oklch(0.97 0.004 var(--brand-hue));
+  --popover: oklch(0.205 0.01 var(--brand-hue));
+  --popover-foreground: oklch(0.97 0.004 var(--brand-hue));
+  --primary: oklch(0.92 0.004 var(--brand-hue));
+  --primary-foreground: oklch(0.19 0.01 var(--brand-hue));
+  --secondary: oklch(0.27 0.008 var(--brand-hue));
+  --secondary-foreground: oklch(0.97 0.004 var(--brand-hue));
+  --muted: oklch(0.25 0.008 var(--brand-hue));
+  --muted-foreground: oklch(0.70 0.012 var(--brand-hue));
+  --border: oklch(1 0 0 / 10%);
+  --input: oklch(1 0 0 / 15%);
+
+  --brand: oklch(0.70 0.15 var(--brand-hue));
+  --brand-strong: color-mix(in oklch, var(--brand), white 12%);
+  --brand-soft: color-mix(in oklch, var(--brand) 22%, var(--card));
+  --brand-foreground: oklch(0.16 0.02 var(--brand-hue));
+  --ring: var(--brand);
+  --accent: color-mix(in oklch, var(--brand) 14%, var(--secondary));
+  --accent-foreground: var(--foreground);
+
   --destructive: oklch(0.66 0.2 25.7);
   --destructive-foreground: oklch(0.985 0 0);
-  --success: oklch(0.68 0.14 149.2);
+  --success: oklch(0.68 0.14 150);
   --success-foreground: oklch(0.145 0 0);
   --warning: oklch(0.8 0.15 80);
   --warning-foreground: oklch(0.145 0 0);
-  --brand: oklch(0.70 0.19 286);
-  --brand-strong: oklch(0.77 0.18 286);
-  --brand-soft: oklch(0.30 0.08 286);
-  --brand-foreground: oklch(0.16 0.02 286);
-  --border: oklch(1 0 0 / 10%);
-  --input: oklch(1 0 0 / 15%);
-  --ring: oklch(0.70 0.19 286);
 }
 
 @theme inline {
@@ -116,21 +128,6 @@
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
   --radius-xl: calc(var(--radius) + 4px);
-
-  /* Signature motion — the "thinking pulse" on live/AI elements. */
-  --animate-pulse-ring: pulse-ring 1.7s cubic-bezier(0.4, 0, 0.6, 1) infinite;
-}
-
-@keyframes pulse-ring {
-  0%,
-  100% {
-    box-shadow: 0 0 0 0 color-mix(in oklch, var(--brand) 55%, transparent);
-    opacity: 1;
-  }
-  50% {
-    box-shadow: 0 0 0 5px color-mix(in oklch, var(--brand) 0%, transparent);
-    opacity: 0.72;
-  }
 }
 
 body {
@@ -140,7 +137,7 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-/* Iris selection — a small, consistent brand touch. */
+/* Emerald selection — a small, consistent brand touch. */
 ::selection {
   background-color: color-mix(in oklch, var(--brand) 26%, transparent);
 }
@@ -150,6 +147,35 @@ body {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.01em;
+}
+
+/*
+ * Signature motion — the "thinking pulse" on live/AI elements (agent-active dot).
+ * A scale+fade ghost ring on a pseudo-element — NO box-shadow (DESIGN.md §4).
+ * The element itself is a solid --brand circle; add class `chaty-pulse`.
+ */
+.chaty-pulse {
+  position: relative;
+}
+.chaty-pulse::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background-color: var(--brand);
+  animation: chaty-breathe 1.7s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+  pointer-events: none;
+}
+@keyframes chaty-breathe {
+  0% {
+    transform: scale(1);
+    opacity: 0.5;
+  }
+  70%,
+  100% {
+    transform: scale(2.6);
+    opacity: 0;
+  }
 }
 
 /* Thin, theme-aware scrollbars for data tables / dialogs. */
