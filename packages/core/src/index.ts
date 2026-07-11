@@ -43,3 +43,13 @@ export * from "./channels/index";
 // mark-and-sweep syncCatalog dispatcher, and the shared normalization helpers.
 // Concrete adapters (Woo/Shopify/CS-Cart) are separate. Root barrel.
 export * from "./catalog/index";
+// Subscription plans + entitlements (phase 4 — SPEC §11.5): PLANS config
+// (like CREDIT_PACKS), the pure feature/limit helpers, and the server-side
+// entitlement reads the enforcement middleware wraps. Rides the root barrel
+// (exports map frozen — same pattern as ./billing).
+export * from "./plans/index";
+// Gateway-agnostic subscriptions (phase 4 — SPEC §11.5): the SubscriptionGateway
+// interface (Paddle/LemonSqueezy/… plug in later — NOT Stripe), the ManualGateway
+// + privileged setTenantPlan for pilots, and the monthly-allowance grant/sweep
+// (rides the credit ledger). Root barrel.
+export * from "./subscriptions/index";

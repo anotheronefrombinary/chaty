@@ -74,6 +74,47 @@ export const tenants = pgTable("tenants", {
    * model override (allowlisted, §5.4), language hints
    */
   settings: jsonb("settings").notNull().default(sql`'{}'::jsonb`),
+  // ---- §11.5 subscription plans (phase 4) — the ACCESS layer on top of the
+  // prepaid credit meter. The plan gates features/limits (see packages/core
+  // plans config, the single source of truth) AND carries a monthly credit
+  // allowance; top-up packs (§5.1) still apply on top.
+  /**
+   * The tenant's subscription plan — one of PLAN_IDS (trial|starter|pro).
+   * NOT NULL default 'trial' so EVERY tenant (including rows predating phase 4)
+   * always has a definite entitlement; the entitlement middleware never has to
+   * cope with a null plan. The plan STRING is the only thing stored here — what
+   * each plan allows lives in the PLANS config, not the DB.
+   */
+  plan: text("plan").notNull().default("trial"),
+  /**
+   * External subscription id from the merchant-of-record gateway
+   * (Paddle / Lemon Squeezy / regional — NOT Stripe Billing). NULL until a real
+   * gateway is wired: manual/pilot plan sets carry no charge and leave this NULL.
+   */
+  subscriptionId: text("subscription_id"),
+  /**
+   * Gateway-reported subscription standing: active | past_due | canceled |
+   * trialing. NOT NULL default 'active' (strengthened from the brief's bare
+   * default — a status is always meaningful, and the default backfills existing
+   * rows). The monthly-allowance sweep only credits tenants whose status is
+   * active|trialing.
+   */
+  subscriptionStatus: text("subscription_status").notNull().default("active"),
+  /**
+   * When the current plan period / trial ends. For a manual/pilot set this is
+   * now + trialDays (trial) or ~now + 1 month (paid); a real gateway overwrites
+   * it on each renewal webhook. NULL when never set. Used for trial-expiry
+   * checks (the allowance sweep stops crediting an expired trial).
+   */
+  planPeriodEnd: timestamp("plan_period_end", { withTimezone: true }),
+  /**
+   * Idempotency marker for the monthly credit-allowance grant: the 'YYYY-MM'
+   * (UTC) period whose allowance has already been granted. grantMonthlyAllowance
+   * claims a period by atomically moving this column forward, so a tenant is
+   * credited its plan allowance exactly once per calendar month. NULL = no
+   * allowance granted yet.
+   */
+  allowanceGrantedPeriod: text("allowance_granted_period"),
   createdAt: timestamp("created_at", { withTimezone: true })
     .notNull()
     .defaultNow(),
@@ -1114,6 +1155,47 @@ export const catalogConnections = pgTable(
       t.tenantId,
       t.platform,
     ),
+    tenantIsolation(),
+  ],
+);
+
+// ===========================================================================
+// PHASE 4 — §11.5 subscription plans + entitlements. tenants gains the
+// plan / subscription_* / allowance columns above; this table is the audit
+// trail of plan CHANGES. Tenant-owned (tenant_id + ENABLE+FORCE RLS +
+// tenant_isolation), same universal isolation invariant as the rest of the
+// schema — no exceptions.
+// ===========================================================================
+
+/**
+ * SPEC §11.5 — plan-change audit trail. One append-only row per plan
+ * transition, written by setTenantPlan (the privileged plan-set) inside
+ * withTenant(tenantId). Records the prior plan (NULL for the first assignment),
+ * the new plan, WHO changed it (a platform-admin user id for a manual pilot
+ * set, 'gateway:<provider>' when the merchant-of-record webhook drives it, or
+ * 'system'), and an optional reason. Never updated or deleted except by tenant
+ * cascade.
+ */
+export const planEvents = pgTable(
+  "plan_events",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    /** prior plan — NULL for the first recorded assignment */
+    fromPlan: text("from_plan"),
+    /** new plan (one of PLAN_IDS) */
+    toPlan: text("to_plan").notNull(),
+    /** who changed it: platform-admin user id | 'gateway:<provider>' | 'system' */
+    actor: text("actor").notNull(),
+    reason: text("reason"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    index("plan_events_tenant_idx").on(t.tenantId, t.createdAt),
     tenantIsolation(),
   ],
 );

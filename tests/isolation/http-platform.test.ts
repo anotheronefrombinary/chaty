@@ -190,6 +190,17 @@ const PLATFORM_ENDPOINTS: PlatformEndpoint[] = [
     route: "/api/platform/tenants/[id]/impersonate",
     probePath: () => `/api/platform/tenants/${tenantAId ?? FALLBACK_UUID}/impersonate`,
   },
+  // §11.5 phase-4 plan management (the PRIVILEGED pilot path — a plan change that
+  // grants access + credits). Platform-admin only: the negative sweep below proves
+  // a normal tenant user AND anon both get a plain 404 (no existence oracle). The
+  // positive control (an admin can set a plan, B cannot change A's) lives in
+  // http-plans.test.ts, which also owns the tenant-facing entitlement matrix.
+  { method: "POST", route: "/api/platform/plan", probePath: () => "/api/platform/plan" },
+  {
+    method: "POST",
+    route: "/api/platform/plan/allowance",
+    probePath: () => "/api/platform/plan/allowance",
+  },
 ];
 
 let server: WebServer | undefined;
@@ -439,10 +450,11 @@ describe("platform route inventory guard (apps/web/src/app/api/platform)", () =>
   const coveredKeys = PLATFORM_ENDPOINTS.map((e) => `${e.method} ${e.route}`);
 
   it("finds the platform API on disk (sanity floor)", () => {
-    // 7 handlers as of week 6 (admins GET/POST/DELETE; dead-letter reenqueue;
-    // impersonation stop; kill-switch; tenant impersonate) — an empty/renamed
-    // directory must fail loudly, not vacuously pass the comparison below.
-    expect(discoveredKeys.length).toBeGreaterThanOrEqual(7);
+    // 9 handlers as of phase 4 (week-6 base: admins GET/POST/DELETE; dead-letter
+    // reenqueue; impersonation stop; kill-switch; tenant impersonate — plus the
+    // §11.5 plan POST + plan/allowance POST) — an empty/renamed directory must
+    // fail loudly, not vacuously pass the comparison below.
+    expect(discoveredKeys.length).toBeGreaterThanOrEqual(9);
   });
 
   it("every /api/platform/* route on disk is covered by this matrix", () => {

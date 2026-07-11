@@ -106,8 +106,9 @@ const policies = (
 describe("RLS coverage guard", () => {
   it("finds the schema (sanity floor)", () => {
     // Floors stop an empty/wrong database from vacuously passing the matrix.
-    // Post-phase-3: 31 public base tables, 22 carrying tenant_id (added
-    // channel_connections + catalog_connections; was 29 / 20 post-phase-2).
+    // Post-phase-4: 32 public base tables, 23 carrying tenant_id (added
+    // plan_events; phase 3 added channel_connections + catalog_connections →
+    // 31 / 22, phase 2 was 29 / 20).
     expect(allPublicTables.length).toBeGreaterThanOrEqual(24);
     expect(tenantTables.length).toBeGreaterThanOrEqual(18);
   });

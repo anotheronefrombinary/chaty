@@ -10,6 +10,7 @@ import Link from "next/link";
 import { cookies } from "next/headers";
 import { notFound } from "next/navigation";
 import { ArrowLeft, ExternalLink } from "lucide-react";
+import { getTenantPlanState, PLANS } from "@chaty/core";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
@@ -29,9 +30,27 @@ import { getTenantInspection, getTenantMetrics } from "@/lib/platform/metrics";
 import { isLangfuseConfigured, langfuseTracesUrl } from "@/lib/platform/langfuse";
 import { num, usd, usdPrecise } from "@/lib/platform/format";
 import { formatRelativeTime } from "@/lib/format";
+import { getPlanEvents, trialFlags } from "../../_lib/plans";
 import { ImpersonateButton } from "../../_components/impersonate-button";
+import { PlanManager, type PlanOption } from "../../_components/plan-manager";
 
 export const dynamic = "force-dynamic";
+
+/** Absolute date for a plan period end (a future date — relative time reads wrong). */
+function fmtDate(value: string | Date | null): string {
+  if (!value) return "—";
+  const d = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(d.getTime())) return "—";
+  return d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+}
+
+const PLAN_OPTIONS: PlanOption[] = Object.values(PLANS).map((p) => ({
+  id: p.id,
+  label: p.label,
+  priceCents: p.priceCents,
+  currency: p.currency,
+  monthlyCreditAllowance: p.monthlyCreditAllowance,
+}));
 
 interface PageProps {
   params: Promise<{ id: string }>;
@@ -62,6 +81,12 @@ export default async function TenantDetailPage({ params }: PageProps) {
   const tenant = await getTenantMetrics(id);
   if (!tenant) notFound();
 
+  const [planState, planEvents] = await Promise.all([
+    getTenantPlanState(id),
+    getPlanEvents(id),
+  ]);
+  const flags = trialFlags(planState.plan, planState.planPeriodEnd);
+
   const cookieStore = await cookies();
   const active = await getActiveImpersonation(
     ctx.adminUserId,
@@ -85,8 +110,14 @@ export default async function TenantDetailPage({ params }: PageProps) {
         <div>
           <h1 className="flex items-center gap-2 text-2xl font-semibold">
             {tenant.name}
+            <Badge variant="secondary">{planState.config.label}</Badge>
             {tenant.agentPaused ? <Badge variant="warning">paused</Badge> : null}
             {tenant.churnRisk ? <Badge variant="destructive">churn risk</Badge> : null}
+            {flags.trialExpired ? (
+              <Badge variant="destructive">trial expired</Badge>
+            ) : flags.trialEnding ? (
+              <Badge variant="warning">trial ending</Badge>
+            ) : null}
           </h1>
           <p className="font-mono text-xs text-muted-foreground">
             {tenant.slug} · {tenant.id}
@@ -118,6 +149,87 @@ export default async function TenantDetailPage({ params }: PageProps) {
           value={usd(tenant.marginUsd)}
           tone={tenant.marginUsd < 0 ? "bad" : "good"}
         />
+      </div>
+
+      <div className="grid gap-4 lg:grid-cols-2">
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">Plan &amp; subscription</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-sm">
+              <dt className="text-muted-foreground">Current plan</dt>
+              <dd className="font-medium">
+                {planState.config.label}
+                {planState.planRaw !== planState.plan ? (
+                  <span className="ml-1 text-xs text-destructive">
+                    (stored: {planState.planRaw})
+                  </span>
+                ) : null}
+              </dd>
+              <dt className="text-muted-foreground">Status</dt>
+              <dd>
+                <Badge
+                  variant={
+                    planState.subscriptionStatus === "active" ||
+                    planState.subscriptionStatus === "trialing"
+                      ? "secondary"
+                      : "warning"
+                  }
+                >
+                  {planState.subscriptionStatus}
+                </Badge>
+              </dd>
+              <dt className="text-muted-foreground">Period ends</dt>
+              <dd className={flags.trialExpired ? "text-destructive" : ""}>
+                {fmtDate(planState.planPeriodEnd)}
+              </dd>
+              <dt className="text-muted-foreground">Allowance granted</dt>
+              <dd className="tabular-nums">{planState.allowanceGrantedPeriod ?? "—"}</dd>
+            </dl>
+            <PlanManager tenantId={id} currentPlan={planState.plan} plans={PLAN_OPTIONS} />
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">Plan history</CardTitle>
+          </CardHeader>
+          <CardContent>
+            {planEvents.length === 0 ? (
+              <p className="text-sm text-muted-foreground">No plan changes recorded yet.</p>
+            ) : (
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Change</TableHead>
+                    <TableHead>Actor / reason</TableHead>
+                    <TableHead className="text-right">When</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {planEvents.map((e) => (
+                    <TableRow key={e.id}>
+                      <TableCell className="whitespace-nowrap text-sm">
+                        {e.fromPlan ?? "—"} <span className="text-muted-foreground">→</span>{" "}
+                        <span className="font-medium">{e.toPlan}</span>
+                      </TableCell>
+                      <TableCell>
+                        <div className="text-sm">{e.actor}</div>
+                        {e.reason ? (
+                          <div className="text-xs text-muted-foreground">{e.reason}</div>
+                        ) : null}
+                      </TableCell>
+                      <TableCell className="text-right text-xs whitespace-nowrap text-muted-foreground">
+                        {formatRelativeTime(e.createdAt)}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            )}
+          </CardContent>
+        </Card>
       </div>
 
       <Card>

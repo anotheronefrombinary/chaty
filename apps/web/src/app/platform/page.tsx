@@ -5,8 +5,10 @@
  */
 import type { Route } from "next";
 import Link from "next/link";
-import { AlertTriangle, TrendingDown } from "lucide-react";
+import { AlertTriangle, Clock, TrendingDown } from "lucide-react";
+import type { PlanId } from "@chaty/core";
 import { Badge } from "@/components/ui/badge";
+import { Card, CardContent } from "@/components/ui/card";
 import {
   Table,
   TableBody,
@@ -18,16 +20,35 @@ import {
 import { requirePlatformAdminPage } from "@/lib/platform/guard";
 import { listTenantMetrics } from "@/lib/platform/metrics";
 import { num, usd, usdPrecise } from "@/lib/platform/format";
+import { listTenantPlanStates, rollupByPlan } from "./_lib/plans";
 
 export const dynamic = "force-dynamic";
 
+const TRIAL_PLAN: PlanId = "trial";
+
 export default async function PlatformTenantsPage() {
   await requirePlatformAdminPage();
-  const tenants = await listTenantMetrics();
+  const [tenants, planStates] = await Promise.all([
+    listTenantMetrics(),
+    listTenantPlanStates(),
+  ]);
 
-  const totalMargin = tenants.reduce((s, t) => s + t.marginUsd, 0);
-  const totalCost = tenants.reduce((s, t) => s + t.costUsd, 0);
-  const churning = tenants.filter((t) => t.churnRisk).length;
+  // Merge the real plan column (phase 4) onto each usage/margin row.
+  const rows = tenants.map((t) => {
+    const p = planStates.get(t.id);
+    return {
+      ...t,
+      planId: p?.plan ?? TRIAL_PLAN,
+      trialEnding: p?.trialEnding ?? false,
+      trialExpired: p?.trialExpired ?? false,
+    };
+  });
+
+  const totalMargin = rows.reduce((s, t) => s + t.marginUsd, 0);
+  const totalCost = rows.reduce((s, t) => s + t.costUsd, 0);
+  const churning = rows.filter((t) => t.churnRisk).length;
+  const trialEndingCount = rows.filter((t) => t.trialEnding || t.trialExpired).length;
+  const byPlan = rollupByPlan(rows.map((t) => ({ plan: t.planId, marginUsd: t.marginUsd })));
 
   return (
     <div className="space-y-6">
@@ -35,14 +56,39 @@ export default async function PlatformTenantsPage() {
         <div>
           <h1 className="text-2xl font-semibold">Tenants</h1>
           <p className="text-sm text-muted-foreground">
-            {num(tenants.length)} tenants · est. margin {usd(totalMargin)} · lifetime cost{" "}
+            {num(rows.length)} tenants · est. margin {usd(totalMargin)} · lifetime cost{" "}
             {usdPrecise(totalCost)}
             {churning > 0 ? ` · ${churning} churn-flagged` : ""}
+            {trialEndingCount > 0 ? ` · ${trialEndingCount} trial ending` : ""}
           </p>
         </div>
       </div>
 
-      {tenants.length === 0 ? (
+      {rows.length > 0 ? (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          {byPlan.map((p) => (
+            <Card key={p.plan}>
+              <CardContent className="p-4">
+                <div className="flex items-center justify-between">
+                  <span className="text-sm font-medium">{p.label}</span>
+                  <Badge variant="secondary">{num(p.tenants)}</Badge>
+                </div>
+                <div
+                  className={
+                    "mt-1 text-lg font-semibold tabular-nums " +
+                    (p.marginUsd < 0 ? "text-destructive" : "text-success")
+                  }
+                >
+                  {usd(p.marginUsd)}
+                </div>
+                <div className="text-xs text-muted-foreground">est. margin</div>
+              </CardContent>
+            </Card>
+          ))}
+        </div>
+      ) : null}
+
+      {rows.length === 0 ? (
         <p className="rounded-lg border border-border p-8 text-center text-sm text-muted-foreground">
           No tenants yet.
         </p>
@@ -60,7 +106,7 @@ export default async function PlatformTenantsPage() {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {tenants.map((t) => (
+              {rows.map((t) => (
                 <TableRow key={t.id}>
                   <TableCell>
                     <Link
@@ -72,7 +118,7 @@ export default async function PlatformTenantsPage() {
                     <div className="font-mono text-xs text-muted-foreground">{t.slug}</div>
                   </TableCell>
                   <TableCell>
-                    <div className="text-sm">{t.plan ?? "—"}</div>
+                    <div className="text-sm capitalize">{t.planId}</div>
                     <div className="text-xs text-muted-foreground">
                       {num(t.creditBalance)} left · {num(t.creditsPurchased)} bought
                     </div>
@@ -95,6 +141,15 @@ export default async function PlatformTenantsPage() {
                       {t.churnRisk ? (
                         <Badge variant="destructive">
                           <TrendingDown className="size-3" /> churn
+                        </Badge>
+                      ) : null}
+                      {t.trialExpired ? (
+                        <Badge variant="destructive">
+                          <Clock className="size-3" /> trial expired
+                        </Badge>
+                      ) : t.trialEnding ? (
+                        <Badge variant="warning">
+                          <Clock className="size-3" /> trial ending
                         </Badge>
                       ) : null}
                       {t.marginUsd < 0 ? (

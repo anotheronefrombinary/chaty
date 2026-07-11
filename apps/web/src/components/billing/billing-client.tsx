@@ -7,6 +7,7 @@ import { Info } from "lucide-react";
 import { CreditBalanceCard } from "@/components/billing/credit-balance-card";
 import { CreditPacks } from "@/components/billing/credit-packs";
 import { LedgerTable } from "@/components/billing/ledger-table";
+import { PlanSection } from "@/components/billing/plan-section";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { formatCredits, getUsage, listLedger } from "@/lib/billing";
@@ -37,10 +38,13 @@ export function BillingClient() {
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">Billing</h1>
         <p className="mt-1 text-sm text-muted-foreground">
-          Prepaid credits — one credit is one AI reply. Top up any time; unused
-          credits don't expire.
+          Your plan sets what's included and your monthly credit allowance; top-up
+          packs add credits any time. One credit is one AI reply, and credits
+          don't expire.
         </p>
       </div>
+
+      <PlanSection />
 
       <CreditBalanceCard
         balance={usageQuery.data?.balance}
@@ -132,8 +136,9 @@ export function BillingClient() {
       <div className="flex items-start gap-2 rounded-lg border border-border bg-muted/40 px-4 py-3 text-sm text-muted-foreground">
         <Info className="mt-0.5 size-4 shrink-0" aria-hidden />
         <p>
-          Plan management, downloadable invoices and receipts arrive in phase 4
-          via the Stripe billing portal. For a receipt in the meantime, email{" "}
+          Recurring plan billing, tax handling and downloadable invoices arrive
+          once our payment provider is live; until then we set your plan for you.
+          For a receipt or a plan change in the meantime, email{" "}
           <a
             href="mailto:billing@chaty.ge"
             className="font-medium text-foreground underline underline-offset-4"

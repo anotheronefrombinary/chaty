@@ -337,6 +337,14 @@ const COVERED_ENDPOINTS: CoveredEndpoint[] = [
     route: "/api/admin/catalog/[id]/sync",
     probePath: () => `/api/admin/catalog/${FALLBACK_UUID}/sync`,
   },
+  // --- phase 4: subscription plans / entitlements (SPEC §11.5 / §15.2). Both
+  // routes are the SESSION tenant's own (no resource id in the URL) — GET reads
+  // the caller's plan, POST /change is owner-gated + gateway-agnostic. The rich
+  // cross-tenant matrix (B sees only B's plan, entitlement 402/403 can't be
+  // bypassed with a client-sent plan, platform plan-change authz) lives in
+  // http-plans.test.ts; here they only need a covered entry + the 401 sweep below. ---
+  { method: "GET", route: "/api/admin/plan", probePath: () => "/api/admin/plan" },
+  { method: "POST", route: "/api/admin/plan/change", probePath: () => "/api/admin/plan/change" },
 ];
 
 // --- tiny unknown-body accessors (route responses are untyped JSON) ---
@@ -951,12 +959,11 @@ describe("route inventory guard (apps/web/src/app/api/admin)", () => {
   const coveredKeys = COVERED_ENDPOINTS.map((e) => `${e.method} ${e.route}`);
 
   it("finds the admin API on disk (sanity floor)", () => {
-    // 60 handlers as of phase 3 (added channels GET/POST + [id] DELETE, catalog
-    // GET/POST + [id] DELETE + [id]/sync POST on top of the phase-2 set: orders
-    // GET + [id] GET/PATCH + connections, tags GET/POST + [tagId] DELETE, and the
-    // conversations [id]/{takeover,handback,reply,tags GET/POST/DELETE/PUT} marking
-    // + takeover surface) — an empty/renamed directory must fail loudly, not
-    // vacuously pass the coverage comparison below.
+    // 62 handlers as of phase 4 (added plan GET + plan/change POST on top of the
+    // phase-3 set: channels GET/POST + [id] DELETE, catalog GET/POST + [id] DELETE
+    // + [id]/sync POST on top of the phase-2 orders/tags + conversation
+    // marking/takeover surface) — an empty/renamed directory must fail loudly,
+    // not vacuously pass the coverage comparison below.
     expect(discoveredKeys.length).toBeGreaterThanOrEqual(45);
   });
 

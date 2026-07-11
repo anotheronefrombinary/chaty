@@ -57,6 +57,13 @@
       "when": 1783719190533,
       "tag": "0007_quiet_unus",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1783727373312,
+      "tag": "0008_outgoing_moon_knight",
+      "breakpoints": true
     }
   ]
 }

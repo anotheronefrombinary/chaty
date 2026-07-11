@@ -12,13 +12,18 @@
  */
 import { z } from "zod";
 
-/** The five job classes of SPEC §14.5 — one pg-boss queue per class. */
+/**
+ * The job classes — one pg-boss queue per class. The first five are SPEC §14.5;
+ * `allowance` is the SPEC §11.5 monthly plan-credit sweep (a scheduled billing
+ * housekeeping lane, kept off the reconciliation/sync/ingest queues).
+ */
 export const QUEUES = {
   ingest: "ingest",
   sync: "sync",
   webhook: "webhook",
   analysis: "analysis",
   rollup: "rollup",
+  allowance: "allowance",
 } as const;
 
 export type QueueName = (typeof QUEUES)[keyof typeof QUEUES];
@@ -130,3 +135,18 @@ export const rollupPayloadSchema = z.strictObject({
   trigger: z.enum(["cron", "manual"]).default("cron"),
 });
 export type RollupPayload = z.output<typeof rollupPayloadSchema>;
+
+/**
+ * allowance — SPEC §11.5 monthly plan-credit allowance sweep. A single scheduled
+ * marker; the handler calls @chaty/core grantAllowancesDue(), which discovers
+ * eligible tenants (ids + plan only — the §3 rollup-style cross-tenant read) and
+ * grants each its plan allowance for the current period inside its own
+ * withTenant(). The tenants.allowance_granted_period marker makes it
+ * exactly-once per calendar month, so a DAILY run never double-grants.
+ * `trigger` distinguishes the scheduled run from an ad-hoc manual one; scheduled
+ * jobs may arrive with an empty payload, hence the default.
+ */
+export const allowancePayloadSchema = z.strictObject({
+  trigger: z.enum(["monthly-sweep", "manual"]).default("monthly-sweep"),
+});
+export type AllowancePayload = z.output<typeof allowancePayloadSchema>;

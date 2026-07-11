@@ -5,6 +5,7 @@
  */
 import type { Job } from "pg-boss";
 import { log } from "../log.js";
+import { allowanceQueue } from "./allowance.js";
 import { analysisQueue } from "./analysis.js";
 import type { QueueDefinition } from "./define.js";
 import { ingestQueue } from "./ingest.js";
@@ -49,4 +50,5 @@ export const queueRegistry: readonly QueueDefinition[] = [
   webhookQueue, // concurrency 8
   analysisQueue, // concurrency 4
   rollupQueue, // concurrency 1
+  allowanceQueue, // concurrency 1 — SPEC §11.5 monthly allowance sweep
 ];

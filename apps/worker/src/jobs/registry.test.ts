@@ -108,7 +108,7 @@ describe("queueRegistry", () => {
     expect(queueRegistry[0]?.name).toBe(DEAD_LETTER_QUEUE);
   });
 
-  it("covers all five SPEC 14.5 job classes with the mandated concurrency", () => {
+  it("covers the SPEC 14.5 job classes + the §11.5 allowance sweep with the mandated concurrency", () => {
     const byName = new Map(
       queueRegistry.map((q) => [q.name, q.workOptions.localConcurrency ?? 1]),
     );
@@ -117,7 +117,8 @@ describe("queueRegistry", () => {
     expect(byName.get(QUEUES.webhook)).toBe(8);
     expect(byName.get(QUEUES.analysis)).toBe(4);
     expect(byName.get(QUEUES.rollup)).toBe(1);
-    expect(byName.size).toBe(6); // five job classes + dead_letter
+    expect(byName.get(QUEUES.allowance)).toBe(1); // SPEC §11.5 monthly allowance
+    expect(byName.size).toBe(7); // six job queues + dead_letter
   });
 
   it("never dead-letters the dead-letter queue onward (no cycles)", () => {

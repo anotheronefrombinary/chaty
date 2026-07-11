@@ -294,4 +294,18 @@ export const TABLE_FIXTURES: Record<string, TableFixture> = {
       currency: t.currency,
     }),
   },
+  // ---- phase 4 (§11.5 subscription plans) ----
+  // §11.5 plan-change audit trail — tenant-owned (RLS-isolated) like every
+  // other tenant_id table. from_plan is nullable (first assignment); to_plan +
+  // actor are NOT NULL. Self-contained: references only tenant_id.
+  plan_events: {
+    pk: ["id"],
+    row: (t) => ({
+      tenant_id: t.tenantId,
+      from_plan: "trial",
+      to_plan: "starter",
+      actor: `iso-admin-${nonce()}`,
+      reason: "isolation fixture",
+    }),
+  },
 };

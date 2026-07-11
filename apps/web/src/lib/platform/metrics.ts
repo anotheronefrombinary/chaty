@@ -77,7 +77,7 @@ export interface TenantMetrics {
   id: string;
   name: string;
   slug: string;
-  /** settings.plan if the tenant set one, else null (no plan model in v1). */
+  /** The tenant's subscription plan (tenants.plan — trial|starter|pro, §11.5). */
   plan: string | null;
   creditBalance: number;
   agentPaused: boolean;
@@ -102,6 +102,7 @@ type MetricsSqlRow = {
   name: string;
   slug: string;
   settings: unknown;
+  plan: string | null;
   credit_balance: number | string;
   agent_paused: boolean;
   replies_30d: number | string;
@@ -131,7 +132,7 @@ function toMetrics(r: MetricsSqlRow): TenantMetrics {
     id: r.id,
     name: r.name,
     slug: r.slug,
-    plan: planOf(r.settings),
+    plan: r.plan ?? planOf(r.settings),
     creditBalance: Number(r.credit_balance ?? 0),
     agentPaused: Boolean(r.agent_paused),
     creditsPurchased,
@@ -157,7 +158,7 @@ function metricsQuery(tenantId?: string) {
   const scope = tenantId ? sql`t.id = ${tenantId}` : sql`true`;
   return sql`
     select
-      t.id, t.name, t.slug, t.settings, t.credit_balance, t.agent_paused,
+      t.id, t.name, t.slug, t.settings, t.plan, t.credit_balance, t.agent_paused,
       coalesce(msg.replies_30d, 0)  as replies_30d,
       coalesce(msg.replies_14d, 0)  as replies_14d,
       coalesce(msg.cost_30d, 0)     as cost_30d,

@@ -535,6 +535,11 @@ const COVERED_ALL: CoveredRoute[] = [
   { method: "POST", route: "/api/admin/catalog" },
   { method: "DELETE", route: "/api/admin/catalog/[id]" },
   { method: "POST", route: "/api/admin/catalog/[id]/sync" },
+  // phase 4: subscription plans + entitlements (§11.5) — the tenant-facing plan
+  // status + owner-gated (gateway-agnostic) change; cross-tenant + entitlement
+  // + plan-change-authz matrix in http-plans.test.ts (401 sweep in http.test.ts).
+  { method: "GET", route: "/api/admin/plan" },
+  { method: "POST", route: "/api/admin/plan/change" },
   // --- platform owner console (app/api/platform/**) — the SECURITY-CRITICAL
   // god-mode surface. Full 404-for-normal-user sweep + audited/tenant-scoped
   // impersonation matrix live in http-platform.test.ts. ---
@@ -545,6 +550,11 @@ const COVERED_ALL: CoveredRoute[] = [
   { method: "POST", route: "/api/platform/impersonation/stop" },
   { method: "POST", route: "/api/platform/kill-switch" },
   { method: "POST", route: "/api/platform/tenants/[id]/impersonate" },
+  // §11.5 phase-4 platform plan management (privileged pilot path) — the 404
+  // existence-hiding sweep + positive control live in http-platform.test.ts /
+  // http-plans.test.ts.
+  { method: "POST", route: "/api/platform/plan" },
+  { method: "POST", route: "/api/platform/plan/allowance" },
 ];
 
 describe("full-api route inventory guard (apps/web/src/app/{api,v1})", () => {
@@ -564,9 +574,10 @@ describe("full-api route inventory guard (apps/web/src/app/{api,v1})", () => {
 
   it("finds the widget + admin API on disk (sanity floor)", () => {
     // 6 public /v1 handlers (widget/config GET + OPTIONS, anon-token, chat,
-    // handoff/contact, and the phase-2 /v1/stream GET) + 60 admin (phase 3 added
-    // channels + catalog connection routes on top of the phase-2 orders/tags +
-    // conversation marking/takeover sub-routes) + 7 platform handlers — an
+    // handoff/contact, and the phase-2 /v1/stream GET) + 62 admin (phase 4 added
+    // plan GET + plan/change POST on top of phase-3's channels + catalog routes and
+    // the phase-2 orders/tags + conversation marking/takeover sub-routes) + 9
+    // platform handlers (phase 4 added plan + plan/allowance POST) — an
     // empty/renamed directory must fail loudly, not vacuously pass the comparison
     // below.
     expect(publicEndpoints.length).toBeGreaterThanOrEqual(4);

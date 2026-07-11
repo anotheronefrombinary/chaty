@@ -206,6 +206,17 @@ httpDescribe("phase-3 channels + catalog HTTP matrix (real app on :3100, chaty_t
       expect(bootB.status, JSON.stringify(bootB.body)).toBe(201);
       tenantBId = tenantOf(bootB)["id"] as string;
       expect(tenantBId).not.toBe(tenantAId);
+
+      // §11.5 phase-4: the catalog/channel CONNECT routes are now gated by the
+      // entitlement middleware, and a freshly-bootstrapped tenant defaults to the
+      // 'trial' plan (no store integrations). This suite exercises the CONNECT +
+      // credential-isolation mechanics — NOT plan gating (that lives in
+      // http-plans.test.ts) — so put both tenants on 'pro' (all integrations +
+      // channels, high limits) directly on the RLS-exempt tenants root. Without
+      // this, A's WooCommerce and B's Shopify connects below would 403 plan_limit.
+      await adminPool().query(`update tenants set plan = 'pro' where id = any($1::uuid[])`, [
+        [tenantAId, tenantBId],
+      ]);
     });
   });
 

@@ -22,6 +22,7 @@
 import { closePools } from "@chaty/db";
 import { PgBoss } from "pg-boss";
 import { loadEnv, requireEnv } from "./env.js";
+import { ALLOWANCE_SWEEP_CRON } from "./jobs/allowance.js";
 import { ANALYSIS_SWEEP_CRON, setAnalysisEnqueuer } from "./jobs/analysis.js";
 import { INGEST_RECRAWL_CRON, setIngestEnqueuer } from "./jobs/ingest.js";
 import { queueRegistry } from "./jobs/registry.js";
@@ -29,6 +30,7 @@ import { ROLLUP_CRON } from "./jobs/rollup.js";
 import { SYNC_NIGHTLY_CRON, setSyncEnqueuer } from "./jobs/sync.js";
 import {
   QUEUES,
+  type AllowancePayload,
   type AnalysisPayload,
   type IngestPayload,
   type RollupPayload,
@@ -165,6 +167,17 @@ async function main(): Promise<void> {
     { tz: "UTC" },
   );
 
+  // Monthly plan-credit allowance sweep (SPEC §11.5) daily at 00:15 UTC: the
+  // handler calls @chaty/core grantAllowancesDue() directly (self-contained, no
+  // fan-out enqueuer) — idempotent per calendar month via the
+  // allowance_granted_period marker, so a daily run never double-grants.
+  await boss.schedule(
+    QUEUES.allowance,
+    ALLOWANCE_SWEEP_CRON,
+    { trigger: "monthly-sweep" } satisfies AllowancePayload,
+    { tz: "UTC" },
+  );
+
   log.info("chaty worker up", {
     queues: queueRegistry.map((q) => ({
       name: q.name,
@@ -175,6 +188,7 @@ async function main(): Promise<void> {
       { queue: QUEUES.ingest, cron: INGEST_RECRAWL_CRON, tz: "UTC" },
       { queue: QUEUES.analysis, cron: ANALYSIS_SWEEP_CRON, tz: "UTC" },
       { queue: QUEUES.sync, cron: SYNC_NIGHTLY_CRON, tz: "UTC" },
+      { queue: QUEUES.allowance, cron: ALLOWANCE_SWEEP_CRON, tz: "UTC" },
     ],
     pgbossSchemaVersion: await boss.schemaVersion(),
     node: process.version,

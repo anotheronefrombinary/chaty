@@ -11,9 +11,10 @@
  * Response: { created, updated, errors: [{ line, reason }] } — line is the
  * 1-based CSV record number (header = 1).
  */
-import { importCsvRequestSchema, importProducts } from "@chaty/core";
+import { countProducts, importCsvRequestSchema, importProducts } from "@chaty/core";
 import { type NextRequest, NextResponse } from "next/server";
 import { requireTenant } from "../../../../../lib/guard";
+import { requireBulkWithinLimit } from "../../../../../lib/entitlements";
 import { readJsonBody, withRouteErrors } from "../_lib";
 
 export async function POST(request: NextRequest): Promise<Response> {
@@ -21,6 +22,13 @@ export async function POST(request: NextRequest): Promise<Response> {
     const { tenant } = await requireTenant();
     const body = await readJsonBody(request);
     const { mapping, rows } = importCsvRequestSchema.parse(body);
+    // §11.5: reject an import that would push the catalog over maxProducts. rows[0]
+    // is the header, so data rows = rows.length - 1. CSV upserts (some rows update
+    // existing products), so this data-row count is an UPPER BOUND on the resulting
+    // size — a worst-case (fail-closed) gate that never lets the catalog exceed the
+    // cap, with a clear, upgrade-hinted message.
+    const incoming = Math.max(0, rows.length - 1);
+    await requireBulkWithinLimit(tenant.id, "maxProducts", incoming, countProducts);
     const result = await importProducts(tenant.id, rows, mapping);
     return NextResponse.json(result);
   });

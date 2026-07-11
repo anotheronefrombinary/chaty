@@ -39,7 +39,7 @@ async function seedTenantWithUsage(): Promise<string> {
       name: `Metrics Test ${suffix}`,
       slug: `metrics-test-${suffix}`,
       publicKey: `pk_test_metrics_${suffix}`,
-      settings: { plan: "growth" },
+      plan: "pro",
     })
     .returning({ id: tenants.id });
   const tenantId = row!.id;
@@ -97,7 +97,7 @@ describe("listTenantMetrics / getTenantMetrics (ops pool + margin math)", () => 
     const all = await listTenantMetrics();
     const t = all.find((m) => m.id === tenantId);
     expect(t).toBeDefined();
-    expect(t!.plan).toBe("growth");
+    expect(t!.plan).toBe("pro"); // reads the real tenants.plan column (§11.5)
     expect(t!.replies30d).toBe(1);
     expect(t!.creditsPurchased).toBe(PURCHASED);
     expect(t!.costUsd).toBeCloseTo(Number(REPLY_COST), 6);
