@@ -16,7 +16,8 @@
     "pg-boss": "12.25.1",
     "tsx": "4.23.0",
     "zod": "4.4.3",
-    "@chaty/agent": "workspace:*"
+    "@chaty/agent": "workspace:*",
+    "@sentry/node": "10.65.0"
   },
   "devDependencies": {
     "vitest": "4.1.10"

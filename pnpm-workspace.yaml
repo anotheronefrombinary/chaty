@@ -3,6 +3,7 @@ packages:
   - packages/*
   - tests/*
 allowBuilds:
+  '@sentry/cli': set this to true or false
   esbuild: true # tsx / drizzle-kit / vitest toolchain
   sharp: true # next/image optimization
 minimumReleaseAgeExclude:
@@ -14,3 +15,18 @@ minimumReleaseAgeExclude:
   - ai@7.0.19
   - stripe@22.3.1
   - vite@8.1.4
+  - '@aws-sdk/client-s3@3.1085.0'
+  - '@aws-sdk/s3-request-presigner@3.1085.0'
+  - '@sentry/browser-utils@10.65.0'
+  - '@sentry/browser@10.65.0'
+  - '@sentry/core@10.65.0'
+  - '@sentry/feedback@10.65.0'
+  - '@sentry/nextjs@10.65.0'
+  - '@sentry/node-core@10.65.0'
+  - '@sentry/node@10.65.0'
+  - '@sentry/opentelemetry@10.65.0'
+  - '@sentry/react@10.65.0'
+  - '@sentry/replay-canvas@10.65.0'
+  - '@sentry/replay@10.65.0'
+  - '@sentry/server-utils@10.65.0'
+  - '@sentry/vercel-edge@10.65.0'
