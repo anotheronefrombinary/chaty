@@ -5,15 +5,29 @@
  */
 import { OUTCOME_HEADER, type ChatOutcome } from "./constants";
 
-/** Best-effort client IP from proxy headers; "unknown" when absent. */
+/**
+ * Best-effort client IP for the per-IP abuse buckets (§14.1); "unknown" when absent.
+ *
+ * Prefer X-Real-IP: nginx sets it to $remote_addr — the true client IP resolved
+ * from CF-Connecting-IP via `set_real_ip_from <cloudflare ranges>` +
+ * `real_ip_header CF-Connecting-IP` — and OVERWRITES any client-supplied value,
+ * so it is not spoofable through the proxy. X-Forwarded-For must NOT be trusted
+ * first: nginx builds it with `$proxy_add_x_forwarded_for`, which appends the real
+ * IP to the RIGHT of whatever the client sent, so the leftmost element is fully
+ * attacker-controlled — trusting it lets an attacker rotate the header to mint a
+ * fresh rate-limit bucket per request and defeat the per-IP caps. XFF (leftmost)
+ * stays only as a fallback for non-proxied/local contexts where X-Real-IP is
+ * absent; behind nginx (production) X-Real-IP is always present, so that path
+ * never runs in prod.
+ */
 export function clientIp(headers: Headers): string {
+  const real = headers.get("x-real-ip");
+  if (real && real.trim() !== "") return real.trim();
   const fwd = headers.get("x-forwarded-for");
   if (fwd) {
     const first = fwd.split(",")[0]?.trim();
     if (first) return first;
   }
-  const real = headers.get("x-real-ip");
-  if (real && real.trim() !== "") return real.trim();
   return "unknown";
 }
 

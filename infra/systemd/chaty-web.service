@@ -6,6 +6,13 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/var/chaty/apps/web
+# PRECEDENCE FOOTGUN: EnvironmentFile ALWAYS overrides Environment= for the same
+# key (systemd.exec), regardless of line order. So the Environment= lines below
+# are only a fallback — /var/chaty/.env is authoritative. .env therefore MUST
+# carry the production values (NODE_ENV=production, BETTER_AUTH_URL=https://chaty.ge);
+# a stray NODE_ENV=development in .env silently runs prod in dev mode, which turns
+# OFF better-auth useSecureCookies (session cookies lose the Secure flag on HTTPS)
+# and every other `NODE_ENV==='production'` guard. Audited + fixed 2026-07-11.
 EnvironmentFile=/var/chaty/.env
 Environment=NODE_ENV=production
 Environment=HOME=/root
