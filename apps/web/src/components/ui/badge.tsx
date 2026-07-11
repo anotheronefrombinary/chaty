@@ -4,6 +4,7 @@ import { cn } from "@/lib/utils";
 
 type BadgeVariant =
   | "default"
+  | "brand"
   | "secondary"
   | "outline"
   | "success"
@@ -12,6 +13,7 @@ type BadgeVariant =
 
 const badgeVariants: Record<BadgeVariant, string> = {
   default: "border-transparent bg-primary text-primary-foreground",
+  brand: "border-transparent bg-brand/12 text-brand dark:bg-brand/20",
   secondary: "border-transparent bg-secondary text-secondary-foreground",
   outline: "border-border text-foreground",
   success:
