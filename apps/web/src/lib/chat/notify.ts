@@ -70,7 +70,14 @@ export function createHandoffNotifier(
 
 /**
  * Fire the §5.5 low-credit owner alert, throttled to at most one per day per
- * tenant via the rate-limit store. Best-effort.
+ * tenant PER KIND via the rate-limit store. Best-effort.
+ *
+ * The throttle bucket is namespaced by `kind` (`lowcredits:<tenant>:<kind>`) so
+ * the two alerts never share a daily slot: a "zero" (bot-offline) alert — the
+ * more urgent, action-required one — must still fire even when a "threshold"
+ * (10%-remaining) heads-up already went out earlier the same day. A shared
+ * bucket would let the earlier threshold alert silently suppress the zero alert
+ * for up to 24h, hiding the fact that the assistant went offline.
  */
 export async function notifyLowCreditsThrottled(
   core: Notifier,
@@ -78,8 +85,8 @@ export async function notifyLowCreditsThrottled(
   tenant: Pick<PublicTenant, "id" | "name" | "creditBalance">,
   kind: LowCreditsAlert["kind"] = "zero",
 ): Promise<void> {
-  const { allowed } = await rateLimiter.hit(`lowcredits:${tenant.id}`, 1, DAY_MS);
-  if (!allowed) return; // already alerted today
+  const { allowed } = await rateLimiter.hit(`lowcredits:${tenant.id}:${kind}`, 1, DAY_MS);
+  if (!allowed) return; // already alerted today for this kind
   try {
     await core.lowCredits({
       tenantId: tenant.id,

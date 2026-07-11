@@ -54,37 +54,57 @@ export interface DetectAnomaliesOptions {
 
 /**
  * Tenants whose reference-day cost exceeds `multiplier` × their trailing-30-day
- * mean daily cost (§14.7). Cross-tenant aggregate over `messages` on the ops
- * pool (BYPASSRLS) — the sanctioned platform-analytics path. is_playground rows
- * are excluded (internal-key traffic, §14.2). Same 5× rule as the console feed.
+ * mean daily cost (§14.7). Cross-tenant aggregate on the ops pool (BYPASSRLS) —
+ * the sanctioned platform-analytics path. is_playground rows are excluded
+ * (internal-key traffic, §14.2). Same 5× rule as the console feed.
+ *
+ * Per (tenant, day) the cost PREFERS the reconciled tenant_daily.cost_usd (leg-2
+ * true LiteLLM spend, §5.6/§14.7) and falls back to the granular
+ * messages.cost_usd sum for any day not yet reconciled — notably the current
+ * (reference) day, which nightly leg-2 hasn't rolled up yet. Without this the
+ * alarm read only messages.cost_usd (which the reply path now populates); before
+ * that population it silently returned [].
  */
 export async function detectSpendAnomalies(
   options: DetectAnomaliesOptions = {},
 ): Promise<SpendAnomaly[]> {
   const { sql } = drizzleOperators();
   const multiplier = options.multiplier ?? SPEND_ANOMALY_MULTIPLIER;
-  const scope =
-    options.tenantIds && options.tenantIds.length > 0
-      ? sql`and m.tenant_id::text in (${sql.join(
-          options.tenantIds.map((id) => sql`${id}`),
-          sql`, `,
-        )})`
-      : sql``;
+  const ids =
+    options.tenantIds && options.tenantIds.length > 0 ? options.tenantIds : null;
+  const idList = ids ? sql.join(ids.map((id) => sql`${id}`), sql`, `) : null;
+  const msgScope = idList ? sql`and m.tenant_id::text in (${idList})` : sql``;
+  const tdScope = idList ? sql`and td.tenant_id::text in (${idList})` : sql``;
   // The reference ("spike") day, as a UTC date. Trailing window is the 30 days
   // before it. Day buckets are UTC calendar days.
   const refDay = options.day ? sql`${options.day}::date` : sql`(now() at time zone 'UTC')::date`;
 
   const res = await dangerouslyCrossTenantDb().execute(sql`
-    with daily as (
+    with msg_daily as (
       select m.tenant_id,
              (m.created_at at time zone 'UTC')::date as day,
-             coalesce(sum(m.cost_usd), 0) as cost
+             sum(m.cost_usd) as cost
         from messages m
        where m.is_playground = false and m.cost_usd is not null
          and (m.created_at at time zone 'UTC')::date >  (${refDay}) - 31
          and (m.created_at at time zone 'UTC')::date <= (${refDay})
-         ${scope}
-       group by m.tenant_id, (m.created_at at time zone 'UTC')::date
+         ${msgScope}
+       group by 1, 2
+    ),
+    td_daily as (
+      select td.tenant_id, td.day, td.cost_usd as cost
+        from tenant_daily td
+       where td.day >  (${refDay}) - 31
+         and td.day <= (${refDay})
+         ${tdScope}
+    ),
+    daily as (
+      select coalesce(td.tenant_id, mm.tenant_id) as tenant_id,
+             coalesce(td.day, mm.day)             as day,
+             coalesce(td.cost, mm.cost, 0)        as cost
+        from msg_daily mm
+        full outer join td_daily td
+          on td.tenant_id = mm.tenant_id and td.day = mm.day
     ),
     agg as (
       select d.tenant_id,

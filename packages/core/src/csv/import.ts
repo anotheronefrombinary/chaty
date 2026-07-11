@@ -15,6 +15,7 @@ import { CoreError, isCoreError } from "../products/errors";
 import { drizzleOperators } from "../products/operators";
 import { MONEY_REGEX } from "../products/schemas";
 import { createProduct, updateProduct } from "../products/service";
+import { refreshTenantToolDescBestEffort } from "../products/tool-desc";
 
 export const MAX_IMPORT_ROWS = 5000;
 
@@ -243,17 +244,23 @@ async function importRow(
   };
 
   if (existing === undefined) {
-    await createProduct(tenantId, {
-      name,
-      ...(description !== "" ? { description } : {}),
-      ...(brand !== "" ? { brand } : {}),
-      ...(category !== "" ? { category } : {}),
-      ...(imageUrl !== "" ? { imageUrl } : {}),
-      ...(Object.keys(attributes).length > 0 ? { attributes } : {}),
-      source: "csv",
-      externalId,
-      variants: [variant],
-    });
+    await createProduct(
+      tenantId,
+      {
+        name,
+        ...(description !== "" ? { description } : {}),
+        ...(brand !== "" ? { brand } : {}),
+        ...(category !== "" ? { category } : {}),
+        ...(imageUrl !== "" ? { imageUrl } : {}),
+        ...(Object.keys(attributes).length > 0 ? { attributes } : {}),
+        source: "csv",
+        externalId,
+        variants: [variant],
+      },
+      // Bulk import: recompute the §4 TENANT_TOOL_DESC cache ONCE at the end of
+      // importProducts, not once per row.
+      { refreshToolDesc: false },
+    );
     return "created";
   }
 
@@ -272,7 +279,9 @@ async function importRow(
   }
   if (columns.attributes.length > 0) patch["attributes"] = attributes;
 
-  const updated = await updateProduct(tenantId, existing.id, patch);
+  const updated = await updateProduct(tenantId, existing.id, patch, {
+    refreshToolDesc: false,
+  });
   if (updated === null) {
     throw new CoreError(
       "conflict",
@@ -310,6 +319,11 @@ export async function importProducts(
     } catch (error) {
       errors.push({ line: i + 1, reason: reasonFromError(error) });
     }
+  }
+  // §4 sync-time cache: the per-row writes ran with refreshToolDesc=false, so
+  // recompute the TENANT_TOOL_DESC line ONCE for the whole import (not per row).
+  if (created > 0 || updated > 0) {
+    await refreshTenantToolDescBestEffort(tenantId);
   }
   return { created, updated, errors };
 }

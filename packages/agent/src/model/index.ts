@@ -125,7 +125,7 @@ export function internalModel(
 
 // ---- Re-exports (the model layer's public surface) ------------------------
 export type { ModelHandle, ModelProviderName, ResolveModelInput, AgentLanguageModel } from "./types";
-export { ModelConfigError, ModelKeyMissingError } from "./errors";
+export { ModelConfigError, ModelKeyMissingError, ModelTimeoutError } from "./errors";
 export {
   getModelEnvConfig,
   resolveModelId,

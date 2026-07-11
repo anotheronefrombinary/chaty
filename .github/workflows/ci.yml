@@ -121,3 +121,17 @@ jobs:
         run: pnpm --filter @chaty/agent exec tsx ../../evals/run-retrieval.ts
       - name: Hallucination trap suite (§16.8)
         run: pnpm --filter @chaty/agent exec tsx ../../evals/run-traps.ts
+
+      # Supply-chain vulnerability scan (§14.5 — final-audit "no CI vuln scan").
+      # Two steps: a full non-blocking report for visibility, then a GATE that
+      # fails CI only on HIGH+ advisories (actionable, prod-relevant). The two
+      # known MODERATE advisories are dev/build-time only and NOT prod-reachable
+      # (esbuild <=0.24.2 lives solely under drizzle-kit's deprecated
+      # @esbuild-kit ESM loader, used for migrations — never a running dev
+      # server; postcss <8.5.10 is bundled by Next and only processes our own
+      # authored CSS), so the gate stays green while surfacing any new HIGH+ dep
+      # vuln the moment it appears.
+      - name: Audit dependencies (full report, non-blocking)
+        run: pnpm audit || true
+      - name: Audit dependencies (gate — fail on high+)
+        run: pnpm audit --audit-level high

@@ -106,8 +106,10 @@ const policies = (
 describe("RLS coverage guard", () => {
   it("finds the schema (sanity floor)", () => {
     // Floors stop an empty/wrong database from vacuously passing the matrix.
-    // Post-punch-list: 33 public base tables, 24 carrying tenant_id (the §14.7
-    // final-audit fix added tenant_daily). Phase 4 was 32 / 23 (plan_events);
+    // Post-hardening: 35 public base tables, 26 carrying tenant_id — the two most
+    // recent tenant tables are §16.6's faq_drafts (flywheel auto-draft queue) and
+    // the observability grounding-trace store reply_traces. Post-punch-list was
+    // 34 / 25 (§14.7 tenant_daily + faq_drafts); phase 4 32 / 23 (plan_events);
     // phase 3 31 / 22 (channel_connections + catalog_connections); phase 2 29 / 20.
     expect(allPublicTables.length).toBeGreaterThanOrEqual(24);
     expect(tenantTables.length).toBeGreaterThanOrEqual(18);

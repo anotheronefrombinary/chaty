@@ -155,6 +155,25 @@ describe("Sync now (enqueue)", () => {
     ]);
   });
 
+  it("keys the manual job with a per-connection singletonKey so it coalesces (§11.2 anti-race)", async () => {
+    const { id } = await connectCatalog(tenantId, {
+      platform: "woocommerce",
+      storeUrl: "https://coalesce.example.com",
+      consumerKey: "ck_coalesce",
+      consumerSecret: "cs_coalesce",
+    });
+    const optionsSeen: Array<{ singletonKey?: string } | undefined> = [];
+    const send: SendSyncJob = async (_p, options) => {
+      optionsSeen.push(options);
+      return "job-singleton";
+    };
+    const res = await enqueueCatalogSync(tenantId, id, send);
+    expect(res).toMatchObject({ ok: true, jobId: "job-singleton" });
+    // The connection id IS the singletonKey → pg-boss dedupes a still-queued
+    // nightly/manual sync for the same connection instead of racing it.
+    expect(optionsSeen).toEqual([{ singletonKey: id }]);
+  });
+
   it("a foreign/missing connection is not_found and never enqueues", async () => {
     const { id } = await connectCatalog(tenantId, {
       platform: "shopify",

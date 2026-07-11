@@ -101,6 +101,15 @@ export interface FaqDraftStore {
     status: FaqDraftStatus,
     approvedDocumentId?: string | null,
   ): Promise<FaqDraft | null>;
+  /**
+   * Atomically transition a PENDING draft to APPROVED and return it, or null if
+   * it was not pending (already approved/dismissed, missing, or foreign). The
+   * single status-gated UPDATE makes the approve flow race-safe: on a concurrent
+   * double-click exactly one caller wins the claim (and goes on to create the
+   * one FAQ document); every loser gets null and creates nothing. The document
+   * link is set afterwards via `setStatus(id, "approved", documentId)`.
+   */
+  claimForApproval(tenantId: string, id: string): Promise<FaqDraft | null>;
 }
 
 // ---------------------------------------------------------------------------
@@ -362,6 +371,30 @@ export const dbFaqDraftStore: FaqDraftStore = {
                  approved_document_id = ${approvedDocumentId},
                  updated_at = now()
            where tenant_id = ${tenantId} and id = ${id}
+          returning id, question, question_display, examples, ask_count,
+                    last_conversation_id, last_asked_at, status,
+                    approved_document_id, created_at, updated_at`);
+        const row = res.rows[0];
+        return row ? mapDraftRow(row) : null;
+      });
+    } catch (err) {
+      if (isUndefinedTable(err)) return null;
+      throw err;
+    }
+  },
+
+  async claimForApproval(tenantId, id) {
+    const { sql } = drizzleOperators();
+    try {
+      return await withTenant(tenantId, async (tx) => {
+        // Status-gated UPDATE ... WHERE status='pending' RETURNING: the row is
+        // flipped to approved atomically, so two concurrent approves can never
+        // both proceed — the second sees no pending row and gets null.
+        const res = await tx.execute<FaqDraftRow>(sql`
+          update faq_drafts
+             set status = 'approved',
+                 updated_at = now()
+           where tenant_id = ${tenantId} and id = ${id} and status = 'pending'
           returning id, question, question_display, examples, ask_count,
                     last_conversation_id, last_asked_at, status,
                     approved_document_id, created_at, updated_at`);

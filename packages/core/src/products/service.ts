@@ -25,6 +25,7 @@ import {
 } from "@chaty/db";
 import { z } from "zod";
 import { syncProductPointerBestEffort } from "../ingest/pointer";
+import { refreshTenantToolDescBestEffort } from "./tool-desc";
 import { CoreError, translateDbError } from "./errors";
 import {
   canonicalOptionSignature,
@@ -240,15 +241,30 @@ async function fetchProductWithVariants(
 }
 
 /**
+ * Options common to the product write paths.
+ */
+export interface ProductWriteOptions {
+  /**
+   * Recompute + persist the TENANT_TOOL_DESC cache (tenants.settings.tool_desc,
+   * SPEC §4) after this write. Default true for single admin/API writes. BULK
+   * callers (catalog sync, CSV import) pass false and call refreshTenantToolDesc
+   * ONCE at the end of the batch, so an n-product run does one facet scan, not n.
+   */
+  refreshToolDesc?: boolean;
+}
+
+/**
  * Create a product with its variants in one transaction. Input is validated
  * against createProductInputSchema (pass raw/unknown data safely).
  *
  * After the transaction commits, the SPEC §7.1 product pointer chunk is
- * synced (direct best-effort call — see ingest/pointer.ts for the choice).
+ * synced (direct best-effort call — see ingest/pointer.ts for the choice) and,
+ * unless the caller opts out, the §4 TENANT_TOOL_DESC cache is refreshed.
  */
 export async function createProduct(
   tenantId: string,
   rawInput: unknown,
+  opts: ProductWriteOptions = {},
 ): Promise<ProductWithVariants> {
   const input = createProductInputSchema.parse(rawInput);
   const created = await withTenant(tenantId, async (tx) => {
@@ -320,6 +336,8 @@ export async function createProduct(
   // (a different connection would not see the uncommitted product) and calls
   // the embedding API, which must never run under an open transaction.
   await syncProductPointerBestEffort(tenantId, [created.id]);
+  // §4 sync-time cache: a new product may add attribute/option/category facets.
+  if (opts.refreshToolDesc !== false) await refreshTenantToolDescBestEffort(tenantId);
   return created;
 }
 
@@ -472,6 +490,7 @@ export async function updateProduct(
   tenantId: string,
   productId: string,
   rawPatch: unknown,
+  opts: ProductWriteOptions = {},
 ): Promise<ProductWithVariants | null> {
   if (!isUuid(productId)) return null;
   const patch = updateProductInputSchema.parse(rawPatch);
@@ -526,6 +545,9 @@ export async function updateProduct(
   // when active flips off. Post-commit + best-effort — see createProduct.
   if (updated !== null) {
     await syncProductPointerBestEffort(tenantId, [productId]);
+    // §4 sync-time cache: an edit may add/remove attribute/option/category facets
+    // or flip active — any of which can change the TENANT_TOOL_DESC line.
+    if (opts.refreshToolDesc !== false) await refreshTenantToolDescBestEffort(tenantId);
   }
   return updated;
 }
@@ -538,6 +560,7 @@ export async function updateProduct(
 export async function deactivateProduct(
   tenantId: string,
   productId: string,
+  opts: ProductWriteOptions = {},
 ): Promise<ProductWithVariants | null> {
   if (!isUuid(productId)) return null;
   const deactivated = await withTenant(tenantId, async (tx) => {
@@ -555,6 +578,8 @@ export async function deactivateProduct(
   // surfacing forever". Post-commit + best-effort — see createProduct.
   if (deactivated !== null) {
     await syncProductPointerBestEffort(tenantId, [productId]);
+    // §4 sync-time cache: dropping a product can remove its facets from the line.
+    if (opts.refreshToolDesc !== false) await refreshTenantToolDescBestEffort(tenantId);
   }
   return deactivated;
 }

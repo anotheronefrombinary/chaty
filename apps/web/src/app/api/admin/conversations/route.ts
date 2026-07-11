@@ -169,16 +169,24 @@ export async function GET(request: NextRequest): Promise<Response> {
           0,
       );
 
+      // ORDER BY the denormalized c.last_message_at (conversations_tenant_last_msg_idx
+      // = (tenant_id, last_message_at DESC NULLS LAST)) — NOT the lateral last-message
+      // timestamp. The base-table index gives the planner the page order up front, so
+      // the three per-row laterals (last message, message count, handoff count) are
+      // evaluated only for the LIMIT window instead of for every tenant conversation
+      // (the O(all conversations) sort-over-laterals the audit flagged). The displayed
+      // last_at reads the same cursor so ordering and shown timestamp never disagree;
+      // message-less conversations sink to the bottom (NULLS LAST).
       const rowsRes = await tx.execute(sql`
         select
           c.id, c.status, c.channel, c.created_at,
           e.name as customer_name, e.email as customer_email, e.anon_id as customer_anon,
-          lm.content as last_content, lm.role as last_role, lm.created_at as last_at,
+          lm.content as last_content, lm.role as last_role, c.last_message_at as last_at,
           mc.cnt as message_count,
           (hc.cnt > 0) as has_handoff
         ${fromClause}
         left join lateral (
-          select m.content, m.role, m.created_at
+          select m.content, m.role
           from messages m
           where m.conversation_id = c.id and m.tenant_id = ${tid}
           order by m.seq desc
@@ -193,7 +201,7 @@ export async function GET(request: NextRequest): Promise<Response> {
           where h.conversation_id = c.id and h.tenant_id = ${tid}
         ) hc on true
         ${whereClause}
-        order by coalesce(lm.created_at, c.created_at) desc
+        order by c.last_message_at desc nulls last
         limit ${params.pageSize} offset ${offset}`);
 
       return { rows: rowsRes.rows as unknown as ListRow[], total };

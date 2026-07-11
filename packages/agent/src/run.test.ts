@@ -7,7 +7,8 @@ import { randomUUID } from "node:crypto";
 import { tool } from "ai";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
-import { buildMessages, runAgent, type RunAgentInput } from "./run";
+import { buildMessages, modelRequestTimeoutMs, runAgent, withModelTimeout, type RunAgentInput } from "./run";
+import { ModelTimeoutError } from "./model/index";
 
 interface Counts {
   search_products: number;
@@ -176,5 +177,41 @@ describe("buildMessages (§14.3 multimodal assembly)", () => {
     const content = (msgs[0] as { content: Array<Record<string, unknown>> }).content;
     expect(content).toHaveLength(1);
     expect(content[0]!.type).toBe("file");
+  });
+});
+
+describe("model request timeout (a wedged LiteLLM fails fast, refunded)", () => {
+  it("resolves an in-budget call and clears the timer", async () => {
+    const out = await withModelTimeout(1_000, async () => "ok");
+    expect(out).toBe("ok");
+  });
+
+  it("aborts a hanging call and throws ModelTimeoutError", async () => {
+    // A faithful stand-in for the AI SDK model call: it rejects when its abort
+    // signal fires (exactly what streamText/generateText do on abort).
+    await expect(
+      withModelTimeout(
+        15,
+        (signal) =>
+          new Promise<never>((_resolve, reject) => {
+            signal.addEventListener("abort", () => reject(signal.reason));
+          }),
+      ),
+    ).rejects.toBeInstanceOf(ModelTimeoutError);
+  });
+
+  it("does not mask a non-timeout error as a timeout", async () => {
+    await expect(
+      withModelTimeout(1_000, async () => {
+        throw new Error("upstream 500");
+      }),
+    ).rejects.toThrow("upstream 500");
+  });
+
+  it("reads MODEL_REQUEST_TIMEOUT_MS with a 60s default and validation", () => {
+    expect(modelRequestTimeoutMs({})).toBe(60_000);
+    expect(modelRequestTimeoutMs({ MODEL_REQUEST_TIMEOUT_MS: "5000" })).toBe(5_000);
+    expect(modelRequestTimeoutMs({ MODEL_REQUEST_TIMEOUT_MS: "0" })).toBe(60_000);
+    expect(modelRequestTimeoutMs({ MODEL_REQUEST_TIMEOUT_MS: "nope" })).toBe(60_000);
   });
 });

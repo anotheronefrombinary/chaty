@@ -45,9 +45,6 @@ export async function PATCH(request: NextRequest, context: RouteContext): Promis
     const { id } = await context.params;
     const body = patchSchema.parse(await readJsonBody(request));
 
-    const draft = await dbFaqDraftStore.getDraft(tenant.id, id);
-    if (!draft) return faqDraftNotFound();
-
     if (body.action === "dismiss") {
       const updated = await dbFaqDraftStore.setStatus(tenant.id, id, "dismissed");
       if (!updated) return faqDraftNotFound();
@@ -55,17 +52,42 @@ export async function PATCH(request: NextRequest, context: RouteContext): Promis
       return NextResponse.json(res);
     }
 
-    // approve → the owner's answer becomes a real faq document, then the draft
-    // is marked approved and linked. createDocument opens its own withTenant and
-    // enqueues ingest (SPEC §7.1).
-    const title = (body.title ?? draft.questionDisplay).slice(0, 300);
-    const doc = await createDocument(tenant.id, {
-      type: "faq",
-      title,
-      content: body.answer,
-    });
+    // approve → CLAIM the draft atomically FIRST (status-gated pending→approved).
+    // A double-click / retry can only ever create ONE faq document because only
+    // the caller that wins this atomic claim proceeds to createDocument; a loser
+    // (draft already approved/dismissed, or gone) short-circuits below with no
+    // new document.
+    const claimed = await dbFaqDraftStore.claimForApproval(tenant.id, id);
+    if (!claimed) {
+      // Not pending. Either it was already actioned (return its current state,
+      // idempotently, with the existing linked document if any) or it is
+      // missing/foreign → uniform 404.
+      const current = await dbFaqDraftStore.getDraft(tenant.id, id);
+      if (!current) return faqDraftNotFound();
+      const res: FaqDraftActionResponse = current.approvedDocumentId
+        ? { draft: current, document: { id: current.approvedDocumentId } }
+        : { draft: current };
+      return NextResponse.json(res);
+    }
+
+    // The owner's answer becomes a real faq document, then the (already-claimed)
+    // draft is linked to it. createDocument opens its own withTenant and enqueues
+    // ingest (SPEC §7.1). If it throws, release the claim back to pending so the
+    // owner can retry — no document was created.
+    const title = (body.title ?? claimed.questionDisplay).slice(0, 300);
+    let doc: { id: string };
+    try {
+      doc = await createDocument(tenant.id, {
+        type: "faq",
+        title,
+        content: body.answer,
+      });
+    } catch (err) {
+      await dbFaqDraftStore.setStatus(tenant.id, id, "pending").catch(() => {});
+      throw err;
+    }
     const updated =
-      (await dbFaqDraftStore.setStatus(tenant.id, id, "approved", doc.id)) ?? draft;
+      (await dbFaqDraftStore.setStatus(tenant.id, id, "approved", doc.id)) ?? claimed;
     const res: FaqDraftActionResponse = { draft: updated, document: { id: doc.id } };
     return NextResponse.json(res, { status: 201 });
   });

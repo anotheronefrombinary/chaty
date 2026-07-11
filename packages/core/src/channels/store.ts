@@ -16,6 +16,7 @@ import {
   type TenantTx,
 } from "@chaty/db";
 import { drizzleOperators } from "../products/operators";
+import { bumpConversationLastMessage } from "../conversations/last-message";
 import type { ChannelPendingOrder, ChannelPlatform, HistoryMessage, NormalizedInbound } from "./types";
 
 /** The stable per-channel end_user identity (unique on end_users(tenant_id, anon_id)). */
@@ -100,6 +101,7 @@ export async function saveChannelUserMessage(
       .insert(messages)
       .values({ tenantId, conversationId, role: "user", content })
       .returning({ seq: messages.seq });
+    await bumpConversationLastMessage(tx, tenantId, conversationId);
     return Number(row?.seq ?? 0);
   });
 }
@@ -143,6 +145,7 @@ export async function saveChannelAssistantMessage(
       ...(input.inputTokens !== undefined ? { inputTokens: input.inputTokens } : {}),
       ...(input.outputTokens !== undefined ? { outputTokens: input.outputTokens } : {}),
     });
+    await bumpConversationLastMessage(tx, tenantId, conversationId);
   });
 }
 

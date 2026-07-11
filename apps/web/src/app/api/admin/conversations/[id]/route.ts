@@ -33,6 +33,20 @@ export interface TranscriptToolCall {
   result?: unknown;
 }
 
+/**
+ * The §14.7 grounding trace for one assistant reply, surfaced so an operator can
+ * debug a wrong answer ("the AI gave a wrong price last Tuesday") — what §7.2
+ * retrieved, what the tools returned, whether the §16.4 guards fired, and which
+ * model produced it. Present only on non-playground assistant turns that were
+ * traced; null/absent otherwise.
+ */
+export interface ReplyTrace {
+  retrievedChunks: Array<{ content: string; title: string | null; url: string | null; score: number }>;
+  toolResults: Array<{ toolName: string; output: unknown }>;
+  guard: { violated: boolean; regenerated: boolean; violations: Array<{ violation: string; detail: string }> } | null;
+  model: Record<string, unknown>;
+}
+
 export interface TranscriptMessage {
   id: string;
   role: string;
@@ -40,6 +54,8 @@ export interface TranscriptMessage {
   toolCalls: TranscriptToolCall[];
   createdAt: string | null;
   seq: number | null;
+  /** §14.7 grounding trace (assistant turns only) — null when none was persisted. */
+  trace: ReplyTrace | null;
 }
 
 export interface ConversationDetailResponse {
@@ -107,6 +123,35 @@ function normalizeToolCalls(raw: unknown): TranscriptToolCall[] {
     out.push(call);
   });
   return out;
+}
+
+/**
+ * Shape a persisted reply_traces row (jsonb columns come back as `unknown`) into
+ * the response ReplyTrace, defensively. A malformed blob degrades to empty arrays
+ * / null rather than failing the whole transcript read.
+ */
+function normalizeTrace(row: {
+  retrievedChunks: unknown;
+  toolResults: unknown;
+  guard: unknown;
+  model: unknown;
+}): ReplyTrace {
+  return {
+    retrievedChunks: Array.isArray(row.retrievedChunks)
+      ? (row.retrievedChunks as ReplyTrace["retrievedChunks"])
+      : [],
+    toolResults: Array.isArray(row.toolResults)
+      ? (row.toolResults as ReplyTrace["toolResults"])
+      : [],
+    guard:
+      row.guard && typeof row.guard === "object" && !Array.isArray(row.guard)
+        ? (row.guard as ReplyTrace["guard"])
+        : null,
+    model:
+      row.model && typeof row.model === "object" && !Array.isArray(row.model)
+        ? (row.model as Record<string, unknown>)
+        : {},
+  };
 }
 
 export async function GET(
@@ -178,10 +223,35 @@ export async function GET(
         orderBy: (m, { asc }) => [asc(m.seq)],
       });
 
-      return { conversation, customer: customer ?? null, handoffRows, messageRows };
+      // §14.7: load the grounding trace for each assistant reply in this thread.
+      // reply_traces is keyed by message_id (+ tenant_id, RLS-scoped), so fetch
+      // the traces for exactly this thread's assistant messages in one query.
+      const assistantIds = messageRows
+        .filter((m) => m.role === "assistant")
+        .map((m) => m.id);
+      const traceRows =
+        assistantIds.length > 0
+          ? await tx.query.replyTraces.findMany({
+              columns: {
+                messageId: true,
+                retrievedChunks: true,
+                toolResults: true,
+                guard: true,
+                model: true,
+              },
+              where: (r, { and, eq, inArray }) =>
+                and(eq(r.tenantId, tid), inArray(r.messageId, assistantIds)),
+            })
+          : [];
+
+      return { conversation, customer: customer ?? null, handoffRows, messageRows, traceRows };
     });
 
     if (!detail) return conversationNotFound();
+
+    const tracesByMessage = new Map<string, ReplyTrace>(
+      detail.traceRows.map((t) => [t.messageId, normalizeTrace(t)]),
+    );
 
     const body: ConversationDetailResponse = {
       conversation: {
@@ -214,6 +284,7 @@ export async function GET(
         toolCalls: normalizeToolCalls(m.toolCalls),
         createdAt: toIso(m.createdAt),
         seq: m.seq ?? null,
+        trace: tracesByMessage.get(m.id) ?? null,
       })),
     };
     return NextResponse.json(body);

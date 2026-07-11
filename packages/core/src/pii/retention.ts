@@ -16,7 +16,10 @@
  *   3. SWEEPS end_users that have no remaining conversations (§14.6 "additionally
  *      deletes end_users rows with no remaining conversations"), guarded by the
  *      same age window so a just-created, pre-first-message profile is never
- *      reaped mid-session.
+ *      reaped mid-session;
+ *   4. DELETES §16.6 flywheel FAQ drafts whose last occurrence aged out of the
+ *      window — the flywheel copies verbatim customer question text into
+ *      faq_drafts, so a stale draft echoes messages this sweep is deleting.
  *
  * IDEMPOTENT: everything keys on a `created_at < cutoff` predicate (plus, for the
  * order scrub, an "is-not-already-null" guard), so a second run in the same
@@ -68,6 +71,8 @@ export interface TenantRetentionResult {
   conversationsDeleted: number;
   /** Orphan end_users (no remaining conversations, older than the window) removed. */
   endUsersDeleted: number;
+  /** §16.6 flywheel FAQ drafts whose last occurrence aged out of the window. */
+  faqDraftsDeleted: number;
 }
 
 /**
@@ -129,12 +134,26 @@ export async function sweepTenantRetention(
            select 1 from conversations c where c.end_user_id = e.id
          )`);
 
+    // 4. Delete §16.6 flywheel FAQ drafts whose evidentiary basis has aged out.
+    //    The flywheel copies VERBATIM customer question text into faq_drafts
+    //    (question / question_display / examples), so a draft whose most recent
+    //    occurrence predates the window echoes messages this same sweep is
+    //    hard-deleting — it must go too, or the PII survives the retention
+    //    promise. Gate on the last occurrence (last_asked_at), falling back to
+    //    created_at when a draft has no recorded ask time. IDEMPOTENT: a repeat
+    //    run in the same window re-selects zero rows.
+    const faqDrafts = await tx.execute(sql`
+      delete from faq_drafts
+       where tenant_id = ${tenantId}
+         and coalesce(last_asked_at, created_at) < ${cutoff}::timestamptz`);
+
     return {
       tenantId,
       retentionDays: days,
       ordersScrubbed: scrub.rowCount ?? 0,
       conversationsDeleted: conversations.rowCount ?? 0,
       endUsersDeleted: endUsers.rowCount ?? 0,
+      faqDraftsDeleted: faqDrafts.rowCount ?? 0,
     };
   });
 }
@@ -145,6 +164,7 @@ export interface RetentionSweepResult {
   ordersScrubbed: number;
   conversationsDeleted: number;
   endUsersDeleted: number;
+  faqDraftsDeleted: number;
   durationMs: number;
 }
 
@@ -175,12 +195,14 @@ export async function runRetentionSweep(
   let ordersScrubbed = 0;
   let conversationsDeleted = 0;
   let endUsersDeleted = 0;
+  let faqDraftsDeleted = 0;
   for (const row of rows) {
     const days = resolveRetentionDays(row.settings);
     const result = await sweepTenantRetention(row.id, days, now);
     ordersScrubbed += result.ordersScrubbed;
     conversationsDeleted += result.conversationsDeleted;
     endUsersDeleted += result.endUsersDeleted;
+    faqDraftsDeleted += result.faqDraftsDeleted;
   }
 
   return {
@@ -188,6 +210,7 @@ export async function runRetentionSweep(
     ordersScrubbed,
     conversationsDeleted,
     endUsersDeleted,
+    faqDraftsDeleted,
     durationMs: Math.round(performance.now() - startedAt),
   };
 }

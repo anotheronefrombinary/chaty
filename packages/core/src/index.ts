@@ -4,6 +4,11 @@
  */
 export * from "./products/index";
 export * from "./csv/index";
+// Conversation-level helpers (SPEC §11.4/§14.7): the conversations.last_message_at
+// denormalized activity cursor maintained by every message-save path so the inbox
+// list + idle-analysis sweep stay index-driven. Rides the root barrel (exports
+// map frozen — same pattern as ./facts, ./notify).
+export * from "./conversations/index";
 // Documents (week 2 — SPEC §7.1/§15.2). No "./documents" subpath exists in
 // package.json exports (frozen), so the root barrel is the import path.
 export * from "./documents/index";

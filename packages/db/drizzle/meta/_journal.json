@@ -78,6 +78,20 @@
       "when": 1783750996298,
       "tag": "0010_greedy_union_jack",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1783754687374,
+      "tag": "0011_nappy_legion",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1783765808611,
+      "tag": "0012_pretty_swordsman",
+      "breakpoints": true
     }
   ]
 }

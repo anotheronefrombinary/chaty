@@ -93,14 +93,23 @@ export async function searchKnowledge(
   const qvec = toVec(qvecRaw);
 
   const result = await withTenant(tenantId, (tx) =>
-    // SPEC §7.2 SQL verbatim, three deliberate additions:
+    // SPEC §7.2 SQL, deliberate additions:
     //  - `${qvec}::vector` casts (toVec contract; removes operator-inference doubt),
     //  - best_sim/best_trank scalar subqueries: the stage-3 gate must read the
     //    TRUE arm maxima over the 20-row CTEs — with LIMIT 8 the #1 vec row can
     //    (rarely) be fused out of the returned page, and reading maxima off the
     //    returned rows would then under-gate,
-    //  - c.tenant_id belt-and-suspenders in the outer select (iron rule 4; the
-    //    CTEs already carry theirs, RLS enforces all three).
+    //  - c.tenant_id belt-and-suspenders on the id join (iron rule 4; the CTEs
+    //    already carry theirs, RLS enforces all three).
+    //
+    // FUSE-THEN-JOIN (audit perf fix): the two arms are FULL-OUTER-JOINed on id
+    // into `fused` (≤40 candidate ids), then chunks/documents are joined BY ID.
+    // The final projection therefore touches only those ≤40 rows via PK lookups
+    // instead of driving `from chunks c where c.tenant_id = $` (a scan of the
+    // tenant's ENTIRE chunk set on every factual turn). Result set + fused score +
+    // ordering are identical to the prior left-join-onto-chunks form: `fused` is
+    // exactly the union of the two arms' ids, each id once, with the same
+    // per-chunk RRF score.
     tx.execute(sql`
       with vec as (
         select id, 1 - (embedding <=> ${qvec}::vector) as sim,
@@ -117,19 +126,25 @@ export async function searchKnowledge(
         where tenant_id = ${tenantId} and search @@ plainto_tsquery('simple', ${q})
         order by ts_rank(search, plainto_tsquery('simple', ${q})) desc
         limit 20
+      ),
+      fused as (
+        select coalesce(vec.id, fts.id) as id,
+               vec.sim   as sim,
+               vec.rnk   as vrnk,
+               fts.trank as trank,
+               fts.rnk   as frnk
+        from vec
+        full outer join fts on fts.id = vec.id
       )
       select c.id, c.content, c.metadata,
              c.document_id, d.title, d.source_url as url,
-             vec.sim, fts.trank,
-             coalesce(1.0/(60+vec.rnk),0) + coalesce(1.0/(60+fts.rnk),0) as score,
+             f.sim, f.trank,
+             coalesce(1.0/(60+f.vrnk),0) + coalesce(1.0/(60+f.frnk),0) as score,
              (select max(sim) from vec) as best_sim,
              (select max(trank) from fts) as best_trank
-      from chunks c
+      from fused f
+      join chunks c on c.id = f.id and c.tenant_id = ${tenantId}
       left join documents d on d.id = c.document_id
-      left join vec on vec.id = c.id
-      left join fts on fts.id = c.id
-      where c.tenant_id = ${tenantId}
-        and (vec.id is not null or fts.id is not null)
       order by score desc
       limit ${config.maxChunks}
     `),

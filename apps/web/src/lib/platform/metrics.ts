@@ -2,11 +2,12 @@
  * Platform owner analytics (SPEC §14.7 + §15.4): per-tenant usage, margin,
  * churn flag, and the anomaly feed.
  *
- * Data sources (reuse what already exists — the brief): messages.cost_usd (the
- * real, nightly-reconciled per-reply cost, §5.6/§14.7) and credit_ledger (credit
- * revenue). LiteLLM spend logs are the reconciliation source for cost_usd
- * upstream; here we read the reconciled column, so no live LiteLLM coupling is
- * needed for the console to work.
+ * Data sources (reuse what already exists — the brief): reply cost and
+ * credit_ledger (credit revenue). Reply cost PREFERS the reconciled daily rollup
+ * tenant_daily.cost_usd (leg-2 true per-tenant LiteLLM spend, §5.6/§14.7) and
+ * falls back per-day to the granular messages.cost_usd (the reply-path estimate)
+ * for any not-yet-reconciled day (notably today). No live LiteLLM coupling is
+ * needed for the console — reconcile.ts materializes tenant_daily nightly.
  *
  * ROLE: the tenant LIST and the anomaly feed are genuinely cross-tenant
  * aggregates — exactly the "platform analytics" use dangerouslyCrossTenantDb()
@@ -161,8 +162,8 @@ function metricsQuery(tenantId?: string) {
       t.id, t.name, t.slug, t.settings, t.plan, t.credit_balance, t.agent_paused,
       coalesce(msg.replies_30d, 0)  as replies_30d,
       coalesce(msg.replies_14d, 0)  as replies_14d,
-      coalesce(msg.cost_30d, 0)     as cost_30d,
-      coalesce(life.cost_life, 0)   as cost_life,
+      coalesce(cost.cost_30d, 0)    as cost_30d,
+      coalesce(cost.cost_life, 0)   as cost_life,
       coalesce(led.purchased, 0)    as purchased,
       coalesce(led.used, 0)         as used,
       slope.slope_14d               as slope_14d
@@ -170,16 +171,39 @@ function metricsQuery(tenantId?: string) {
     left join lateral (
       select
         count(*) filter (where m.created_at >= now() - interval '30 days') as replies_30d,
-        count(*) filter (where m.created_at >= now() - interval '14 days') as replies_14d,
-        coalesce(sum(m.cost_usd) filter (where m.created_at >= now() - interval '30 days'), 0) as cost_30d
+        count(*) filter (where m.created_at >= now() - interval '14 days') as replies_14d
       from messages m
       where m.tenant_id = t.id and m.role = 'assistant' and m.is_playground = false
     ) msg on true
+    -- True reply cost (§14.7 margin): per UTC day PREFER the reconciled
+    -- tenant_daily.cost_usd (leg-2 LiteLLM spend), fall back to the granular
+    -- messages.cost_usd sum for any not-yet-reconciled day (e.g. today). A full
+    -- outer join yields one row per day from either source; coalesce prefers the
+    -- reconciled figure. cost_life = all days; cost_30d = last 30 UTC days.
     left join lateral (
-      select coalesce(sum(m.cost_usd), 0) as cost_life
-      from messages m
-      where m.tenant_id = t.id and m.role = 'assistant' and m.is_playground = false
-    ) life on true
+      select
+        coalesce(sum(pd.cost) filter (
+          where pd.day > (now() at time zone 'UTC')::date - 30
+        ), 0) as cost_30d,
+        coalesce(sum(pd.cost), 0) as cost_life
+      from (
+        select
+          coalesce(tdd.day, mm.day)          as day,
+          coalesce(tdd.cost_usd, mm.cost)    as cost
+        from (
+          select (m.created_at at time zone 'UTC')::date as day, sum(m.cost_usd) as cost
+          from messages m
+          where m.tenant_id = t.id and m.role = 'assistant'
+            and m.is_playground = false and m.cost_usd is not null
+          group by 1
+        ) mm
+        full outer join (
+          select td.day, td.cost_usd
+          from tenant_daily td
+          where td.tenant_id = t.id
+        ) tdd on tdd.day = mm.day
+      ) pd
+    ) cost on true
     left join lateral (
       select
         coalesce(sum(cl.delta) filter (where cl.reason = 'purchase' and cl.delta > 0), 0) as purchased,
@@ -251,27 +275,46 @@ type AnomalySqlRow = {
  * Tenants whose most-recent-day cost exceeds ANOMALY_MULTIPLIER × their
  * trailing-30-day mean daily cost (§14.7 — "catch abuse or a runaway loop before
  * the LiteLLM budget cap does"). Cross-tenant → ops pool.
+ *
+ * Per (tenant, UTC day) the cost PREFERS the reconciled tenant_daily.cost_usd
+ * (leg-2 true LiteLLM spend) and falls back to the granular messages.cost_usd sum
+ * for any not-yet-reconciled day (notably today). Day buckets are UTC calendar
+ * days to line up with tenant_daily.day.
  */
 export async function listAnomalies(): Promise<AnomalyRow[]> {
   const { sql } = drizzleOperators();
   const res = await dangerouslyCrossTenantDb().execute<AnomalySqlRow>(sql`
-    with daily as (
+    with msg_daily as (
       select
         m.tenant_id,
-        date_trunc('day', m.created_at) as day,
-        coalesce(sum(m.cost_usd), 0) as cost
+        (m.created_at at time zone 'UTC')::date as day,
+        sum(m.cost_usd) as cost
       from messages m
       where m.is_playground = false and m.cost_usd is not null
-        and m.created_at >= now() - interval '31 days'
-      group by m.tenant_id, date_trunc('day', m.created_at)
+        and (m.created_at at time zone 'UTC')::date > (now() at time zone 'UTC')::date - 31
+      group by 1, 2
+    ),
+    td_daily as (
+      select td.tenant_id, td.day, td.cost_usd as cost
+      from tenant_daily td
+      where td.day > (now() at time zone 'UTC')::date - 31
+    ),
+    daily as (
+      select
+        coalesce(td.tenant_id, mm.tenant_id) as tenant_id,
+        coalesce(td.day, mm.day)             as day,
+        coalesce(td.cost, mm.cost, 0)        as cost
+      from msg_daily mm
+      full outer join td_daily td
+        on td.tenant_id = mm.tenant_id and td.day = mm.day
     ),
     agg as (
       select
         d.tenant_id,
-        coalesce(sum(d.cost) filter (where d.day >= date_trunc('day', now())), 0) as today_cost,
+        coalesce(sum(d.cost) filter (where d.day = (now() at time zone 'UTC')::date), 0) as today_cost,
         avg(d.cost) filter (
-          where d.day <  date_trunc('day', now())
-            and d.day >= date_trunc('day', now()) - interval '30 days'
+          where d.day <  (now() at time zone 'UTC')::date
+            and d.day >= (now() at time zone 'UTC')::date - 30
         ) as mean_prev
       from daily d
       group by d.tenant_id

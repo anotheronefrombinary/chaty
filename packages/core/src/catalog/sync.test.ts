@@ -17,7 +17,32 @@ import { drizzleOperators } from "../products/operators";
 import { CatalogAdapterRegistry } from "./registry";
 import { MockCatalogAdapter } from "./mock-adapter";
 import { syncCatalog } from "./sync";
-import type { NormalizedProduct } from "./types";
+import type { CatalogAdapter, CatalogPlatform, NormalizedProduct } from "./types";
+
+/**
+ * An adapter whose fetchProducts blocks until `parties` syncs have all reached
+ * it, then releases them together — so two concurrent syncCatalog runs enter the
+ * upsert loop at the same time and genuinely race the findExisting→createProduct
+ * step (the §11.2 TOCTOU under test), rather than serializing by luck.
+ */
+class BarrierAdapter implements CatalogAdapter {
+  readonly platform: CatalogPlatform = "woocommerce";
+  private arrived = 0;
+  private readonly waiters: Array<() => void> = [];
+  constructor(
+    private readonly products: NormalizedProduct[],
+    private readonly parties: number,
+  ) {}
+  async fetchProducts(): Promise<NormalizedProduct[]> {
+    this.arrived += 1;
+    if (this.arrived >= this.parties) {
+      for (const release of this.waiters.splice(0)) release();
+    } else {
+      await new Promise<void>((resolve) => this.waiters.push(resolve));
+    }
+    return this.products;
+  }
+}
 
 const db = getAppDb();
 const createdTenantIds: string[] = [];
@@ -187,6 +212,39 @@ describe("syncCatalog — guards (never crash, never mass-delete)", () => {
     const tenantId = await makeTenant();
     const res = await syncCatalog(tenantId, randomUUID(), { registry: new CatalogAdapterRegistry() });
     expect(res.status).toBe("not_found");
+  });
+
+  it("concurrency-safe: two syncs racing the same connection both succeed (no spurious failed)", async () => {
+    // Regression (§11.2): a manual "Sync now" racing the nightly sync used to
+    // flip the loser to `failed` via a findExisting→createProduct TOCTOU (both
+    // find no row → both create → one hits the (tenant, source, external_id)
+    // unique index). The BarrierAdapter forces both into the loop together to
+    // provoke the race; the loser must re-resolve + UPDATE, never fail.
+    const tenantId = await makeTenant();
+    const connId = await makeConnection(tenantId);
+    const registry = new CatalogAdapterRegistry();
+    registry.register(new BarrierAdapter([simple("W-1", "Mug", "9.99")], 2));
+    const now = () => new Date("2026-07-10T10:00:00Z");
+
+    const [a, b] = await Promise.all([
+      syncCatalog(tenantId, connId, { registry, now }),
+      syncCatalog(tenantId, connId, { registry, now }),
+    ]);
+
+    expect(a.status).toBe("synced");
+    expect(b.status).toBe("synced");
+    // Between them: created exactly once, updated exactly once (the raced create
+    // became an update) — and no upsert error surfaced as a warning.
+    expect(a.created + b.created).toBe(1);
+    expect(a.updated + b.updated).toBe(1);
+    expect([...a.warnings, ...b.warnings]).toEqual([]);
+
+    // A single product row, active, and the connection did NOT go failed.
+    const rows = await listProducts(tenantId);
+    expect(rows.length).toBe(1);
+    expect(rows[0]!.externalId).toBe("W-1");
+    expect(rows[0]!.active).toBe(true);
+    expect((await connectionRow(tenantId, connId)).status).toBe("active");
   });
 
   it("wipeout guard: a large drop vs the prior run skips the sweep and marks failed", async () => {

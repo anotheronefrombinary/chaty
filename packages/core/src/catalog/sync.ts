@@ -40,6 +40,8 @@ import {
   deactivateProduct,
   updateProduct,
 } from "../products/service";
+import { refreshTenantToolDescBestEffort } from "../products/tool-desc";
+import { isCoreError } from "../products/errors";
 import { drizzleOperators } from "../products/operators";
 import { catalogAdapterRegistry, CatalogAdapterRegistry } from "./registry";
 import { resolveCatalogConnection } from "./resolve";
@@ -235,11 +237,42 @@ export async function syncCatalog(
       const existing = await findExisting(tenantId, platform, np.externalId);
       let productId: string;
       if (!existing) {
-        const p = await createProduct(tenantId, toCreateProductInput(np, platform));
-        productId = p.id;
+        let createdId: string;
+        try {
+          const p = await createProduct(tenantId, toCreateProductInput(np, platform), {
+            refreshToolDesc: false,
+          });
+          createdId = p.id;
+        } catch (err) {
+          // CONCURRENCY (§11.2): a manual "Sync now" racing the nightly job (or a
+          // pg-boss retry) can create the SAME (tenant, source, external_id)
+          // between our findExisting and this insert — a benign unique-violation,
+          // not a broken feed. Re-resolve and UPDATE the row the other run just
+          // created instead of counting an upsert error (which would flip the
+          // connection to a spurious `failed`). Any non-conflict error rethrows to
+          // the outer catch unchanged.
+          if (!(isCoreError(err) && err.code === "conflict")) throw err;
+          const raced = await findExisting(tenantId, platform, np.externalId);
+          if (!raced) throw err;
+          const p = await updateProduct(
+            tenantId,
+            raced.id,
+            toUpdateProductInput(np, raced.productType === "variable" ? "variable" : "simple"),
+            { refreshToolDesc: false },
+          );
+          if (!p) {
+            warnings.push(`product ${np.externalId}: vanished during raced update`);
+            upsertErrors++;
+            continue;
+          }
+          await stampSeen(tenantId, p.id, syncStartedAt);
+          updated++;
+          continue;
+        }
+        productId = createdId;
         created++;
       } else {
-        const p = await updateProduct(tenantId, existing.id, toUpdateProductInput(np, existing.productType === "variable" ? "variable" : "simple"));
+        const p = await updateProduct(tenantId, existing.id, toUpdateProductInput(np, existing.productType === "variable" ? "variable" : "simple"), { refreshToolDesc: false });
         if (!p) {
           // Row vanished (raced deletion) — treat as a non-fatal skip.
           warnings.push(`product ${np.externalId}: vanished during update`);
@@ -292,7 +325,7 @@ export async function syncCatalog(
   for (const id of candidates) {
     // Through the service: active=false + pointer chunk dropped (§7.1), never a
     // raw bulk UPDATE that would bypass the invariants.
-    const d = await deactivateProduct(tenantId, id);
+    const d = await deactivateProduct(tenantId, id, { refreshToolDesc: false });
     if (d) deactivated++;
   }
 
@@ -302,6 +335,14 @@ export async function syncCatalog(
     ...(storeCurrency ? { currency: storeCurrency } : {}),
   });
   log({ event: "sync_complete", connectionId, platform, fetched: fetched.length, created, updated, deactivated });
+
+  // §4 sync-time cache: the per-product writes above ran with refreshToolDesc=false
+  // so an n-product sync does not trigger n facet scans — recompute the
+  // TENANT_TOOL_DESC line ONCE, now that the whole catalog change has landed. Only
+  // when something actually changed the active set.
+  if (created > 0 || updated > 0 || deactivated > 0) {
+    await refreshTenantToolDescBestEffort(tenantId);
+  }
 
   return { status: "synced", fetched: fetched.length, created, updated, deactivated, warnings };
 }

@@ -13,9 +13,10 @@
  *   (anonId 20/h → challenge; IP 60/h; tenant 2000/day) → resolve/own conversation
  *   → ATOMIC credit reservation → runAgent → refund on model error.
  */
-import { runAgent, ModelKeyMissingError, type RunAgentInput, type AgentRun } from "@chaty/agent";
+import { runAgent, ModelKeyMissingError, ModelTimeoutError, type RunAgentInput, type AgentRun } from "@chaty/agent";
 import {
   crossedLowCreditThreshold,
+  estimateReplyCostUsd,
   renewAnonToken,
   signAnonToken,
   verifyAnonToken,
@@ -39,7 +40,10 @@ import {
   saveAssistantMessage,
   saveUserMessage,
   type PendingOrderRecord,
+  type ReplyTraceInput,
 } from "./conversation";
+import { captureServerException } from "../observability";
+import { createLogger, errorFields, LOG_SOURCE } from "../log";
 import { notifyConversation } from "../inbox";
 import { resolveOrderNotifier } from "../notify";
 import { clientIp, jsonWithOutcome, withOutcomeHeader } from "./http";
@@ -187,8 +191,55 @@ function numSetting(settings: Record<string, unknown>, key: string, fallback: nu
 }
 
 /** Structured ops-alert line (§5.4 / §14.7). Real routing to platform Telegram is a follow-up. */
+const opsLog = createLogger(LOG_SOURCE.ops);
 function alertOps(event: string, fields: Record<string, unknown>): void {
-  console.error(JSON.stringify({ level: "error", source: "chaty.ops", event, ...fields }));
+  opsLog.error(event, fields);
+}
+
+// §14.7 trace-size guards: a trace is a rarely-read debug blob, so cap it. The
+// retrieval + tool suites are already bounded, but chunk `content` can be long —
+// keep enough to recognise the passage without storing whole documents.
+const MAX_TRACE_CHUNKS = 24;
+const MAX_TRACE_CHUNK_CONTENT = 2000;
+const MAX_TRACE_TOOL_RESULTS = 24;
+
+/**
+ * Project the agent run's debug payload into the persisted grounding trace
+ * (§14.7). Faithful to run.debug — the retrieval, tool outputs, guard verdict,
+ * and model — but content-truncated so the write-once jsonb stays small. Widens
+ * `model` with rewrittenQuery / smalltalk / usage (jsonb, no migration).
+ */
+function buildReplyTrace(run: AgentRun): ReplyTraceInput {
+  const d = run.debug;
+  const retrievedChunks = d.retrievedChunks.slice(0, MAX_TRACE_CHUNKS).map((c) => ({
+    content:
+      typeof c.content === "string" && c.content.length > MAX_TRACE_CHUNK_CONTENT
+        ? `${c.content.slice(0, MAX_TRACE_CHUNK_CONTENT)}…`
+        : c.content,
+    title: c.title,
+    url: c.url,
+    score: c.score,
+  }));
+  const toolResults = d.toolResults
+    .slice(0, MAX_TRACE_TOOL_RESULTS)
+    .map((t) => ({ toolName: t.toolName, output: t.output }));
+  return {
+    retrievedChunks,
+    toolResults,
+    guard: d.guard ?? null,
+    model: {
+      provider: d.model.provider,
+      modelId: d.model.modelId,
+      rewrittenQuery: d.rewrittenQuery,
+      smalltalk: d.smalltalk,
+      usage: {
+        inputTokens: run.usage.inputTokens ?? null,
+        outputTokens: run.usage.outputTokens ?? null,
+        totalTokens: run.usage.totalTokens ?? null,
+      },
+      ...(d.memory ? { memory: d.memory } : {}),
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -340,8 +391,25 @@ export async function handleChat(req: Request, depsInput?: Partial<WidgetDeps>):
       alertOps("litellm_budget_exceeded", { tenantId: tenant.id, conversationId: convo.id });
     } else if (err instanceof ModelKeyMissingError) {
       alertOps("model_key_missing", { tenantId: tenant.id, modelId: err.modelId });
+    } else if (err instanceof ModelTimeoutError) {
+      // §5.4-adjacent: a wedged/unreachable LiteLLM aborted the call — an OPS
+      // event, not a zero-balance fallback. The credit is already refunded above;
+      // the customer sees the generic "try again".
+      alertOps("model_timeout", { tenantId: tenant.id, conversationId: convo.id, timeoutMs: err.timeoutMs });
     } else {
-      console.error("chat model error", { tenantId: tenant.id, conversationId: convo.id, err });
+      // An UNEXPECTED model/runtime failure mapped to a 5xx: log it structured
+      // and route it to Sentry (§14.5) — guardResponse never sees this catch, so
+      // without this the widget's own 5xx path was blind to error tracking.
+      opsLog.error("chat_model_error", {
+        tenantId: tenant.id,
+        conversationId: convo.id,
+        ...errorFields(err),
+      });
+      captureServerException(err, {
+        tenantId: tenant.id,
+        conversationId: convo.id,
+        tags: { source: "widget_chat" },
+      });
     }
     return jsonWithOutcome(
       { error: "temporarily_unavailable", message: GENERIC_UNAVAILABLE, conversationId: convo.id },
@@ -356,16 +424,35 @@ export async function handleChat(req: Request, depsInput?: Partial<WidgetDeps>):
   // source of truth, so a transcript-insert hiccup must not fail a vetted reply.
   try {
     const nextPending = extractPendingOrder(run);
+    // §5.4/§14.7: attribute this reply's estimated cost from its token usage ×
+    // the model's list price, written in the same tx as the transcript row. This
+    // is the granular per-reply source the anomaly alarm's live day and the p95
+    // read; leg-2 reconciles the daily rollup against true LiteLLM spend nightly.
+    const costUsd = estimateReplyCostUsd(run.debug.model.modelId, {
+      inputTokens: run.usage.inputTokens,
+      outputTokens: run.usage.outputTokens,
+    });
     await saveAssistantMessage(tenant.id, convo.id, {
       replyId,
       text: run.buffered.text,
       toolCalls: run.debug.toolCalls,
       inputTokens: run.usage.inputTokens,
       outputTokens: run.usage.outputTokens,
+      ...(costUsd !== null ? { costUsd } : {}),
       ...(nextPending ? { pendingOrder: nextPending } : {}),
+      // §14.7: persist the grounding trace in the same tx as the reply so an
+      // operator can later debug a wrong answer from the admin transcript.
+      trace: buildReplyTrace(run),
     });
   } catch (e) {
-    alertOps("assistant_persist_failed", { tenantId: tenant.id, replyId, error: String(e) });
+    alertOps("assistant_persist_failed", { tenantId: tenant.id, replyId, ...errorFields(e) });
+    // A dropped transcript/trace is a real (swallowed) bug, not an expected
+    // fallback — surface it to Sentry so it is not invisible (§14.5).
+    captureServerException(e, {
+      tenantId: tenant.id,
+      conversationId: convo.id,
+      tags: { source: "widget_persist" },
+    });
   }
 
   const streamRes = run.toUIMessageStreamResponse();

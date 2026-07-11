@@ -91,8 +91,9 @@ it("every discovered tenant_id table has a fixture (and no fixture is stale)", (
 });
 
 it("discovers a sane number of tenant-owned tables", () => {
-  // 24 post-punch-list (§14.7 tenant_daily); 20 at phase 2, 12 post-v1. This
-  // floor stops an empty/wrong database from vacuously passing the whole matrix.
+  // 26 post-hardening (§16.6 faq_drafts + the reply_traces grounding-trace
+  // store); 24 post-punch-list (§14.7 tenant_daily); 20 at phase 2, 12 post-v1.
+  // This floor stops an empty/wrong database from vacuously passing the matrix.
   expect(tenantTables.length).toBeGreaterThanOrEqual(18);
 });
 

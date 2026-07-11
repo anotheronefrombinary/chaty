@@ -42,6 +42,9 @@ import {
 } from "@chaty/core";
 import { getAppDb, webhookEvents } from "@chaty/db";
 import { makeChannelAgentRunner } from "./runner";
+// Relative value imports (vitest doesn't resolve "@/*" for runtime imports here).
+import { captureServerException } from "../../../../lib/observability";
+import { createLogger, errorFields, LOG_SOURCE } from "../../../../lib/log";
 
 export interface CustomerTelegramWebhookDeps {
   /** The Telegram adapter (default: the registry's, ensured-registered). */
@@ -84,9 +87,10 @@ async function defaultReleaseDedupe(eventId: string): Promise<void> {
     .where(and(eq(webhookEvents.provider, PROVIDER), eq(webhookEvents.eventId, eventId)));
 }
 
-/** Structured, secret-free ops line. */
+/** Structured, secret-free ops line (shared web logger). */
+const channelLog = createLogger(LOG_SOURCE.channelTelegram);
 function log(event: string, fields: Record<string, unknown>): void {
-  console.error(JSON.stringify({ level: "warn", source: "chaty.channel.telegram", event, ...fields }));
+  channelLog.warn(event, fields);
 }
 
 /**
@@ -170,7 +174,12 @@ export async function handleCustomerTelegramWebhook(
       // idempotency claim and answer 5xx so Telegram re-delivers and the reply
       // can be regenerated (the dispatcher's documented retry contract).
       if (eventId) await (deps.releaseDedupe ?? defaultReleaseDedupe)(eventId).catch(() => {});
-      log("processing_error", { connectionId, tenantId: tenant.id, error: err instanceof Error ? err.message : String(err) });
+      channelLog.error("processing_error", { connectionId, tenantId: tenant.id, ...errorFields(err) });
+      // A genuine transient failure surfaced as a 5xx — route it to Sentry (§14.5).
+      captureServerException(err, {
+        tenantId: tenant.id,
+        tags: { source: "telegram_webhook", connection_id: connectionId },
+      });
       return { status: 500, body: { error: "processing_error" } };
     }
 

@@ -37,7 +37,78 @@ interface Handle {
 
 const handles = new Map<string, Handle>();
 
-function getHandle(envVar: "DATABASE_URL" | "DATABASE_URL_ADMIN" | "DATABASE_URL_OPS"): Handle {
+type DbEnvVar = "DATABASE_URL" | "DATABASE_URL_ADMIN" | "DATABASE_URL_OPS";
+
+/**
+ * Resolved connection-pool tuning for one role's pool. All fields are
+ * env-driven with production-safe defaults so the web + worker tiers can be
+ * sized against Postgres `max_connections` per deployment without a code change.
+ */
+export interface PoolTuning {
+  /** Max clients this pool holds (pg default 10). Sum across every process ≤ Postgres max_connections. */
+  max: number;
+  /** Fail-fast on acquisition: reject after this long waiting for a connection (0 = wait forever). */
+  connectionTimeoutMillis: number;
+  /** Reap idle clients after this long so a burst does not pin connections. */
+  idleTimeoutMillis: number;
+  /**
+   * Per-session `statement_timeout` (ms) applied to EVERY connection in the
+   * pool, so a single runaway query is killed by Postgres instead of hanging a
+   * web worker forever. undefined = no cap (migrations/cross-tenant sweeps are
+   * legitimately long, so only the RLS-bound app pool is capped by default).
+   */
+  statementTimeoutMs: number | undefined;
+}
+
+/** Parse a strictly-positive integer env value; fall back on absent/blank/invalid. */
+function envPosInt(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 1 ? n : fallback;
+}
+
+/** Parse a non-negative integer env value (0 allowed = "disabled"); fall back on absent/blank/invalid. */
+function envNonNegInt(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 0 ? n : fallback;
+}
+
+const POOL_DEFAULTS = {
+  max: 10,
+  connectionTimeoutMillis: 10_000,
+  idleTimeoutMillis: 10_000,
+  /** app pool only; set DB_STATEMENT_TIMEOUT_MS=0 to disable. */
+  statementTimeoutMs: 30_000,
+} as const;
+
+/**
+ * Resolve pool tuning for a role from `env`. Exported so the sizing rules are
+ * unit-testable. `statement_timeout` is applied ONLY to the RLS-bound app pool
+ * (request/service code) by default — admin migrations and ops cross-tenant
+ * sweeps can run long, so they are uncapped unless their own env override is set.
+ */
+export function poolTuningFor(
+  envVar: DbEnvVar,
+  env: Record<string, string | undefined> = process.env,
+): PoolTuning {
+  const tuning: PoolTuning = {
+    max: envPosInt(env["DB_POOL_MAX"], POOL_DEFAULTS.max),
+    connectionTimeoutMillis: envNonNegInt(
+      env["DB_POOL_CONNECTION_TIMEOUT_MS"],
+      POOL_DEFAULTS.connectionTimeoutMillis,
+    ),
+    idleTimeoutMillis: envNonNegInt(env["DB_POOL_IDLE_TIMEOUT_MS"], POOL_DEFAULTS.idleTimeoutMillis),
+    statementTimeoutMs: undefined,
+  };
+  if (envVar === "DATABASE_URL") {
+    const st = envNonNegInt(env["DB_STATEMENT_TIMEOUT_MS"], POOL_DEFAULTS.statementTimeoutMs);
+    tuning.statementTimeoutMs = st > 0 ? st : undefined;
+  }
+  return tuning;
+}
+
+function getHandle(envVar: DbEnvVar): Handle {
   const existing = handles.get(envVar);
   if (existing) return existing;
   const url = process.env[envVar];
@@ -46,7 +117,18 @@ function getHandle(envVar: "DATABASE_URL" | "DATABASE_URL_ADMIN" | "DATABASE_URL
       `@chaty/db: environment variable ${envVar} is not set — load /var/chaty/.env (dotenv) before using the database.`,
     );
   }
-  const pool = new pg.Pool({ connectionString: url });
+  const tuning = poolTuningFor(envVar);
+  const pool = new pg.Pool({
+    connectionString: url,
+    max: tuning.max,
+    connectionTimeoutMillis: tuning.connectionTimeoutMillis,
+    idleTimeoutMillis: tuning.idleTimeoutMillis,
+    // pg sends statement_timeout as a startup parameter, so it binds every
+    // session this pool opens (a runaway query is killed server-side).
+    ...(tuning.statementTimeoutMs !== undefined
+      ? { statement_timeout: tuning.statementTimeoutMs }
+      : {}),
+  });
   const handle: Handle = { pool, db: drizzle(pool, { schema }) };
   handles.set(envVar, handle);
   return handle;

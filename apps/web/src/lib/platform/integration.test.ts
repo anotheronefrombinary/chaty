@@ -11,6 +11,7 @@ import {
   creditLedger,
   getAppDb,
   messages,
+  tenantDaily,
   tenants,
   user as userTable,
   withTenant,
@@ -70,6 +71,57 @@ async function seedTenantWithUsage(): Promise<string> {
   return tenantId;
 }
 
+/**
+ * Seed a tenant whose reconciled daily rollup (tenant_daily, leg-2 true LiteLLM
+ * spend) DISAGREES with the raw messages.cost_usd estimate for the same day, so a
+ * reader that prefers tenant_daily reports the reconciled figure. Yesterday (UTC)
+ * so a full settled day exists.
+ */
+const RECONCILED_COST = "2.000000";
+const MESSAGES_ESTIMATE = "0.500000";
+
+async function seedTenantWithReconciledDaily(): Promise<string> {
+  const suffix = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
+  const [row] = await getAppDb()
+    .insert(tenants)
+    .values({
+      name: `Reconciled Test ${suffix}`,
+      slug: `reconciled-test-${suffix}`,
+      publicKey: `pk_test_recon_${suffix}`,
+      plan: "pro",
+    })
+    .returning({ id: tenants.id });
+  const tenantId = row!.id;
+  createdTenantIds.push(tenantId);
+
+  const day = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10); // yesterday, UTC
+  await withTenant(tenantId, async (tx) => {
+    const [conv] = await tx
+      .insert(conversations)
+      .values({ tenantId, channel: "widget", status: "ai" })
+      .returning({ id: conversations.id });
+    // the granular estimate the reply path writes (under-counts true spend)
+    await tx.insert(messages).values({
+      tenantId,
+      conversationId: conv!.id,
+      role: "assistant",
+      content: "Sure!",
+      costUsd: MESSAGES_ESTIMATE,
+      isPlayground: false,
+      createdAt: new Date(`${day}T12:00:00Z`),
+    });
+    // the reconciled true spend leg-2 wrote for that SAME day
+    await tx.insert(tenantDaily).values({ tenantId, day, replies: 1, costUsd: RECONCILED_COST });
+    await tx.insert(creditLedger).values({
+      tenantId,
+      delta: PURCHASED,
+      reason: "purchase",
+      ref: `recon_${suffix}`,
+    });
+  });
+  return tenantId;
+}
+
 async function createUser(): Promise<{ id: string; email: string }> {
   const suffix = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
   const id = `u_${suffix}`;
@@ -111,6 +163,24 @@ describe("listTenantMetrics / getTenantMetrics (ops pool + margin math)", () => 
     expect(t!.replies30d).toBe(1);
     expect(t!.creditsPurchased).toBe(PURCHASED);
     expect(await getTenantMetrics("99999999-9999-4999-8999-999999999999")).toBeNull();
+  });
+
+  it("§14.7 margin cost PREFERS reconciled tenant_daily over the raw messages sum", async () => {
+    const tid = await seedTenantWithReconciledDaily();
+
+    // Cross-tenant list (ops pool).
+    const all = await listTenantMetrics();
+    const t = all.find((m) => m.id === tid);
+    expect(t).toBeDefined();
+    // reconciled $2.00, NOT the $0.50 messages estimate (nor their $2.50 sum).
+    expect(t!.costUsd).toBeCloseTo(Number(RECONCILED_COST), 6);
+    expect(t!.costUsd30d).toBeCloseTo(Number(RECONCILED_COST), 6);
+    // margin is non-zero and computed off the reconciled cost.
+    expect(t!.marginUsd).toBeCloseTo(PURCHASED * USD_PER_CREDIT - Number(RECONCILED_COST), 6);
+
+    // Single-tenant detail (withTenant) agrees.
+    const detail = await getTenantMetrics(tid);
+    expect(detail!.costUsd).toBeCloseTo(Number(RECONCILED_COST), 6);
   });
 });
 

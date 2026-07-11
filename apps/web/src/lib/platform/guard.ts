@@ -24,6 +24,10 @@ import { headers } from "next/headers";
 import { NextResponse } from "next/server";
 import { isPlatformAdmin } from "@chaty/db";
 import { auth } from "../auth";
+import { captureServerException } from "../observability";
+import { createLogger, errorFields, LOG_SOURCE } from "../log";
+
+const platformLog = createLogger(LOG_SOURCE.platform);
 
 /**
  * The single failure signal for the whole console. Deliberately carries no
@@ -118,7 +122,10 @@ export function platformResponse(error: unknown): NextResponse {
       { status: 404 },
     );
   }
-  console.error("platform route error:", error);
+  // The owner console's own 5xx: guard swallows the throw into a JSON body, so
+  // Next's onRequestError never sees it — route it to Sentry explicitly (§14.5).
+  platformLog.error("route_error", errorFields(error));
+  captureServerException(error, { tags: { source: "platform_console" } });
   return NextResponse.json(
     { error: "internal_error", message: "Something went wrong." },
     { status: 500 },

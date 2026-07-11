@@ -19,7 +19,7 @@ import {
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { drizzleOperators } from "../products/operators";
-import { draftFaqSuggestions, findKnowledgeGaps } from "./flywheel";
+import { dbFaqDraftStore, draftFaqSuggestions, findKnowledgeGaps } from "./flywheel";
 import type { FaqDraft, FaqDraftStore, KnowledgeGap } from "./flywheel";
 
 const db = getAppDb();
@@ -69,6 +69,12 @@ function inMemoryStore(): FaqDraftStore & { all: () => FaqDraft[] } {
       if (!d) return null;
       d.status = status;
       d.approvedDocumentId = approvedDocumentId;
+      return d;
+    },
+    async claimForApproval(t, id) {
+      const d = [...rows.values()].find((x) => x.id === id);
+      if (!d || d.status !== "pending") return null; // gate: only pending claims
+      d.status = "approved";
       return d;
     },
     all: () => [...rows.values()],
@@ -164,5 +170,52 @@ describe("draftFaqSuggestions (§16.6)", () => {
     const firstCount = store.all().length;
     await draftFaqSuggestions(tenantId, { store, minCount: 1 });
     expect(store.all().length).toBe(firstCount);
+  });
+});
+
+describe("dbFaqDraftStore.claimForApproval (§16.6 atomic approve)", () => {
+  /** Seed one pending draft directly in the faq_drafts table for this tenant. */
+  async function seedPendingDraft(question: string): Promise<string> {
+    const gap: KnowledgeGap = {
+      question,
+      questionDisplay: question,
+      examples: [question],
+      count: 1,
+      lastConversationId: null,
+      lastAt: new Date().toISOString(),
+    };
+    const { drafts } = await dbFaqDraftStore.upsertDrafts(tenantId, [gap]);
+    const id = drafts[0]?.id;
+    if (!id) throw new Error("seedPendingDraft: no draft inserted");
+    return id;
+  }
+
+  it("lets exactly ONE of two concurrent claims win (double-click → one document)", async () => {
+    const id = await seedPendingDraft(`atomic approve ${randomUUID()}`);
+
+    // Two approvals race on the SAME pending draft (the double-click). Only the
+    // caller that wins the status-gated claim would go on to create a document.
+    const [a, b] = await Promise.all([
+      dbFaqDraftStore.claimForApproval(tenantId, id),
+      dbFaqDraftStore.claimForApproval(tenantId, id),
+    ]);
+
+    const winners = [a, b].filter((x): x is FaqDraft => x !== null);
+    expect(winners).toHaveLength(1); // exactly one claim succeeds → single doc
+    expect(winners[0]!.status).toBe("approved");
+
+    // The draft is now approved; any further claim is a no-op (returns null).
+    expect(await dbFaqDraftStore.claimForApproval(tenantId, id)).toBeNull();
+
+    const after = await dbFaqDraftStore.getDraft(tenantId, id);
+    expect(after?.status).toBe("approved");
+  });
+
+  it("never claims a dismissed draft (status gate holds)", async () => {
+    const id = await seedPendingDraft(`atomic dismiss ${randomUUID()}`);
+    await dbFaqDraftStore.setStatus(tenantId, id, "dismissed");
+    expect(await dbFaqDraftStore.claimForApproval(tenantId, id)).toBeNull();
+    const after = await dbFaqDraftStore.getDraft(tenantId, id);
+    expect(after?.status).toBe("dismissed"); // unchanged
   });
 });

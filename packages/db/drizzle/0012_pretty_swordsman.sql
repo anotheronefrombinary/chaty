@@ -1,0 +1,1 @@
+CREATE UNIQUE INDEX "ledger_expiry_ref" ON "credit_ledger" USING btree ("tenant_id","ref") WHERE reason = 'expiry';

@@ -35,6 +35,11 @@ import {
   type ChannelWebhookRequest,
   type NormalizedInbound,
 } from "@chaty/core";
+// Relative value imports (vitest doesn't resolve "@/*" for runtime imports here).
+import { captureServerException } from "../../../lib/observability";
+import { createLogger, errorFields, LOG_SOURCE } from "../../../lib/log";
+
+const channelLog = createLogger(LOG_SOURCE.channelWhatsapp);
 
 /** The dispatchInbound surface the webhook depends on (injected for offline tests). */
 export type WhatsAppDispatch = (args: {
@@ -152,7 +157,8 @@ export async function handleWhatsAppWebhook(
     try {
       resolution = await deps.resolveConnection(phoneNumberId);
     } catch (err) {
-      console.error("whatsapp resolve error", { phoneNumberId, err: String(err) });
+      channelLog.error("resolve_error", { phoneNumberId, ...errorFields(err) });
+      captureServerException(err, { tags: { source: "whatsapp_webhook" } });
       skipped++;
       continue;
     }
@@ -185,7 +191,7 @@ export async function handleWhatsAppWebhook(
           if (!send.ok) {
             // Graceful: an outbound failure (incl. the 24h window) does not fail
             // the webhook — the reply is already persisted + charged; log and move on.
-            console.error("whatsapp send failed", {
+            channelLog.warn("send_failed", {
               tenantId: tenant.id,
               conversationId: result.conversationId,
               error: send.error,
@@ -200,8 +206,10 @@ export async function handleWhatsAppWebhook(
       } catch (err) {
         // A genuine transient model/DB failure after the credit was refunded.
         // Swallow so a Meta retry does not re-dispatch already-handled siblings
-        // in the same batch (the customer can re-ask); log for ops.
-        console.error("whatsapp dispatch error", { tenantId: tenant.id, err: String(err) });
+        // in the same batch (the customer can re-ask); log + route to Sentry
+        // (§14.5) so the swallowed failure is not invisible.
+        channelLog.error("dispatch_error", { tenantId: tenant.id, ...errorFields(err) });
+        captureServerException(err, { tenantId: tenant.id, tags: { source: "whatsapp_webhook" } });
         skipped++;
       }
     }

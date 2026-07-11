@@ -137,4 +137,43 @@ describe("expireCreditsForTenant (DB, correct rows + idempotent)", () => {
     expect(result.reason).toBe("nothing_to_expire");
     expect(result.balance).toBe(200);
   });
+
+  it("concurrent runs (manual racing the cron) expire exactly once — no double-expiry", async () => {
+    // Regression (§5.7): without the per-(tenant, period) advisory lock, two
+    // settlements for the same period both pass the idempotency SELECT (neither
+    // has committed yet), both insert an expiry row and both decrement — a double
+    // expiry. The lock serializes them so exactly one settles.
+    const now = D("2027-07-15T00:00:00Z");
+    const tenantId = await makeTenant(120);
+    await withTenant(tenantId, async (tx) => {
+      await tx.insert(creditLedger).values([
+        { tenantId, delta: 100, reason: "purchase", ref: `cs_${randomUUID()}`, createdAt: D("2026-01-01T00:00:00Z") },
+        { tenantId, delta: -30, reason: "ai_reply", ref: randomUUID(), createdAt: D("2026-02-01T00:00:00Z") },
+        { tenantId, delta: 50, reason: "purchase", ref: `cs_${randomUUID()}`, createdAt: D("2027-06-01T00:00:00Z") },
+      ]);
+    });
+
+    // Fire several settlements at once — enough overlap that the pre-fix race
+    // would have been provoked; the lock keeps the outcome deterministic.
+    const results = await Promise.all(
+      Array.from({ length: 6 }, () => expireCreditsForTenant(tenantId, { now })),
+    );
+
+    // Exactly one run actually expired; the rest saw the committed row → no-op.
+    expect(results.filter((r) => r.expired)).toHaveLength(1);
+    const settled = results.find((r) => r.expired)!;
+    expect(settled.credits).toBe(70);
+    expect(results.every((r) => r.balance === 50)).toBe(true);
+
+    // The ledger holds exactly ONE expiry row and the cache decremented once.
+    const { sql } = drizzleOperators();
+    const rows = await withTenant(tenantId, (tx) =>
+      tx.execute(sql`select count(*)::int as n from credit_ledger where tenant_id = ${tenantId} and reason = 'expiry'`),
+    );
+    expect(Number((rows.rows[0] as { n: number }).n)).toBe(1);
+    const bal = await withTenant(tenantId, (tx) =>
+      tx.execute(sql`select credit_balance from tenants where id = ${tenantId}`),
+    );
+    expect(Number((bal.rows[0] as { credit_balance: number | string }).credit_balance)).toBe(50);
+  });
 });

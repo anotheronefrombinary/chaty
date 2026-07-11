@@ -3,7 +3,7 @@
  * only when LiteLLM is configured (LITELLM_BASE_URL + LITELLM_MASTER_KEY) — it
  * mints a real virtual key, ratchets it, and reads it back over the wire.
  */
-import { closePools, getAppDb, tenants, withTenant } from "@chaty/db";
+import { closePools, conversations, getAppDb, messages, tenants, withTenant } from "@chaty/db";
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
 import { drizzleOperators } from "../products/operators";
@@ -73,6 +73,91 @@ describe("computeMaxBudget (§5.4 cumulative ratchet)", () => {
 });
 
 // ---------------------------------------------------------------------------
+// p95 reads the granular messages.cost_usd (§5.4). Injected LiteLLM client so
+// the whole snapshot→p95→cap path runs with no live proxy — proving the p95
+// samples the tenant's real per-reply cost (which the reply path now populates;
+// unpriced, it was stuck on DEFAULT_P95_COST_USD, masking runaway per-reply cost).
+// ---------------------------------------------------------------------------
+
+describe("updateTenantBudget p95 from populated messages.cost_usd", () => {
+  const db = getAppDb();
+  const tenantIds: string[] = [];
+
+  afterAll(async () => {
+    if (tenantIds.length > 0) {
+      const { inArray } = drizzleOperators();
+      await db.delete(tenants).where(inArray(tenants.id, tenantIds));
+    }
+  });
+
+  it("computes the §5.4 cap off the tenant's real per-reply cost, not the default", async () => {
+    const suffix = randomUUID();
+    const [row] = await db
+      .insert(tenants)
+      .values({
+        name: "Budget p95 Test",
+        slug: `bill-budget-p95-${suffix}`,
+        publicKey: `pk_test_bill_budget_p95_${suffix}`,
+        creditBalance: 1000,
+        litellmKey: `sk-fake-${suffix}`,
+        settings: { currency: "usd" },
+      })
+      .returning({ id: tenants.id });
+    const tenantId = row!.id;
+    tenantIds.push(tenantId);
+
+    // 30 priced, non-playground replies at $0.05 — above P95_MIN_SAMPLES (20) so
+    // p95 is computed, and distinct from DEFAULT_P95_COST_USD (0.02) so a stuck
+    // default is detectable.
+    await withTenant(tenantId, async (tx) => {
+      const [conv] = await tx
+        .insert(conversations)
+        .values({ tenantId, channel: "widget", status: "ai" })
+        .returning({ id: conversations.id });
+      const rows = Array.from({ length: 30 }, () => ({
+        tenantId,
+        conversationId: conv!.id,
+        role: "assistant" as const,
+        content: "priced",
+        costUsd: "0.050000",
+        isPlayground: false,
+      }));
+      await tx.insert(messages).values(rows);
+    });
+
+    // Injected LiteLLM: report cumulative spend on /key/info, accept /key/update.
+    let wroteMaxBudget: number | undefined;
+    const fetchImpl = (async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/key/info")) {
+        return new Response(JSON.stringify({ info: { spend: 7 } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/key/update")) {
+        wroteMaxBudget = JSON.parse(String(init?.body)).max_budget as number;
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const result = await updateTenantBudget(tenantId, {
+      baseUrl: "http://litellm.invalid",
+      masterKey: "sk-master-fake",
+      fetchImpl,
+    });
+
+    expect(result.updated).toBe(true);
+    expect(result.p95).toBeCloseTo(0.05, 6); // computed from real cost_usd, not the 0.02 default
+    expect(result.spendUsd).toBe(7);
+    // cap = spend + remaining × p95 × 3 = 7 + 1000 × 0.05 × 3 = 157
+    expect(result.maxBudget).toBe(157);
+    expect(wroteMaxBudget).toBe(157);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Live LiteLLM leg
 // ---------------------------------------------------------------------------
 
@@ -104,7 +189,6 @@ liveDescribe("updateTenantBudget against live LiteLLM", () => {
       const { inArray } = drizzleOperators();
       await db.delete(tenants).where(inArray(tenants.id, tenantIds));
     }
-    await closePools();
   });
 
   it("ratchets a real virtual key's max_budget to the computed value", async () => {
@@ -161,4 +245,11 @@ liveDescribe("updateTenantBudget against live LiteLLM", () => {
     expect(result.updated).toBe(false);
     expect(result.reason).toBe("no_key");
   });
+});
+
+// One file-level teardown so the DB-touching suites above (which run in either
+// order depending on LiteLLM config) don't end the shared pool out from under
+// each other.
+afterAll(async () => {
+  await closePools();
 });

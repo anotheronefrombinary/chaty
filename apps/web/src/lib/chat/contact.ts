@@ -6,7 +6,7 @@
  * caller (resolveConversation) before this runs — no IDOR here.
  */
 import { conversations, endUsers, handoffs, messages, withTenant } from "@chaty/db";
-import { drizzleOperators } from "@chaty/core";
+import { bumpConversationLastMessage, drizzleOperators } from "@chaty/core";
 
 export interface OfflineContactInput {
   conversationId: string;
@@ -43,6 +43,7 @@ export async function saveOfflineContact(
         role: "user",
         content: input.message,
       });
+      await bumpConversationLastMessage(tx, tenantId, input.conversationId);
     }
 
     await tx

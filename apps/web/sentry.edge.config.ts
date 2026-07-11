@@ -5,8 +5,14 @@
  * clean no-op with no DSN and never crashes the edge runtime.
  */
 import * as Sentry from "@sentry/nextjs";
-import { baseSentryOptions, sentryEnabled } from "./src/lib/observability";
+import { baseSentryOptions, scrubEvent, sentryEnabled } from "./src/lib/observability";
 
 if (sentryEnabled()) {
-  Sentry.init({ ...baseSentryOptions() });
+  Sentry.init({
+    ...baseSentryOptions(),
+    beforeSend: (event) => {
+      scrubEvent(event);
+      return event;
+    },
+  });
 }

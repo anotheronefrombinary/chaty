@@ -17,8 +17,16 @@
  * Idempotency (per period): the expiry row carries ref='expiry:YYYY-MM'. Before
  * computing, the tenant path checks for an existing row with that ref and no-ops
  * if present, so at most one expiry settlement is written per calendar month
- * even if the monthly job is retried or double-scheduled. (The queue is
- * concurrency-1 singleton, so the check-then-insert cannot race in practice.)
+ * even if the monthly job is retried or double-scheduled.
+ *
+ * The check-then-insert is made atomic ACROSS sessions by a per-(tenant, period)
+ * `pg_advisory_xact_lock` taken first thing in the transaction: a manual run
+ * racing the monthly cron (they do NOT share the queue's concurrency-1 singleton)
+ * blocks until the first commits, then sees that first run's committed expiry row
+ * and no-ops — so credits can never be double-expired. (A partial unique index
+ * `unique (tenant_id, ref) where reason='expiry'` + `ON CONFLICT DO NOTHING` is
+ * the belt-and-suspenders durable form; FLAGGED for the migration agent since it
+ * needs a migration this agent may not generate.)
  *
  * Money is integer credits (§3); the ledger is the source of truth and the
  * cached tenants.credit_balance moves in lock-step in the SAME transaction, so a
@@ -145,6 +153,16 @@ export async function expireCreditsForTenant(
   const { sql } = drizzleOperators();
 
   return withTenant(tenantId, async (tx) => {
+    // DB-level idempotency (not just the queue's concurrency-1 singleton):
+    // serialize concurrent settlements for THIS (tenant, period) so a manual run
+    // racing the monthly cron cannot double-expire. The xact lock auto-releases
+    // on commit/rollback; the loser then reads the winner's committed expiry row
+    // below and no-ops. Keyed by a 64-bit hash of tenant+ref (collisions only
+    // cost a little extra serialization, never correctness).
+    await tx.execute(
+      sql`select pg_advisory_xact_lock(hashtextextended(${`expiry:${tenantId}:${ref}`}, 0))`,
+    );
+
     const balanceOf = async (): Promise<number> => {
       const cur = await tx.execute(sql`select credit_balance from tenants where id = ${tenantId}`);
       return Number(

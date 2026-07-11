@@ -10,6 +10,13 @@
  */
 import type Stripe from "stripe";
 import { handleStripeEvent } from "@chaty/core";
+// Relative (not "@/") value imports: vitest does not resolve the tsconfig "@/*"
+// alias for runtime imports in these webhook _libs (see runner.ts). observability
+// is a zero-cost no-op until SENTRY_DSN is set.
+import { captureServerException } from "../../../lib/observability";
+import { createLogger, errorFields, LOG_SOURCE } from "../../../lib/log";
+
+const webhookLog = createLogger(LOG_SOURCE.webhookStripe);
 
 export interface StripeWebhookDeps {
   /** null when STRIPE_SECRET_KEY is unset (key-gated). */
@@ -76,8 +83,11 @@ export async function processStripeWebhook(
   } catch (error) {
     // Post-verification failure (e.g. DB down mid-grant). Return 500 so Stripe
     // retries; webhook_events stays unprocessed and the grant is idempotent, so
-    // the retry re-drives it without double-crediting.
-    console.error("stripe webhook processing error:", error);
+    // the retry re-drives it without double-crediting. This 5xx never reaches
+    // Next's onRequestError (the route maps it to a JSON body), so route it to
+    // Sentry explicitly (§14.5). event.type is opaque, never PII.
+    webhookLog.error("processing_error", { eventType: event.type, ...errorFields(error) });
+    captureServerException(error, { tags: { source: "stripe_webhook", event_type: event.type } });
     return { status: 500, body: { error: "processing_error" } };
   }
 }

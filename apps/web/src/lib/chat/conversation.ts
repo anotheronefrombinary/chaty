@@ -8,7 +8,8 @@
  * one (SPEC §4: get/createConversation reopen closed convos as fresh). Every
  * unit of work opens its own withTenant transaction (iron rule 2).
  */
-import { conversations, endUsers, messages, withTenant, type MessageAttachment, type TenantTx } from "@chaty/db";
+import { conversations, endUsers, messages, replyTraces, withTenant, type MessageAttachment, type TenantTx } from "@chaty/db";
+import { bumpConversationLastMessage, drizzleOperators } from "@chaty/core";
 import type { AgentHistoryMessage } from "@chaty/agent";
 import { z } from "zod";
 
@@ -114,6 +115,7 @@ export async function saveUserMessage(
         ...(attachments && attachments.length > 0 ? { attachments: attachments as MessageAttachment[] } : {}),
       })
       .returning({ seq: messages.seq });
+    await bumpConversationLastMessage(tx, tenantId, conversationId);
     return Number(row?.seq ?? 0);
   });
 }
@@ -131,14 +133,42 @@ export interface PendingOrderRecord {
   expiresAt: number;
 }
 
+/**
+ * §14.7 per-reply GROUNDING TRACE, persisted alongside the assistant message so
+ * "the AI gave a wrong price last Tuesday" is debuggable in the admin transcript
+ * — the retrieval, tool outputs, guard verdict, and model that produced THIS
+ * reply. Written to the reply_traces child table (never messages, which is the
+ * hot inbox/metrics table). Omitted → no trace row (e.g. a channel path whose
+ * save is owned by core, or a turn we chose not to trace).
+ */
+export interface ReplyTraceInput {
+  /** debug.retrievedChunks — what §7.2 surfaced this turn (content truncated by the caller). */
+  retrievedChunks: Array<{ content: string; title: string | null; url: string | null; score: number }>;
+  /** debug.toolResults — every tool call's result (the price the tool actually returned). */
+  toolResults: Array<{ toolName: string; output: unknown }>;
+  /** debug.guard — {violated, regenerated, violations[]} on a factual turn; null on smalltalk. */
+  guard?: { violated: boolean; regenerated: boolean; violations: Array<{ violation: string; detail: string }> } | null;
+  /** debug.model widened with rewrittenQuery / smalltalk / usage (jsonb — no migration to widen). */
+  model: Record<string, unknown>;
+}
+
 export interface AssistantMessageInput {
   replyId: string;
   text: string;
   toolCalls?: unknown;
   inputTokens?: number | undefined;
   outputTokens?: number | undefined;
+  /**
+   * Estimated per-reply cost as a numeric(10,6) USD string (§5.4/§14.7). The
+   * granular source for the anomaly alarm's live day + the p95; nightly leg-2
+   * reconciles the daily rollup against true LiteLLM spend. Omit → cost_usd NULL
+   * (unpriced).
+   */
+  costUsd?: string | undefined;
   /** A preview_order result from THIS turn awaiting confirmation next turn. */
   pendingOrder?: PendingOrderRecord;
+  /** §14.7 grounding trace for this reply (persisted to reply_traces). */
+  trace?: ReplyTraceInput;
 }
 
 /**
@@ -158,6 +188,9 @@ export async function saveAssistantMessage(
     input.pendingOrder !== undefined
       ? { toolCalls: input.toolCalls ?? [], pendingOrder: input.pendingOrder }
       : input.toolCalls;
+  // apps/web does not declare drizzle-orm directly — source `sql` from @chaty/core's
+  // operator bag (the house pattern, e.g. inbox/db.ts) for the trace upsert below.
+  const { sql } = drizzleOperators();
 
   await withTenant(tenantId, async (tx) => {
     await tx.insert(messages).values({
@@ -169,7 +202,34 @@ export async function saveAssistantMessage(
       ...(toolCallsValue !== undefined ? { toolCalls: toolCallsValue } : {}),
       ...(input.inputTokens !== undefined ? { inputTokens: input.inputTokens } : {}),
       ...(input.outputTokens !== undefined ? { outputTokens: input.outputTokens } : {}),
+      ...(input.costUsd !== undefined ? { costUsd: input.costUsd } : {}),
     });
+    // §14.7 grounding trace — same tx as the message so the two never diverge.
+    // Upsert ON CONFLICT (message_id): a retried persist re-writes rather than
+    // duplicating (message_id is UNIQUE). RLS WITH CHECK passes because we are
+    // inside withTenant(tenantId) (iron rule 2).
+    if (input.trace) {
+      await tx
+        .insert(replyTraces)
+        .values({
+          tenantId,
+          messageId: input.replyId,
+          retrievedChunks: input.trace.retrievedChunks,
+          toolResults: input.trace.toolResults,
+          guard: input.trace.guard ?? null,
+          model: input.trace.model,
+        })
+        .onConflictDoUpdate({
+          target: replyTraces.messageId,
+          set: {
+            retrievedChunks: sql`excluded.retrieved_chunks`,
+            toolResults: sql`excluded.tool_results`,
+            guard: sql`excluded.guard`,
+            model: sql`excluded.model`,
+          },
+        });
+    }
+    await bumpConversationLastMessage(tx, tenantId, conversationId);
   });
 }
 

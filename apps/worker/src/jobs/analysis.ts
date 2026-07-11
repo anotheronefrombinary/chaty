@@ -241,30 +241,29 @@ export interface AnalysisSweepResult {
 
 /**
  * The §3 rollup-style discovery query: conversations (a) not playground, (b)
- * with at least one content-bearing customer/assistant message, (c) idle for
- * ANALYSIS_IDLE_MINUTES (no message newer than the cutoff), and (d) with new
- * messages since the analysis watermark (analyzed_at) — i.e. never analyzed, or
- * a message arrived after the last analysis. Selects (tenant_id, conversation_id)
- * ONLY: no content or PII column crosses the tenant boundary.
+ * idle for ANALYSIS_IDLE_MINUTES (no message newer than the cutoff), and (c) with
+ * new messages since the analysis watermark (analyzed_at) — i.e. never analyzed,
+ * or a message arrived after the last analysis. Selects (tenant_id,
+ * conversation_id) ONLY: no content or PII column crosses the tenant boundary.
+ *
+ * Reads the denormalized conversations.last_message_at cursor (maintained on
+ * every message insert) instead of aggregating max(messages.created_at) per
+ * conversation. That turns the sweep from a full conversations scan + a
+ * per-conversation messages aggregate (O(all conversations × their messages),
+ * every 5 minutes) into a single index range scan on conversations_idle_sweep_idx
+ * (partial on last_message_at WHERE channel <> 'playground'), which serves both
+ * the `<= cutoff` predicate and the `asc` ordering directly. A conversation with
+ * no message yet has last_message_at NULL and is skipped by the range predicate —
+ * the same "nothing to analyze" outcome the old `n > 0` guard produced.
  */
 const DISCOVERY_SQL = `
   select c.tenant_id::text as tenant_id,
          c.id::text        as conversation_id
     from conversations c
-    join lateral (
-      select max(m.created_at) as last_at, count(*) as n
-        from messages m
-       where m.conversation_id = c.id
-         and m.is_playground = false
-         and m.role in ('user', 'assistant')
-         and m.content is not null
-         and length(trim(m.content)) > 0
-    ) agg on true
    where c.channel <> 'playground'
-     and agg.n > 0
-     and agg.last_at <= now() - interval '${ANALYSIS_IDLE_MINUTES} minutes'
-     and (c.analyzed_at is null or c.analyzed_at < agg.last_at)
-   order by agg.last_at asc
+     and c.last_message_at <= now() - interval '${ANALYSIS_IDLE_MINUTES} minutes'
+     and (c.analyzed_at is null or c.analyzed_at < c.last_message_at)
+   order by c.last_message_at asc
    limit ${ANALYSIS_SWEEP_LIMIT}
 `;
 

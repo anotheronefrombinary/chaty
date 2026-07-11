@@ -53,6 +53,7 @@ export default async function DeadLettersPage() {
             <TableHeader>
               <TableRow>
                 <TableHead>Origin queue</TableHead>
+                <TableHead>Failure reason</TableHead>
                 <TableHead>Payload</TableHead>
                 <TableHead className="text-right">Failed at</TableHead>
                 <TableHead>State</TableHead>
@@ -64,6 +65,25 @@ export default async function DeadLettersPage() {
                 <TableRow key={j.id}>
                   <TableCell>
                     <Badge variant="secondary">{j.sourceQueue ?? "unknown"}</Badge>
+                  </TableCell>
+                  <TableCell className="max-w-xs">
+                    {j.failureReason ? (
+                      <div className="min-w-0">
+                        {j.failureReason.name ? (
+                          <div className="text-xs font-medium text-destructive">
+                            {j.failureReason.name}
+                          </div>
+                        ) : null}
+                        <div
+                          className="line-clamp-3 text-xs text-muted-foreground"
+                          title={j.failureReason.message}
+                        >
+                          {j.failureReason.message}
+                        </div>
+                      </div>
+                    ) : (
+                      <span className="text-xs text-muted-foreground">—</span>
+                    )}
                   </TableCell>
                   <TableCell className="max-w-md">
                     <pre className="overflow-x-auto rounded bg-muted/50 p-2 text-xs">

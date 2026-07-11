@@ -8,15 +8,26 @@
  * Each test provisions its own throwaway tenant in the `chaty` DB and deletes it
  * afterwards (FK cascade cleans the children); seed data is never touched.
  */
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   closePools,
   creditLedger,
   getAppDb,
   rateCounters,
+  replyTraces,
   tenants,
   withTenant,
 } from "@chaty/db";
+
+// The widget's own 5xx path routes through captureServerException (§14.5). Mock
+// it to a spy so the test proves the WIRING without loading the Sentry SDK; the
+// real helper is already a no-op when SENTRY_DSN is unset, so this changes
+// nothing for the other tests here.
+vi.mock("../observability", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../observability")>();
+  return { ...actual, captureServerException: vi.fn() };
+});
+import { captureServerException } from "../observability";
 import {
   drizzleOperators,
   LoggingNotifier,
@@ -24,7 +35,7 @@ import {
   verifyAnonToken,
   type NotifyLogRecord,
 } from "@chaty/core";
-import type { AgentRun, RunAgentInput } from "@chaty/agent";
+import { ModelTimeoutError, type AgentRun, type RunAgentInput } from "@chaty/agent";
 import { HOUR_MS } from "./constants";
 import {
   handleAnonToken,
@@ -34,6 +45,7 @@ import {
   PostgresRateLimiter,
   isBudgetExceeded,
   checkOrigin,
+  notifyLowCreditsThrottled,
   reserveCredit,
   refundCredit,
   resolveConversation,
@@ -158,6 +170,50 @@ describe("InMemoryRateLimiter", () => {
     expect((await rl.hit("k", 2, 100)).allowed).toBe(false); // 3rd over the cap
     now += 101;
     expect((await rl.hit("k", 2, 100)).allowed).toBe(true); // window rolled over
+  });
+});
+
+// ---------------------------------------------------------------------------
+// notifyLowCreditsThrottled — §5.5 owner alert, throttled PER KIND (not a shared
+// bucket, or a same-day 'threshold' would silently suppress the 'zero'/offline
+// alert for up to 24h).
+// ---------------------------------------------------------------------------
+
+describe("notifyLowCreditsThrottled (§5.5 per-kind throttle)", () => {
+  function recorder() {
+    const fired: string[] = [];
+    const notifier = {
+      async handoff() {},
+      async lowCredits(p: unknown) {
+        fired.push((p as { kind: string }).kind);
+      },
+    };
+    return { fired, notifier };
+  }
+
+  it("fires a 'zero' alert even after a 'threshold' alert the SAME day", async () => {
+    const rl = new InMemoryRateLimiter();
+    const { fired, notifier } = recorder();
+    const tenant = { id: crypto.randomUUID(), name: "Shop", creditBalance: 5 };
+
+    // 10%-remaining heads-up earlier in the day…
+    await notifyLowCreditsThrottled(notifier, rl, tenant, "threshold");
+    // …then the balance hits 0 — the bot-offline alert MUST still get through.
+    await notifyLowCreditsThrottled(notifier, rl, { ...tenant, creditBalance: 0 }, "zero");
+
+    // On the old shared-bucket code the 'zero' would be suppressed → ["threshold"].
+    expect(fired).toEqual(["threshold", "zero"]);
+  });
+
+  it("still throttles a REPEAT of the same kind within the day", async () => {
+    const rl = new InMemoryRateLimiter();
+    const { fired, notifier } = recorder();
+    const tenant = { id: crypto.randomUUID(), name: "Shop", creditBalance: 0 };
+
+    await notifyLowCreditsThrottled(notifier, rl, tenant, "zero");
+    await notifyLowCreditsThrottled(notifier, rl, tenant, "zero");
+
+    expect(fired).toEqual(["zero"]); // the second same-day 'zero' is throttled
   });
 });
 
@@ -430,6 +486,114 @@ describe("handleChat", () => {
     expect(msgs.some((m) => m.role === "user")).toBe(true);
   });
 
+  it("§14.7 persists the grounding trace (retrieval + guard + model), retrievable per reply", async () => {
+    const tenant = await createTenant({ creditBalance: 5 });
+    const token = signAnonToken(tenant.id, { anonId: "anonTRACE" });
+    const base = fakeRun("It is 49.99 USD.");
+    const run: AgentRun = {
+      ...base,
+      debug: {
+        ...base.debug,
+        rewrittenQuery: "loafer price",
+        model: { provider: "mock", modelId: "gpt-4o-mini" },
+        retrievedChunks: [
+          { content: "The suede loafer is 49.99 USD.", title: "Loafer", url: "https://shop/loafer", score: 0.873 },
+        ],
+        toolResults: [{ toolName: "search_products", output: { items: [{ name: "Loafer", price: "49.99" }] } }],
+        guard: { violated: false, regenerated: false, violations: [] },
+      },
+    };
+    const res = await handleChat(
+      makeRequest({ publicKey: tenant.publicKey, anonToken: token, message: "how much is the loafer?" }),
+      { rateLimiter: new InMemoryRateLimiter(), runAgent: async () => run },
+    );
+    expect(res.status).toBe(200);
+    const convoId = res.headers.get("X-Chaty-Conversation-Id");
+
+    // The assistant reply id IS the reply_traces.message_id (one trace per reply).
+    const assistant = await withTenant(tenant.id, (tx) =>
+      tx.query.messages.findFirst({
+        columns: { id: true },
+        where: (m, { and, eq }) =>
+          and(eq(m.tenantId, tenant.id), eq(m.conversationId, convoId!), eq(m.role, "assistant")),
+      }),
+    );
+    expect(assistant).toBeDefined();
+
+    // Retrieve EXACTLY as the admin conversation-detail route does: (tenant, message_id).
+    const trace = await withTenant(tenant.id, (tx) =>
+      tx.query.replyTraces.findFirst({
+        columns: { messageId: true, retrievedChunks: true, toolResults: true, guard: true, model: true },
+        where: (r, { and, eq }) => and(eq(r.tenantId, tenant.id), eq(r.messageId, assistant!.id)),
+      }),
+    );
+    expect(trace).toBeDefined();
+    const chunks = trace!.retrievedChunks as Array<{ title: string; score: number }>;
+    expect(chunks[0]!.title).toBe("Loafer");
+    expect(chunks[0]!.score).toBeCloseTo(0.873, 3);
+    const model = trace!.model as { provider: string; modelId: string; rewrittenQuery: string };
+    expect(model.provider).toBe("mock");
+    expect(model.modelId).toBe("gpt-4o-mini");
+    expect(model.rewrittenQuery).toBe("loafer price");
+    const guard = trace!.guard as { violated: boolean } | null;
+    expect(guard?.violated).toBe(false);
+    const tools = trace!.toolResults as Array<{ toolName: string }>;
+    expect(tools[0]!.toolName).toBe("search_products");
+  });
+
+  it("routes an UNEXPECTED model error (widget 5xx) through Sentry capture", async () => {
+    vi.mocked(captureServerException).mockClear();
+    const tenant = await createTenant({ creditBalance: 5 });
+    const token = signAnonToken(tenant.id, { anonId: "anonSENTRY" });
+    const res = await handleChat(
+      makeRequest({ publicKey: tenant.publicKey, anonToken: token, message: "hello?" }),
+      {
+        rateLimiter: new InMemoryRateLimiter(),
+        runAgent: async () => {
+          throw new Error("model exploded");
+        },
+      },
+    );
+    expect(res.status).toBe(503);
+    const body = (await res.json()) as { conversationId?: string };
+    expect(vi.mocked(captureServerException)).toHaveBeenCalledWith(
+      expect.any(Error),
+      expect.objectContaining({
+        tenantId: tenant.id,
+        conversationId: body.conversationId,
+        tags: { source: "widget_chat" },
+      }),
+    );
+    // No reply landed → the reserved credit was refunded (balance restored).
+    expect(await balanceOf(tenant.id)).toBe(5);
+  });
+
+  it("§14.7 populates messages.cost_usd on the reply (was NULL, silencing the anomaly alarm)", async () => {
+    const tenant = await createTenant({ creditBalance: 5 });
+    const token = signAnonToken(tenant.id, { anonId: "anonCOST" });
+    const res = await handleChat(
+      makeRequest({ publicKey: tenant.publicKey, anonToken: token, message: "how much?" }),
+      // fakeRun reports 10 input + 20 output tokens on gpt-4o-mini:
+      //   10×$0.15/1M + 20×$0.60/1M = $0.0000135 → rounded to numeric(10,6) = 0.000014
+      servedDeps("It is 49.99 USD."),
+    );
+    expect(res.status).toBe(200);
+    const convoId = res.headers.get("X-Chaty-Conversation-Id");
+
+    const assistant = await withTenant(tenant.id, (tx) =>
+      tx.query.messages.findFirst({
+        columns: { role: true, costUsd: true, inputTokens: true, outputTokens: true },
+        where: (m, { and, eq }) =>
+          and(eq(m.tenantId, tenant.id), eq(m.conversationId, convoId!), eq(m.role, "assistant")),
+      }),
+    );
+    expect(assistant).toBeDefined();
+    expect(assistant!.costUsd).not.toBeNull(); // the whole finding: this used to be NULL
+    expect(Number(assistant!.costUsd)).toBeCloseTo(0.000014, 6);
+    expect(assistant!.inputTokens).toBe(10);
+    expect(assistant!.outputTokens).toBe(20);
+  });
+
   it("§14.3 image attachment → multimodal image part to the agent, persisted, still 1 credit", async () => {
     const tenant = await createTenant({ creditBalance: 5 });
     const token = signAnonToken(tenant.id, { anonId: "anonIMG" });
@@ -537,6 +701,32 @@ describe("handleChat", () => {
     const body = await res.json();
     expect(body).toMatchObject({ error: "temporarily_unavailable" });
     // Refunded: reserve -1 then +1 → back to 4.
+    expect(await balanceOf(tenant.id)).toBe(4);
+    const rows = await ledgerRows(tenant.id);
+    expect(rows.some((r) => r.reason === "ai_reply")).toBe(true);
+    expect(rows.some((r) => r.reason === "refund")).toBe(true);
+  });
+
+  it("model timeout (wedged LiteLLM) → refund + generic 503, never a hang", async () => {
+    // A ModelTimeoutError from runAgent (the agent aborts a wedged/unreachable
+    // LiteLLM) must be handled exactly like any transient model error: the
+    // reserved credit is refunded and the customer sees the generic "try again",
+    // rather than the request hanging on the model forever.
+    const tenant = await createTenant({ creditBalance: 4 });
+    const token = signAnonToken(tenant.id, { anonId: "anonTMO" });
+    const res = await handleChat(
+      makeRequest({ publicKey: tenant.publicKey, anonToken: token, message: "boom" }),
+      {
+        runAgent: async () => {
+          throw new ModelTimeoutError(60_000);
+        },
+        rateLimiter: new InMemoryRateLimiter(),
+      },
+    );
+    expect(res.status).toBe(503);
+    expect(res.headers.get("X-Chaty-Outcome")).toBe("error");
+    expect(await res.json()).toMatchObject({ error: "temporarily_unavailable" });
+    // Reserve -1 then +1 refund → back to 4 (never a leaked credit).
     expect(await balanceOf(tenant.id)).toBe(4);
     const rows = await ledgerRows(tenant.id);
     expect(rows.some((r) => r.reason === "ai_reply")).toBe(true);

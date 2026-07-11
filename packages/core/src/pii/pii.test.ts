@@ -18,6 +18,7 @@ import {
   conversations,
   endUserTags,
   endUsers,
+  faqDrafts,
   getAppDb,
   handoffs,
   messages,
@@ -257,6 +258,58 @@ describe("eraseEndUser (§14.6 erasure)", () => {
     const tenantId = await makeTenant();
     expect(await eraseEndUser(tenantId, randomUUID())).toBeNull();
   });
+
+  it("removes §16.6 flywheel FAQ drafts that echo the erased person's messages", async () => {
+    const tenantId = await makeTenant();
+    // seedPerson leaves a user message "Hi, I'm jane@example.com" on the conv.
+    const person = await seedPerson(tenantId);
+
+    await withTenant(tenantId, async (tx) => {
+      // A draft the flywheel clustered from THIS person: its verbatim question
+      // text carries the customer's email (the leak). Deep-linked to their conv.
+      await tx.insert(faqDrafts).values({
+        tenantId,
+        question: "hi, i'm jane@example.com", // lower(trim) of the user message
+        questionDisplay: "Hi, I'm jane@example.com",
+        examples: ["Hi, I'm jane@example.com"],
+        askCount: 1,
+        lastConversationId: person.conversationId,
+        lastAskedAt: new Date(),
+      });
+      // An UNRELATED draft from other customers — must survive the erasure.
+      await tx.insert(faqDrafts).values({
+        tenantId,
+        question: "do you ship to tbilisi?",
+        questionDisplay: "Do you ship to Tbilisi?",
+        examples: ["Do you ship to Tbilisi?"],
+        askCount: 3,
+        lastConversationId: null,
+        lastAskedAt: new Date(),
+      });
+    });
+
+    const result = await eraseEndUser(tenantId, person.endUserId);
+    expect(result).not.toBeNull();
+    expect(result!.faqDraftsDeleted).toBe(1);
+
+    // The person's echoed draft is gone; NO faq_drafts row still holds their PII.
+    expect(
+      await count(
+        tenantId,
+        sql`select count(*)::int as n from faq_drafts
+             where question_display ilike '%jane@example.com%'
+                or examples::text ilike '%jane@example.com%'
+                or question ilike '%jane@example.com%'`,
+      ),
+    ).toBe(0);
+    // The unrelated draft from other customers is untouched.
+    expect(
+      await count(
+        tenantId,
+        sql`select count(*)::int as n from faq_drafts where question = 'do you ship to tbilisi?'`,
+      ),
+    ).toBe(1);
+  });
 });
 
 describe("exportEndUser (§14.6 access request)", () => {
@@ -359,5 +412,55 @@ describe("sweepTenantRetention (§14.6 nightly retention)", () => {
     expect(second.conversationsDeleted).toBe(0);
     expect(second.ordersScrubbed).toBe(0);
     expect(second.endUsersDeleted).toBe(0);
+  });
+
+  it("deletes §16.6 FAQ drafts whose last occurrence aged out, keeps recent ones", async () => {
+    const tenantId = await makeTenant();
+    const now = new Date();
+    const old = new Date(now.getTime() - 400 * DAY); // beyond the 365-day window
+
+    await withTenant(tenantId, async (tx) => {
+      // OLD draft: last occurrence predates the window; its verbatim text (a
+      // phone number a customer typed) must not outlive the retention promise.
+      await tx.insert(faqDrafts).values({
+        tenantId,
+        question: "old gap with pii",
+        questionDisplay: "Old gap, call +995555123456",
+        examples: ["Old gap, call +995555123456"],
+        askCount: 2,
+        lastAskedAt: old,
+        createdAt: old,
+      });
+      // RECENT draft: still asked within the window → kept.
+      await tx.insert(faqDrafts).values({
+        tenantId,
+        question: "recent gap",
+        questionDisplay: "Recent gap",
+        examples: ["Recent gap"],
+        askCount: 1,
+        lastAskedAt: now,
+        createdAt: now,
+      });
+    });
+
+    const result = await sweepTenantRetention(tenantId, 365, now);
+    expect(result.faqDraftsDeleted).toBe(1);
+
+    expect(
+      await count(
+        tenantId,
+        sql`select count(*)::int as n from faq_drafts where question = 'old gap with pii'`,
+      ),
+    ).toBe(0);
+    expect(
+      await count(
+        tenantId,
+        sql`select count(*)::int as n from faq_drafts where question = 'recent gap'`,
+      ),
+    ).toBe(1);
+
+    // Idempotent: a second run in the same window re-selects zero drafts.
+    const again = await sweepTenantRetention(tenantId, 365, now);
+    expect(again.faqDraftsDeleted).toBe(0);
   });
 });

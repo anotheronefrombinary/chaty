@@ -16,6 +16,8 @@
  * precedes any tenant GUC. Everything the tests *assert* runs as chaty_app.
  */
 import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import {
   REPO_ROOT,
   adminPool,
@@ -196,6 +198,20 @@ async function seedTenant(t: SeededTenant, embeddingSeed: number): Promise<void>
 }
 
 export default async function setup(): Promise<() => Promise<void>> {
+  // Clear the Next dev-server Turbopack cache ONCE before the http suite boots
+  // any `next dev` instance (http-helpers.ts). An incremental dev cache left
+  // corrupt by a previously interrupted dev server (e.g. a SIGKILL mid-compile,
+  // which the http teardown itself can send on a stuck stop) can DEADLOCK
+  // Turbopack's on-demand route compile: the route request then hangs until the
+  // test's fetch abort, silently failing the http matrix with NO code cause
+  // (hours-costing to diagnose). This targets ONLY `.next/dev` — the dev
+  // artifacts location per Next 16 — so a production `next start` serving
+  // `.next/server` / `.next/static` from the same checkout is never disturbed.
+  fs.rmSync(path.join(REPO_ROOT, "apps/web/.next/dev"), {
+    recursive: true,
+    force: true,
+  });
+
   // Reuse @chaty/db's migrate CLI — `--test` targets DATABASE_URL_TEST.
   execFileSync("pnpm", ["--filter", "@chaty/db", "migrate", "--", "--test"], {
     cwd: REPO_ROOT,

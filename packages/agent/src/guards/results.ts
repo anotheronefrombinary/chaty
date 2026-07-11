@@ -5,16 +5,23 @@
  *  - `rows`: labeled priced rows (a product, an exact variant, a delivery zone)
  *    — the price guard binds each draft amount to the SPECIFIC row it quotes, so
  *    a loose search match cannot launder product B's price onto product A.
- *  - `union`: every money amount present ANYWHERE in the results (incl. prose in
- *    knowledge chunks) — an amount not in this set is fabricated outright.
+ *  - `union`: every money amount that traces to a STRUCTURED price field —
+ *    variant.price / compare_at_price, an exact variant, a computed delivery fee,
+ *    a business-fact amount, an order line/total. An amount not in this set is
+ *    fabricated outright. Prose numbers in knowledge chunks / free-text fields are
+ *    DELIBERATELY excluded: "warranty up to 500 GEL" must never make 500 a
+ *    quotable product price (§16.1 — prices come only from the price tools).
  *  - `urls` / `hosts`: link provenance for the link guard.
- *  - `valueBlob` + `hasCompareAtPrice`: backing evidence for the commitment guard.
+ *  - `valueSegments` + `valueBlob` + `hasCompareAtPrice`: backing evidence for the
+ *    commitment guard. `valueSegments` keeps each source string SEPARATE so the
+ *    commitment guard can evaluate an affirmative signal and its negation in the
+ *    same local context (a "we do NOT offer refunds" chunk cannot back a refund).
  *
  * The parser is aware of THIS package's own tool output shapes (tools/index.ts);
  * unknown tools fall back to a generic deep walk. Purely structural — it reads
  * data, never executes anything.
  */
-import { canonicalMoney, extractMoneyAmounts } from "./money";
+import { canonicalMoney } from "./money";
 import { hostOf, normalizeUrl } from "./urls";
 
 /** One tool call's structured JSON output, as returned by our tools. */
@@ -32,13 +39,22 @@ export interface PricedRow {
 
 export interface ParsedToolResults {
   rows: PricedRow[];
-  /** Every canonical money amount present anywhere in the results. */
+  /** Every canonical money amount from a STRUCTURED price field (never prose). */
   union: Set<string>;
   /** Normalized full URLs that appear in the results. */
   urls: Set<string>;
   /** Normalized hosts that appear in the results. */
   hosts: Set<string>;
-  /** Lowercased concatenation of all string/number VALUES (never keys) — commitment backing. */
+  /**
+   * Each harvested string/number VALUE (never a key), kept as a SEPARATE segment
+   * — one knowledge chunk's content, one title, one fact string, etc. The
+   * commitment guard scans these individually so an affirmative keyword and any
+   * negation around it are read in the same local context (polarity-aware
+   * backing), rather than smeared into one blob where "no" and "refund" from
+   * different chunks could co-occur.
+   */
+  valueSegments: string[];
+  /** Lowercased concatenation of `valueSegments` — retained for callers that want a flat blob. */
   valueBlob: string;
   /** True when any variant/exact row carries a non-null compare_at_price (a genuine markdown). */
   hasCompareAtPrice: boolean;
@@ -190,11 +206,22 @@ export function parseToolResults(results: readonly ToolResultForGuard[]): Parsed
         if (Array.isArray(chunks)) {
           for (const chunk of chunks) {
             if (!isRecord(chunk)) continue;
-            addValue(chunk["content"]);
-            addValue(chunk["title"]);
-            addUrl(chunk["url"]);
+            // Chunk prose feeds commitment backing (valueSegments) and link
+            // provenance ONLY — its numbers are NOT folded into the price union.
+            // A retrieved sentence like "warranty up to 500 GEL" is not a
+            // quotable price (§16.1: prices come only from the price tools), so
+            // letting 500 into the union would let the agent quote it as a
+            // product price. Structured amounts still enter the union above.
+            //
+            // Title + body are kept in ONE segment so the commitment guard reads
+            // a topic heading ("Returns & Refunds") together with any prohibition
+            // in the body ("we do NOT offer refunds") — a heading alone must not
+            // back the affirmative commitment its body forbids.
+            const title = asString(chunk["title"]);
             const content = asString(chunk["content"]);
-            if (content) for (const hit of extractMoneyAmounts(content)) union.add(hit.amount);
+            const combined = [title, content].filter((s) => s !== undefined && s !== "").join(". ");
+            if (combined !== "") values.push(combined);
+            addUrl(chunk["url"]);
           }
         }
         break;
@@ -205,16 +232,17 @@ export function parseToolResults(results: readonly ToolResultForGuard[]): Parsed
     }
   }
 
-  // Prose prices embedded in any harvested value string also back the draft.
-  for (const value of values) {
-    for (const hit of extractMoneyAmounts(value)) union.add(hit.amount);
-  }
+  // NOTE: prose numbers in `values` are intentionally NOT harvested into the
+  // union. The union is the set of STRUCTURED prices a draft may quote; a number
+  // that only appears in free text (a knowledge chunk, a description, a fact
+  // string) is not a quotable price and must fail price integrity if quoted.
 
   return {
     rows,
     union,
     urls,
     hosts,
+    valueSegments: values,
     valueBlob: values.join("  ").toLowerCase(),
     hasCompareAtPrice,
   };

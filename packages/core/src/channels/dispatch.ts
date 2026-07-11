@@ -17,8 +17,10 @@
  * The agent runner is INJECTED (ChannelAgentRunner) so core never imports
  * @chaty/agent (agent depends on core — importing back would be circular). The
  * web webhook route wraps runAgent (mode:'widget', notifier/orderNotifier) to
- * satisfy the port. The inbound message is persisted exactly once in EVERY
- * branch, so a message is never silently dropped.
+ * satisfy the port. The inbound message is persisted exactly once in every
+ * NON-error branch; a post-reservation failure refunds the credit and rethrows
+ * so the platform re-delivers the webhook (retried, never silently dropped nor
+ * left double-charged).
  */
 import { getChannelHistory, getChannelPendingOrder, refundChannelCredit, reserveChannelCredit, resolveChannelConversation, saveChannelAssistantMessage, saveChannelUserMessage } from "./store";
 import type {
@@ -83,17 +85,23 @@ export async function dispatchInbound(
     return { status: "skipped", conversationId: convo.id, reason: "no_credits" };
   }
 
-  // Read history BEFORE persisting the current message (so it is not duplicated
-  // as both history and `message`), then persist the inbound.
-  const history = await getChannelHistory(tenant.id, convo.id, historyLimit);
-  // §11.3: re-surface a previewed order awaiting confirmation from the prior turn
-  // (the history window strips the tool result that held the token) so a bare
-  // "yes" on THIS turn can reach create_order — mirrors the widget handler.
-  const pendingOrder = await getChannelPendingOrder(tenant.id, convo.id);
-  await saveChannelUserMessage(tenant.id, convo.id, inbound.text);
-
   let run;
   try {
+    // History + pending-order reads and the inbound persist all live INSIDE the
+    // try compensated by refundChannelCredit: reserveChannelCredit already
+    // committed the -1 charge, so ANY failure here (a DB read/write hiccup)
+    // would otherwise leak the reserved credit permanently. Mirrors the widget
+    // handler, whose getRecentHistory/getPendingOrder/saveUserMessage sit inside
+    // the same refund-compensated try.
+    //
+    // Read history BEFORE persisting the current message (so it is not
+    // duplicated as both history and `message`), then persist the inbound.
+    const history = await getChannelHistory(tenant.id, convo.id, historyLimit);
+    // §11.3: re-surface a previewed order awaiting confirmation from the prior turn
+    // (the history window strips the tool result that held the token) so a bare
+    // "yes" on THIS turn can reach create_order — mirrors the widget handler.
+    const pendingOrder = await getChannelPendingOrder(tenant.id, convo.id);
+    await saveChannelUserMessage(tenant.id, convo.id, inbound.text);
     run = await input.runAgent({
       tenant: {
         id: tenant.id,
@@ -107,7 +115,7 @@ export async function dispatchInbound(
       ...(pendingOrder ? { pendingOrder } : {}),
     });
   } catch (err) {
-    // No reply landed → compensate the reservation (§4/§5.3), then rethrow so the
+    // Nothing landed → compensate the reservation (§4/§5.3), then rethrow so the
     // route can answer a transient error (the platform re-delivers the webhook).
     await refundChannelCredit(tenant.id, replyId).catch(() => {});
     throw err;

@@ -42,7 +42,7 @@ import {
 } from "ai";
 import type { SharedV2ProviderOptions } from "@ai-sdk/provider";
 import type { OrderNotifier } from "@chaty/core";
-import { getModelProvider, type ModelHandle } from "./model/index";
+import { getModelProvider, ModelTimeoutError, type ModelHandle } from "./model/index";
 import { computeToolDesc, renderSystemPrompt } from "./prompt/index";
 import { makeTools, type HandoffNotifier } from "./tools/index";
 import {
@@ -54,6 +54,50 @@ import {
 
 const MAX_STEPS = 4;
 const TEMPERATURE = 0.3;
+
+/**
+ * Default per-model-call request timeout (ms). A wedged / unreachable LiteLLM
+ * has no HTTP timeout of its own, so without this a stalled connection would
+ * hang the whole chat request indefinitely; the abort makes it fail fast so the
+ * handler refunds the reserved credit. Override via MODEL_REQUEST_TIMEOUT_MS.
+ */
+const DEFAULT_MODEL_REQUEST_TIMEOUT_MS = 60_000;
+
+/**
+ * Resolve the per-call model timeout budget (ms) from env; positive-int or the
+ * default. Exported for tests.
+ */
+export function modelRequestTimeoutMs(env: Record<string, string | undefined>): number {
+  const raw = env["MODEL_REQUEST_TIMEOUT_MS"];
+  const n = raw !== undefined ? Number(raw) : NaN;
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : DEFAULT_MODEL_REQUEST_TIMEOUT_MS;
+}
+
+/**
+ * Bound ONE model call: abort its underlying fetch(es) after `timeoutMs` and
+ * surface a typed ModelTimeoutError. We own the AbortController so detection is
+ * `signal.aborted` (deterministic) rather than sniffing the SDK's error shape.
+ * The AI SDK merges this signal into the model request and stops retrying once
+ * it fires, so the whole call — retries included — is bounded. Exported for tests.
+ */
+export async function withModelTimeout<T>(
+  timeoutMs: number,
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(new DOMException(`model call timed out after ${timeoutMs}ms`, "TimeoutError")),
+    timeoutMs,
+  );
+  try {
+    return await run(controller.signal);
+  } catch (err) {
+    if (controller.signal.aborted) throw new ModelTimeoutError(timeoutMs);
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /** The honest fallback when guards reject a factual draft twice (§16.4). */
 const HANDOFF_FALLBACK =
@@ -312,17 +356,21 @@ async function classifyAndRewrite(
   providerName: string,
   message: string,
   providerOptions: SharedV2ProviderOptions | undefined,
+  timeoutMs: number,
 ): Promise<{ smalltalk: boolean; searchQuery: string }> {
   const fallback = heuristicClassify(message);
   if (providerName === "mock") return fallback;
   try {
-    const { text } = await generateText({
-      model: handle.model,
-      system: CLASSIFY_SYSTEM,
-      messages: [{ role: "user", content: message }],
-      temperature: 0,
-      ...(providerOptions ? { providerOptions } : {}),
-    });
+    const { text } = await withModelTimeout(timeoutMs, (abortSignal) =>
+      generateText({
+        model: handle.model,
+        system: CLASSIFY_SYSTEM,
+        messages: [{ role: "user", content: message }],
+        temperature: 0,
+        abortSignal,
+        ...(providerOptions ? { providerOptions } : {}),
+      }),
+    );
     const cleaned = text.trim().replace(/^```(?:json)?/i, "").replace(/```$/, "").trim();
     const parsed: unknown = JSON.parse(cleaned);
     if (
@@ -337,7 +385,11 @@ async function classifyAndRewrite(
           : fallback.searchQuery;
       return { smalltalk: obj.smalltalk, searchQuery };
     }
-  } catch {
+  } catch (err) {
+    // A wedged/unreachable endpoint must fail the whole turn FAST — don't burn a
+    // second full timeout on the factual call. Parse/other errors still degrade
+    // to the deterministic heuristic (a bad classify JSON is not a dead model).
+    if (err instanceof ModelTimeoutError) throw err;
     /* fall through to the heuristic */
   }
   return fallback;
@@ -366,23 +418,27 @@ async function generateFactual(
   messages: ModelMessage[],
   toolset: ToolSet,
   providerOptions: SharedV2ProviderOptions | undefined,
+  timeoutMs: number,
   correction?: string,
 ): Promise<DraftResult> {
-  const result = streamText({
-    model: handle.model,
-    system: correction ? `${system}\n\n[Safety correction]\n${correction}` : system,
-    messages,
-    tools: toolset,
-    stopWhen: stepCountIs(MAX_STEPS),
-    temperature: TEMPERATURE,
-    // §16.2 forced retrieval: require a tool call on the first step of a factual
-    // turn. Tool-argument decoding is structured (the zod inputSchema) — §16.7.
-    prepareStep: ({ stepNumber }) =>
-      stepNumber === 0 ? { toolChoice: "required" as const } : {},
-    ...(providerOptions ? { providerOptions } : {}),
+  return withModelTimeout(timeoutMs, async (abortSignal) => {
+    const result = streamText({
+      model: handle.model,
+      system: correction ? `${system}\n\n[Safety correction]\n${correction}` : system,
+      messages,
+      tools: toolset,
+      stopWhen: stepCountIs(MAX_STEPS),
+      temperature: TEMPERATURE,
+      abortSignal,
+      // §16.2 forced retrieval: require a tool call on the first step of a factual
+      // turn. Tool-argument decoding is structured (the zod inputSchema) — §16.7.
+      prepareStep: ({ stepNumber }) =>
+        stepNumber === 0 ? { toolChoice: "required" as const } : {},
+      ...(providerOptions ? { providerOptions } : {}),
+    });
+    await result.consumeStream();
+    return mapDraft(result);
   });
-  await result.consumeStream();
-  return mapDraft(result);
 }
 
 /** SMALLTALK generation: NO tools (retrieval structurally skipped), buffered. */
@@ -391,16 +447,20 @@ async function generateSmalltalk(
   system: string,
   messages: ModelMessage[],
   providerOptions: SharedV2ProviderOptions | undefined,
+  timeoutMs: number,
 ): Promise<DraftResult> {
-  const result = streamText({
-    model: handle.model,
-    system,
-    messages,
-    temperature: TEMPERATURE,
-    ...(providerOptions ? { providerOptions } : {}),
+  return withModelTimeout(timeoutMs, async (abortSignal) => {
+    const result = streamText({
+      model: handle.model,
+      system,
+      messages,
+      temperature: TEMPERATURE,
+      abortSignal,
+      ...(providerOptions ? { providerOptions } : {}),
+    });
+    await result.consumeStream();
+    return mapDraft(result);
   });
-  await result.consumeStream();
-  return mapDraft(result);
 }
 
 /** The factual guard battery: §16.2 forced-retrieval check + the §16.4 output guards. */
@@ -495,9 +555,24 @@ function buildRun(args: BuildRunArgs): AgentRun {
   };
 }
 
-async function resolveToolDesc(input: RunAgentInput): Promise<string | undefined> {
+/**
+ * Resolve the TENANT_TOOL_DESC line for a run WITHOUT touching the catalog on the
+ * hot path. Precedence: an explicit input.toolDesc → (injected toolset ⇒ caller
+ * owns descriptions) → the sync-time cache in tenant.settings.tool_desc → a
+ * products-only on-demand recompute as a cache-miss fallback. Exported for unit
+ * tests that pin the cache precedence.
+ */
+export async function resolveToolDesc(input: RunAgentInput): Promise<string | undefined> {
   if (input.toolDesc !== undefined) return input.toolDesc;
   if (input.toolset !== undefined) return undefined; // DI: caller owns descriptions
+  // SYNC-TIME CACHE (SPEC §4/§17.2): the TENANT_TOOL_DESC line is recomputed at
+  // catalog change and persisted to tenants.settings.tool_desc, which
+  // getTenantByPublicKey loads into input.tenant.settings. Serve it from there so
+  // the request path NEVER scans the catalog (the old per-message full-catalog
+  // scan the audit flagged). Fall back to an on-demand products-only recompute
+  // only on a cache miss (e.g. a tenant provisioned before the cache landed).
+  const cached = input.tenant.settings?.["tool_desc"];
+  if (typeof cached === "string" && cached.trim() !== "") return cached;
   try {
     return await computeToolDesc(input.tenant.id);
   } catch {
@@ -531,12 +606,17 @@ export async function runAgent(input: RunAgentInput): Promise<AgentRun> {
       ? mp.internalModel(modelId)
       : mp.resolveModel({ tenantModel: modelId ?? null, litellmKey: input.tenant.litellmKey ?? null });
 
+  // Per-call model request timeout (a wedged/unreachable LiteLLM fails fast so
+  // the handler refunds the reserved credit instead of hanging the request).
+  const timeoutMs = modelRequestTimeoutMs(env);
+
   // (a) classify + rewrite (one cheap pre-call).
   const { smalltalk: classifiedSmalltalk, searchQuery } = await classifyAndRewrite(
     handle,
     mp.name,
     input.message,
     input.providerOptions,
+    timeoutMs,
   );
 
   // (b) layered system prompt.
@@ -565,7 +645,7 @@ export async function runAgent(input: RunAgentInput): Promise<AgentRun> {
   // Skipped when an order is pending confirmation — a terse "ok/yes" must be
   // able to reach create_order, which only exists on the factual (tools) path.
   if (classifiedSmalltalk && !pending) {
-    const draft = await generateSmalltalk(handle, baseSystem, messages, input.providerOptions);
+    const draft = await generateSmalltalk(handle, baseSystem, messages, input.providerOptions, timeoutMs);
     if (!smalltalkTripped(draft.text)) {
       return buildRun({
         mode: input.mode,
@@ -617,7 +697,7 @@ export async function runAgent(input: RunAgentInput): Promise<AgentRun> {
 
   // (d) buffer → §16.4 guards → regenerate once → honest handoff fallback.
   const violations: GuardViolationRecord[] = [];
-  const first = await generateFactual(handle, factualSystem, messages, toolset, input.providerOptions);
+  const first = await generateFactual(handle, factualSystem, messages, toolset, input.providerOptions, timeoutMs);
   const verdict = factualBattery(first, allowedDomains);
 
   let final = first;
@@ -636,6 +716,7 @@ export async function runAgent(input: RunAgentInput): Promise<AgentRun> {
       messages,
       toolset,
       input.providerOptions,
+      timeoutMs,
       note,
     );
     const verdict2 = factualBattery(second, allowedDomains);

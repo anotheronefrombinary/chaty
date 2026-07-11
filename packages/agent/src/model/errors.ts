@@ -33,3 +33,21 @@ export class ModelKeyMissingError extends Error {
     this.modelId = modelId;
   }
 }
+
+/**
+ * A model call (classify/factual/smalltalk generation) exceeded its request
+ * timeout and was aborted — an unreachable or wedged LiteLLM must fail FAST so
+ * the handler refunds the reserved credit instead of hanging the request. Distinct
+ * type so the handler can emit a targeted ops alert (`model_timeout`) and still
+ * degrade to the generic "try again" like any other transient model error.
+ */
+export class ModelTimeoutError extends Error {
+  override readonly name = "ModelTimeoutError";
+  /** The elapsed budget (ms) after which the call was aborted. */
+  readonly timeoutMs: number;
+
+  constructor(timeoutMs: number) {
+    super(`model call aborted after ${timeoutMs}ms request timeout`);
+    this.timeoutMs = timeoutMs;
+  }
+}

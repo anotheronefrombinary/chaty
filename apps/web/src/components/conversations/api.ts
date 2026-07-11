@@ -54,6 +54,14 @@ export interface TranscriptToolCall {
   result?: unknown;
 }
 
+/** §14.7 per-reply grounding trace — surfaced so an operator can debug a wrong answer. */
+export interface ReplyTrace {
+  retrievedChunks: Array<{ content: string; title: string | null; url: string | null; score: number }>;
+  toolResults: Array<{ toolName: string; output: unknown }>;
+  guard: { violated: boolean; regenerated: boolean; violations: Array<{ violation: string; detail: string }> } | null;
+  model: Record<string, unknown>;
+}
+
 export interface TranscriptMessage {
   id: string;
   role: string;
@@ -61,6 +69,8 @@ export interface TranscriptMessage {
   toolCalls: TranscriptToolCall[];
   createdAt: string | null;
   seq: number | null;
+  /** Grounding trace for an assistant reply; null when none was persisted. */
+  trace?: ReplyTrace | null;
 }
 
 export interface ConversationDetail {

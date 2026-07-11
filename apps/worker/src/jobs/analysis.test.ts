@@ -65,6 +65,16 @@ describe("runAnalysisSweep", () => {
     // The returned rows never include PII/summary columns.
     const selectList = q.slice(q.indexOf("select"), q.indexOf("from"));
     expect(selectList).not.toMatch(/summary|customer_name|phone|email|address|content/);
+
+    // PERF (audit): discovery filters + orders on the DENORMALIZED
+    // conversations.last_message_at cursor (conversations_idle_sweep_idx), an
+    // index range scan — NOT a full conversations scan with a per-conversation
+    // max(messages.created_at) aggregate. So the query must read last_message_at
+    // and must NOT touch the messages table at all.
+    expect(q).toContain("c.last_message_at <= now()");
+    expect(q).toContain("order by c.last_message_at asc");
+    expect(q).not.toMatch(/from\s+messages/i);
+    expect(q).not.toMatch(/max\s*\(\s*m\.created_at/i);
   });
 
   it("enqueues nothing when no conversation is idle-and-changed", async () => {

@@ -12,7 +12,7 @@
  * commit so the customer's (and any watching admin's) stream wakes.
  */
 import { conversations, messages, withTenant } from "@chaty/db";
-import { drizzleOperators } from "@chaty/core";
+import { bumpConversationLastMessage, drizzleOperators } from "@chaty/core";
 import type { StreamMessage } from "./channel";
 
 /** Cap on a single replay batch — bounds a cold full-history resume. */
@@ -194,6 +194,7 @@ export async function replyToConversation(
       .values({ tenantId, conversationId, role: "assistant", content: text })
       .returning({ id: messages.id, seq: messages.seq });
     if (!row) throw new Error("replyToConversation: INSERT returned no row");
+    await bumpConversationLastMessage(tx, tenantId, conversationId);
     return { ok: true, messageId: row.id, seq: Number(row.seq) };
   });
 }

@@ -347,4 +347,29 @@ export const TABLE_FIXTURES: Record<string, TableFixture> = {
       question_display: "Do you ship to the moon?",
     }),
   },
+  // ---- hardening (§14.7/observability grounding-trace store) ----
+  // §14.7 per-reply grounding trace — tenant-owned, RLS-isolated like every
+  // other tenant_id table. message_id references the setup-seeded ASSISTANT
+  // message (one trace per reply; the column is UNIQUE). The fixed message_id is
+  // safe for the INSERT-under-GUC-A probe: RLS WITH CHECK rejects the B-owned row
+  // (42501) before the unique index is ever consulted — the same fixed-parent
+  // pattern conversation_tags/end_user_tags rely on. The jsonb payload carries a
+  // NON-EMPTY retrieved-chunk + tool-result (the customer's retrieved context and
+  // the price a tool returned) so the matrix proves a trace holding groundedness
+  // PII is tenant-isolated exactly like the message it explains.
+  reply_traces: {
+    pk: ["id"],
+    row: (t) => ({
+      tenant_id: t.tenantId,
+      message_id: t.messageAssistantId,
+      retrieved_chunks: JSON.stringify([
+        { content: `Tenant ${t.label} price context — vault code ${t.label}-1234`, title: null, url: null, score: 0.91 },
+      ]),
+      tool_results: JSON.stringify([
+        { toolName: "get_business_facts", output: { phone: `+995 32 000 000${t.label === "A" ? "1" : "2"}` } },
+      ]),
+      guard: JSON.stringify({ violated: false, regenerated: false, violations: [] }),
+      model: JSON.stringify({ provider: "mock", modelId: "mock-analysis" }),
+    }),
+  },
 };

@@ -16,7 +16,27 @@
  * transmitted to Sentry. Only opaque ids (tenant_id / conversation_id) are
  * attached, as tags, where a request has resolved them.
  */
-import type { ErrorEvent } from "@sentry/nextjs";
+/**
+ * Minimal structural shape of a Sentry event for the scrubber — declared LOCALLY
+ * so this module has ZERO static reference (not even a type import) to
+ * `@sentry/nextjs`. A type import still forces Turbopack to RESOLVE the SDK's
+ * conditional-exports graph when it compiles any route that transitively imports
+ * this (e.g. every /platform route via guard.ts), which deadlocks the dev
+ * compiler. The runtime SDK is loaded only via `await import("@sentry/nextjs")`
+ * below, gated on the DSN — so the SDK stays fully out of the dormant graph.
+ * baseSentryOptions().beforeSend is typed by the SDK where it's consumed
+ * (sentry.server.config.ts), so this structural type only needs the fields
+ * scrubEvent touches.
+ */
+interface ScrubbableEvent {
+  request?: {
+    data?: unknown;
+    cookies?: unknown;
+    headers?: Record<string, string> | undefined;
+  };
+  user?: unknown;
+}
+type ErrorEvent = ScrubbableEvent;
 
 /** True once SENTRY_DSN is present — the single activation switch. */
 export function sentryEnabled(): boolean {
@@ -66,7 +86,13 @@ export function scrubEvent(event: ErrorEvent): ErrorEvent {
   return event;
 }
 
-/** Init options shared by sentry.server.config.ts and sentry.edge.config.ts. */
+/**
+ * Init options shared by sentry.server.config.ts and sentry.edge.config.ts.
+ * beforeSend is NOT wired here — each config attaches `scrubEvent` itself with
+ * the SDK's own event type (this module stays free of any @sentry type so it
+ * never drags the SDK into a route's dev-compile graph). scrubEvent mutates in
+ * place, so a config does: `beforeSend: (e) => { scrubEvent(e); return e; }`.
+ */
 export function baseSentryOptions() {
   return {
     dsn: process.env["SENTRY_DSN"],
@@ -77,7 +103,6 @@ export function baseSentryOptions() {
     tracesSampleRate: 0,
     // Never let the SDK attach IPs / cookies / user data on its own.
     sendDefaultPii: false,
-    beforeSend: scrubEvent,
   };
 }
 
@@ -100,6 +125,19 @@ export async function tagConversationScope(conversationId: string): Promise<void
   Sentry.getCurrentScope().setTag("conversation_id", conversationId);
 }
 
+/** Optional id/tag context attached to a captured 5xx. All values are opaque. */
+export interface CaptureContext {
+  tenantId?: string | undefined;
+  conversationId?: string | undefined;
+  /**
+   * Extra opaque tags (e.g. { source: "stripe_webhook" }) for the many 5xx
+   * surfaces that never run requireTenant() and so carry no scope tags of their
+   * own — the widget handler, the channel/Stripe webhooks, the owner console.
+   * Keep values id-like: never a message body, email, or credential (§14.5).
+   */
+  tags?: Record<string, string> | undefined;
+}
+
 /**
  * Capture a server-side exception the app has CAUGHT and mapped to a 5xx (so
  * Next's onRequestError never sees it — see guardResponse). Fire-and-forget: the
@@ -108,7 +146,7 @@ export async function tagConversationScope(conversationId: string): Promise<void
  */
 export function captureServerException(
   error: unknown,
-  context?: { tenantId?: string; conversationId?: string },
+  context?: CaptureContext,
 ): void {
   if (!sentryEnabled()) return;
   void (async () => {
@@ -116,6 +154,9 @@ export function captureServerException(
     Sentry.withScope((scope) => {
       if (context?.tenantId) scope.setTag("tenant_id", context.tenantId);
       if (context?.conversationId) scope.setTag("conversation_id", context.conversationId);
+      if (context?.tags) {
+        for (const [key, value] of Object.entries(context.tags)) scope.setTag(key, value);
+      }
       Sentry.captureException(error);
     });
   })();

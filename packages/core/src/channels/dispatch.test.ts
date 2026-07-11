@@ -8,10 +8,11 @@
 import { closePools, conversations, getAppDb, orders, tenants, withTenant } from "@chaty/db";
 import { confirmOrder, createProduct, previewOrder, type ConfirmOrderResult } from "@chaty/core";
 import { randomUUID } from "node:crypto";
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { drizzleOperators } from "../products/operators";
 import { dispatchInbound } from "./dispatch";
 import { getChannelPendingOrder } from "./store";
+import * as store from "./store";
 import type {
   ChannelAgentRunInput,
   ChannelAgentRunner,
@@ -215,6 +216,33 @@ describe("dispatchInbound — model failure refunds the reservation", () => {
       dispatchInbound({ tenant: tenantView(tenantId), connection: connectionView(tenantId), inbound, runAgent: boom }),
     ).rejects.toThrow("model exploded");
     // Reserved -1 then refunded +1 → net 0.
+    expect(await balanceOf(tenantId)).toBe(3);
+  });
+
+  it("refunds when a post-reservation DB read throws BEFORE the model call (credit-leak fix)", async () => {
+    // Regression: reserveChannelCredit already committed the -1 charge; a failure
+    // in the history/pending-order reads or the inbound persist (all now inside
+    // the refund-compensated try) must not leak the credit. Spy the history read
+    // to throw — a stand-in for any post-reservation DB hiccup on the channel path.
+    const tenantId = await makeTenant(3);
+    const runner = fakeRunner();
+    const spy = vi
+      .spyOn(store, "getChannelHistory")
+      .mockRejectedValueOnce(new Error("history read failed"));
+    try {
+      await expect(
+        dispatchInbound({
+          tenant: tenantView(tenantId),
+          connection: connectionView(tenantId),
+          inbound,
+          runAgent: runner,
+        }),
+      ).rejects.toThrow("history read failed");
+    } finally {
+      spy.mockRestore();
+    }
+    // The agent never ran, and the reserved credit was refunded (net 0 → 3).
+    expect(runner.calls.length).toBe(0);
     expect(await balanceOf(tenantId)).toBe(3);
   });
 });

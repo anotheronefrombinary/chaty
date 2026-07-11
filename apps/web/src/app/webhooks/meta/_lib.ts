@@ -41,6 +41,11 @@ import {
   type DispatchInboundInput,
 } from "@chaty/core";
 import { channelConnections, dangerouslyCrossTenantDb, tenants } from "@chaty/db";
+// Relative value imports (vitest doesn't resolve "@/*" for runtime imports here).
+import { captureServerException } from "../../../lib/observability";
+import { createLogger, errorFields, LOG_SOURCE } from "../../../lib/log";
+
+const channelLog = createLogger(LOG_SOURCE.channelMeta);
 
 /** The two Meta channels this webhook serves. */
 export type MetaPlatform = "messenger" | "instagram";
@@ -193,7 +198,8 @@ export async function handleMetaWebhook(
     try {
       resolution = await deps.resolveConnection(platform, pageId);
     } catch (err) {
-      console.error("meta webhook: connection resolution error", { platform, err });
+      channelLog.error("connection_resolution_error", { platform, ...errorFields(err) });
+      captureServerException(err, { tags: { source: "meta_webhook", platform } });
       continue;
     }
     if (!resolution) continue; // not our page, disabled, or undecryptable credential
@@ -206,7 +212,7 @@ export async function handleMetaWebhook(
         try {
           seen = await deps.dedupe(inbound.externalMessageId);
         } catch (err) {
-          console.error("meta webhook: dedupe error", { platform, err });
+          channelLog.error("dedupe_error", { platform, ...errorFields(err) });
         }
         if (seen) continue;
       }
@@ -221,12 +227,22 @@ export async function handleMetaWebhook(
         if (result.status === "replied" && result.text) {
           const sendRes = await adapter.sendMessage(resolution.connection, inbound.externalUserId, result.text);
           if (sendRes.ok) delivered++;
-          else console.error("meta webhook: send failed", { platform, error: sendRes.error });
+          else channelLog.warn("send_failed", { platform, error: sendRes.error });
         }
       } catch (err) {
         // dispatchInbound persists the inbound + refunds any reserved credit
-        // before rethrowing; swallow so Meta does not retry the whole batch.
-        console.error("meta webhook: dispatch error", { platform, err });
+        // before rethrowing; swallow so Meta does not retry the whole batch. It
+        // is still an unexpected failure — log it structured and route it to
+        // Sentry (§14.5), which the swallowed 200 would otherwise hide.
+        channelLog.error("dispatch_error", {
+          platform,
+          tenantId: resolution.tenant.id,
+          ...errorFields(err),
+        });
+        captureServerException(err, {
+          tenantId: resolution.tenant.id,
+          tags: { source: "meta_webhook", platform },
+        });
       }
     }
   }
@@ -281,7 +297,7 @@ export async function resolveMetaConnection(
     .limit(2);
   if (rows.length === 0) return null;
   if (rows.length > 1) {
-    console.error("meta webhook: ambiguous connection (same page in multiple tenants)", { platform, pageId });
+    channelLog.error("ambiguous_connection", { platform, pageId });
   }
   const row = rows[0]!;
 

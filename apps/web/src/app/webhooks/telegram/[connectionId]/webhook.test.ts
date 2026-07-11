@@ -13,7 +13,7 @@
  *     no-op (never a crash), and a real ENCRYPTED connection resolves + verifies.
  */
 import { randomUUID } from "node:crypto";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import {
   channelConnections,
   closePools,
@@ -35,6 +35,13 @@ import {
   type ConfirmOrderResult,
   type TelegramBotClientFactory,
 } from "@chaty/core";
+// The webhook's 5xx path routes through captureServerException (§14.5). Spy on it
+// so the test proves the wiring without loading the Sentry SDK.
+vi.mock("../../../../lib/observability", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../../../lib/observability")>();
+  return { ...actual, captureServerException: vi.fn() };
+});
+import { captureServerException } from "../../../../lib/observability";
 import { handleCustomerTelegramWebhook } from "./_lib";
 
 const db = getAppDb();
@@ -193,6 +200,42 @@ describe("handleCustomerTelegramWebhook", () => {
     expect(convo?.channel).toBe("telegram");
     expect(await messageCount(tenantId, convo!.id, "user")).toBe(1);
     expect(await messageCount(tenantId, convo!.id, "assistant")).toBe(1);
+  });
+
+  it("a dispatch failure (5xx) is logged AND routed through Sentry capture", async () => {
+    vi.mocked(captureServerException).mockClear();
+    const tenantId = await makeTenant(5);
+    const connectionId = await encryptedConnection(tenantId);
+    const { adapter, sends } = spyAdapter();
+    const updateId = ++seq;
+    track(connectionId, updateId);
+
+    const res = await handleCustomerTelegramWebhook(
+      connectionId,
+      JSON.stringify(textUpdate(updateId, 555, "hi")),
+      SECRET,
+      {
+        adapter,
+        runAgent: fakeRunner(),
+        // The injected dispatcher throws (the dispatcher's transient-failure
+        // contract: it refunds, then rethrows) → the webhook answers 500.
+        dispatch: async () => {
+          throw new Error("dispatch boom");
+        },
+        releaseDedupe: async () => {},
+      },
+    );
+
+    expect(res.status).toBe(500);
+    expect(res.body).toEqual({ error: "processing_error" });
+    expect(sends).toHaveLength(0);
+    expect(vi.mocked(captureServerException)).toHaveBeenCalledWith(
+      expect.any(Error),
+      expect.objectContaining({
+        tenantId,
+        tags: expect.objectContaining({ source: "telegram_webhook", connection_id: connectionId }),
+      }),
+    );
   });
 
   it("rejects a secret_token mismatch with 401 and sends nothing", async () => {

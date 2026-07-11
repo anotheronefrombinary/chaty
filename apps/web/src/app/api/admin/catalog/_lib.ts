@@ -278,14 +278,18 @@ export async function disconnectCatalog(
 // ---------------------------------------------------------------------------
 
 /** Injectable enqueue seam: defaults to the real pg-boss producer; tests pass a spy. */
-export type SendSyncJob = (payload: {
-  tenantId: string;
-  connectionId: string;
-  platform: CatalogPlatform;
-  trigger: "manual";
-}) => Promise<string | null>;
+export type SendSyncJob = (
+  payload: {
+    tenantId: string;
+    connectionId: string;
+    platform: CatalogPlatform;
+    trigger: "manual";
+  },
+  options?: { singletonKey?: string },
+) => Promise<string | null>;
 
-const defaultSendSyncJob: SendSyncJob = (payload) => sendJob("sync", payload);
+const defaultSendSyncJob: SendSyncJob = (payload, options) =>
+  sendJob("sync", payload, options);
 
 export type EnqueueSyncResult =
   | { ok: true; jobId: string | null; platform: CatalogPlatform }
@@ -294,6 +298,15 @@ export type EnqueueSyncResult =
 /**
  * Enqueue one manual full sync for a connection. Verifies ownership first (a
  * foreign/missing id → not_found → 404) so a tenant can only sync its own store.
+ *
+ * CONCURRENCY (§11.2): the job is keyed with a pg-boss singletonKey of the
+ * connection id so a manual "Sync now" coalesces with an already-queued nightly
+ * sync for the SAME connection instead of running as a second, concurrent full
+ * sync — two syncs racing the same store hit a findExisting→createProduct TOCTOU
+ * that flips the connection to a spurious `failed`. When a job for this key is
+ * already queued, the send is deduplicated (returns a null jobId) rather than
+ * enqueuing a duplicate. (syncCatalog itself is also hardened to treat a raced
+ * unique-violation as a benign concurrent create; see @chaty/core catalog/sync.)
  */
 export async function enqueueCatalogSync(
   tenantId: string,
@@ -302,11 +315,14 @@ export async function enqueueCatalogSync(
 ): Promise<EnqueueSyncResult> {
   const meta = await getConnectionMeta(tenantId, connectionId);
   if (!meta) return { ok: false, error: "not_found" };
-  const jobId = await send({
-    tenantId,
-    connectionId: meta.id,
-    platform: meta.platform,
-    trigger: "manual",
-  });
+  const jobId = await send(
+    {
+      tenantId,
+      connectionId: meta.id,
+      platform: meta.platform,
+      trigger: "manual",
+    },
+    { singletonKey: meta.id },
+  );
   return { ok: true, jobId, platform: meta.platform };
 }

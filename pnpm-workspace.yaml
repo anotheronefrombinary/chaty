@@ -6,6 +6,13 @@ allowBuilds:
   '@sentry/cli': true
   esbuild: true # tsx / drizzle-kit / vitest toolchain
   sharp: true # next/image optimization
+# Supply-chain cooldown (final-audit supply-chain finding: this was inert — the
+# exclude list below did nothing without a base age). New releases younger than
+# this (minutes; 1440 = 24h) are held back at resolution time, blunting the
+# fresh-compromised-release attack window. Resolution-time only: it does NOT
+# affect `pnpm install --frozen-lockfile` (already-pinned versions install as-is),
+# so CI stays green. The exclude list unblocks specific vetted pins.
+minimumReleaseAge: 1440
 minimumReleaseAgeExclude:
   - lucide-react@1.24.0
   - '@ai-sdk/gateway@4.0.15'

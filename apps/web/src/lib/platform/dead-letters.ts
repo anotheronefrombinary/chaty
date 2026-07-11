@@ -45,6 +45,14 @@ export interface DeadLetterJob {
   /** Our re-enqueue marker written into the job's output, if re-enqueued from here. */
   reenqueuedAt: string | null;
   reenqueuedTo: string | null;
+  /**
+   * WHY the original job failed — the serialize-error {name, message} pg-boss
+   * copied into the dead-letter job's `output` when it exhausted retries. This is
+   * what makes a DLQ row debuggable ("was it a timeout, a bad payload, a DB
+   * error?") instead of an opaque payload dump. Null when unknown (e.g. a
+   * force-terminal job carrying no error, or a pre-fix legacy row).
+   */
+  failureReason: { message: string; name: string | null } | null;
 }
 
 export interface DeadLetterListResult {
@@ -78,6 +86,23 @@ function reenqueueMarker(output: unknown): { at: string | null; to: string | nul
     return { at, to };
   }
   return { at: null, to: null };
+}
+
+/**
+ * Extract the failure reason from a dead-letter job's `output`. When a job
+ * exhausts retries, pg-boss copies the original job's failure `output` (a
+ * serialize-error object, shape {name, message, stack, …}) into the new
+ * dead_letter job's output (verified in pg-boss 12.25.1 dist/plans.js
+ * `failJobsBody` → `dlq_jobs`). Re-enqueue MERGES its marker into that same
+ * output (|| jsonb) so the error keys survive; this reads them back.
+ */
+export function failureReason(output: unknown): { message: string; name: string | null } | null {
+  if (!output || typeof output !== "object" || Array.isArray(output)) return null;
+  const o = output as Record<string, unknown>;
+  const message = typeof o.message === "string" && o.message.trim() !== "" ? o.message : null;
+  const name = typeof o.name === "string" && o.name.trim() !== "" ? o.name : null;
+  if (!message && !name) return null;
+  return { message: message ?? name!, name };
 }
 
 /**
@@ -121,6 +146,7 @@ export async function listDeadLetters(limit = 100): Promise<DeadLetterListResult
       completedOn: iso(r.completed_on),
       reenqueuedAt: marker.at,
       reenqueuedTo: marker.to,
+      failureReason: failureReason(r.output),
     };
   });
   return { workerInitialized: true, jobs };
@@ -186,9 +212,12 @@ export async function reenqueueDeadLetter(jobId: string): Promise<ReenqueueResul
     const newId = insRes.rows[0]?.id;
     if (!newId) return { ok: false, reason: "not_found" } as const;
 
+    // MERGE the marker into the existing output (|| jsonb) rather than replacing
+    // it, so the original failure error pg-boss stored there (name/message/stack)
+    // survives — the list still shows WHY it failed after a re-enqueue.
     await tx.execute(sql`
       update pgboss.job
-         set output = jsonb_build_object(
+         set output = coalesce(output, '{}'::jsonb) || jsonb_build_object(
                'reenqueued_at', now(),
                'reenqueued_to', ${job.source_name}::text,
                'new_job_id', ${newId}::text

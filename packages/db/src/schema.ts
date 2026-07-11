@@ -420,11 +420,54 @@ export const conversations = pgTable(
     /** [{product_id, name}] the model detected in the thread; powers dashboards */
     productsMentioned: jsonb("products_mentioned"),
     analyzedAt: timestamp("analyzed_at", { withTimezone: true }),
+    /**
+     * §11.4/§14.7 DENORMALIZED last-activity cursor: the created_at of the most
+     * recent message in this conversation, maintained on EVERY message insert
+     * (the widget/channel/inbox message writers stamp it). It exists so the two
+     * hot activity-ordered scans stop aggregating max(messages.created_at) per
+     * conversation (O(all conversations × their messages)) and become
+     * index-driven:
+     *   - the §15.2 inbox list  → `order by last_message_at desc`
+     *     (conversations_tenant_last_msg_idx);
+     *   - the §11.4 idle-analysis sweep → `where channel <> 'playground' and
+     *     last_message_at <= now() - interval '10 min'`
+     *     (conversations_idle_sweep_idx).
+     * NULLABLE by construction — a just-created conversation with no message yet
+     * has none — and backfilled once from max(messages.created_at) in its
+     * migration. It is a CACHE for ordering/sweeping only: never trust it for
+     * anything money- or isolation-related; the authoritative per-message order
+     * is (conversation_id, messages.seq).
+     */
+    lastMessageAt: timestamp("last_message_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
   },
-  (t) => [tenantIsolation()],
+  (t) => [
+    // §15.2 inbox list: `where tenant_id = $ and channel <> 'playground'
+    // order by last_message_at desc limit N`. NULLS LAST so message-less
+    // conversations sink to the bottom of a descending activity list rather
+    // than floating to the top (Postgres defaults NULLS FIRST for DESC).
+    index("conversations_tenant_last_msg_idx").on(
+      t.tenantId,
+      t.lastMessageAt.desc().nullsLast(),
+    ),
+    // §14.6 retention: indexes BOTH the orphan-sweep anti-join
+    // (`not exists (select 1 from conversations c where c.end_user_id = e.id)`)
+    // AND the end_users ON DELETE CASCADE fan-out — the audit flagged this FK as
+    // unindexed, so each deleted end_user forced a seq scan of conversations.
+    index("conversations_end_user_idx").on(t.endUserId),
+    // §11.4 idle-analysis sweep — the CROSS-TENANT discovery (BYPASSRLS ops role,
+    // ids only) scans `where channel <> 'playground' and last_message_at <=
+    // cutoff order by last_message_at asc limit 500`. tenant_id is unconstrained
+    // there, so the tenant-leading composite index above cannot serve it; this
+    // partial index (playground rows are never analyzed, so they are excluded to
+    // keep it small) drives that range scan + ordering directly.
+    index("conversations_idle_sweep_idx")
+      .on(t.lastMessageAt)
+      .where(sql`channel <> 'playground'`),
+    tenantIsolation(),
+  ],
 );
 
 /**
@@ -501,6 +544,71 @@ export const messages = pgTable(
   ],
 );
 
+/**
+ * §14.7 / observability — the per-reply GROUNDING TRACE store. When "the AI gave
+ * a wrong price" is reported, this table is what makes it debuggable: it captures
+ * the agent run's `debug` payload (packages/agent AgentRunDebug) for a persisted
+ * NON-playground assistant turn — what the model retrieved, what the tools
+ * returned, whether the §16.4 guards fired, and which model produced it.
+ *
+ * A SEPARATE CHILD TABLE (not a messages.trace column) on purpose: messages is
+ * the hottest table in the schema (inbox lists, SSE resume, analysis/metrics
+ * aggregates all scan it), and a trace is a fat, write-once, rarely-read jsonb
+ * blob — folding it into messages would bloat every hot row read and its TOAST
+ * churn. As a child it also retention-sweeps for free: the message → conversation
+ * cascade carries the trace with it (ON DELETE CASCADE below), so §14.6 erasure
+ * and the nightly retention sweep wipe traces with their message, no extra step.
+ *
+ * ONE trace per assistant message: message_id is UNIQUE, and the writer upserts
+ * ON CONFLICT (message_id) so a retried persist never duplicates.
+ *
+ * TENANT-OWNED — tenant_id + ENABLE + FORCE RLS + tenant_isolation, the same
+ * universal invariant as every other tenant table. The reply writer already runs
+ * inside withTenant(tenantId) (it is the same unit that inserts the assistant
+ * message), so the GUC is naturally present and WITH CHECK passes with no bypass.
+ * A trace holds a customer's retrieved content + tool outputs, so it is exactly
+ * as tenant-private as the message it explains.
+ */
+export const replyTraces = pgTable(
+  "reply_traces",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    /** child table still carries tenant_id — a trace is PII and must be safe to read without a join */
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    /** the assistant message this trace explains (= the reservation replyId). UNIQUE: one trace per reply. */
+    messageId: uuid("message_id")
+      .notNull()
+      .references(() => messages.id, { onDelete: "cascade" }),
+    /** debug.retrievedChunks — [{content, title, url, score}] the §7.2 retrieval surfaced this turn */
+    retrievedChunks: jsonb("retrieved_chunks").notNull().default(sql`'[]'::jsonb`),
+    /** debug.toolResults — [{toolName, output}] every tool call's result (the price the tool actually returned) */
+    toolResults: jsonb("tool_results").notNull().default(sql`'[]'::jsonb`),
+    /**
+     * debug.guard — {violated, regenerated, violations[]} on a factual turn;
+     * NULL on a smalltalk turn where the §16.4 battery never ran.
+     */
+    guard: jsonb("guard"),
+    /**
+     * debug.model — {provider, modelId} that produced the reply. jsonb (not two
+     * columns) so the writer can widen it (e.g. add rewrittenQuery/smalltalk/
+     * usage) without a migration; the four columns above are the frozen contract.
+     */
+    model: jsonb("model").notNull().default(sql`'{}'::jsonb`),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    // One trace per assistant message; also the ON CONFLICT target for the
+    // idempotent upsert AND the index the messages ON DELETE CASCADE needs to
+    // find a message's trace without a seq scan.
+    uniqueIndex("reply_traces_message_idx").on(t.messageId),
+    tenantIsolation(),
+  ],
+);
+
 export const creditLedger = pgTable(
   "credit_ledger",
   {
@@ -528,6 +636,17 @@ export const creditLedger = pgTable(
     uniqueIndex("ledger_purchase_ref")
       .on(t.ref)
       .where(sql`reason = 'purchase'`),
+    // §5.7 durable double-expiry backstop (mirrors ledger_purchase_ref): at most
+    // one FIFO credit-expiry settlement per (tenant, period). The expiry ref is
+    // 'expiry:YYYY-MM' — shared across tenants for the same month, so the index
+    // MUST lead with tenant_id. expireCreditsForTenant already serializes with a
+    // per-(tenant,period) pg_advisory_xact_lock; this index is the belt-and-
+    // suspenders that makes a second settlement structurally impossible even if
+    // that lock is ever refactored away. Partial on reason='expiry' so ai_reply /
+    // refund rows (which legitimately share a ref) are unaffected.
+    uniqueIndex("ledger_expiry_ref")
+      .on(t.tenantId, t.ref)
+      .where(sql`reason = 'expiry'`),
     tenantIsolation(),
   ],
 );

@@ -19,6 +19,15 @@ export {
 export { BillingNotConfigured, isBillingNotConfigured } from "./errors";
 
 export {
+  MODEL_PRICES,
+  DEFAULT_PRICED_MODEL,
+  priceForModel,
+  estimateReplyCostUsd,
+  type ModelPrice,
+  type ReplyUsage,
+} from "./pricing";
+
+export {
   grantCredits,
   grantAdjustment,
   type GrantReason,
