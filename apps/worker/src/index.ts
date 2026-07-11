@@ -24,19 +24,28 @@ import { PgBoss } from "pg-boss";
 import { loadEnv, requireEnv } from "./env.js";
 import { ALLOWANCE_SWEEP_CRON } from "./jobs/allowance.js";
 import { ANALYSIS_SWEEP_CRON, setAnalysisEnqueuer } from "./jobs/analysis.js";
+import { EXPIRY_SWEEP_CRON } from "./jobs/expiry.js";
+import { FAQ_SUGGESTION_CRON } from "./jobs/faq-suggestion.js";
 import { INGEST_RECRAWL_CRON, setIngestEnqueuer } from "./jobs/ingest.js";
+import { TENANT_DAILY_CRON } from "./jobs/reconciliation.js";
 import { queueRegistry } from "./jobs/registry.js";
+import { RETENTION_SWEEP_CRON } from "./jobs/retention.js";
 import { ROLLUP_CRON } from "./jobs/rollup.js";
 import { SYNC_NIGHTLY_CRON, setSyncEnqueuer } from "./jobs/sync.js";
 import {
   QUEUES,
   type AllowancePayload,
   type AnalysisPayload,
+  type ExpiryPayload,
+  type FaqSuggestionPayload,
   type IngestPayload,
+  type RetentionPayload,
   type RollupPayload,
   type SyncPayload,
+  type TenantDailyPayload,
 } from "./jobs/types.js";
 import { errorFields, log } from "./log.js";
+import { captureWorkerException, flushSentry, initSentry } from "./sentry.js";
 
 /** Grace window for in-flight jobs on SIGTERM/SIGINT before a hard stop. */
 const SHUTDOWN_TIMEOUT_MS = 30_000;
@@ -78,20 +87,27 @@ function installProcessHandlers(boss: PgBoss): void {
   }
 
   // Crash-safe by policy: after an unhandled rejection or exception the
-  // process state is unknown — log structured context and exit non-zero so
-  // the supervisor (systemd/compose) restarts a clean instance.
+  // process state is unknown — log structured context, report to Sentry (§14.5),
+  // and exit non-zero so the supervisor (systemd/compose) restarts a clean
+  // instance. flushSentry() drains the event first (≤2s when Sentry is on;
+  // instant no-op when off, so the fast crash-exit is preserved).
   process.on("unhandledRejection", (reason) => {
     log.error("unhandled promise rejection — exiting for supervisor restart", errorFields(reason));
-    process.exit(1);
+    captureWorkerException(reason);
+    void flushSentry().finally(() => process.exit(1));
   });
   process.on("uncaughtException", (err) => {
     log.error("uncaught exception — exiting for supervisor restart", errorFields(err));
-    process.exit(1);
+    captureWorkerException(err);
+    void flushSentry().finally(() => process.exit(1));
   });
 }
 
 async function main(): Promise<void> {
   loadEnv();
+  // Error tracking (§14.5) — no-op unless SENTRY_DSN is set. Init before the
+  // crash handlers so a very-early exception can still be reported.
+  const sentryOn = initSentry();
   const bootCheck = process.argv.includes("--boot-check");
 
   const boss = new PgBoss({
@@ -104,6 +120,7 @@ async function main(): Promise<void> {
   // handled or the EventEmitter would crash the process.
   boss.on("error", (error) => {
     log.error("pg-boss error", errorFields(error));
+    captureWorkerException(error, { queue: "pgboss" });
   });
   boss.on("warning", (warning) => {
     log.warn("pg-boss warning", { warning });
@@ -178,6 +195,51 @@ async function main(): Promise<void> {
     { tz: "UTC" },
   );
 
+  // Nightly data-retention sweep (SPEC §14.6) at 03:30 UTC: the handler calls
+  // @chaty/core runRetentionSweep() directly (self-contained discovery + per-tenant
+  // work, like allowance) — scrubs old orders' PII, hard-deletes conversations past
+  // each tenant's settings.retention_days, sweeps orphaned end_users. Idempotent.
+  await boss.schedule(
+    QUEUES.retention,
+    RETENTION_SWEEP_CRON,
+    { trigger: "nightly-sweep" } satisfies RetentionPayload,
+    { tz: "UTC" },
+  );
+
+  // Nightly reconciliation leg-2 + tenant_daily rollup (SPEC §5.6/§14.7) at 03:30
+  // UTC, after leg-1's 03:00 rollup: reconcileTenantDaily() reconciles
+  // messages.cost_usd vs per-tenant LiteLLM spend, writes the §14.7 rollup, and
+  // pushes 5× spend anomalies to the owner's Telegram (all cross-tenant BYPASSRLS
+  // in @chaty/core). Self-contained, no fan-out enqueuer.
+  await boss.schedule(
+    QUEUES.tenantDaily,
+    TENANT_DAILY_CRON,
+    { trigger: "nightly" } satisfies TenantDailyPayload,
+    { tz: "UTC" },
+  );
+
+  // Monthly 12-month FIFO credit-expiry sweep (SPEC §5.7) on the 1st at 01:30 UTC:
+  // expireCreditsDue() replays each tenant's ordered ledger, writes reason='expiry'
+  // rows for over-aged credits, and decrements the cached balance in one tx.
+  // Idempotent per calendar month via the per-tenant 'expiry:YYYY-MM' ref.
+  await boss.schedule(
+    QUEUES.expiry,
+    EXPIRY_SWEEP_CRON,
+    { trigger: "monthly" } satisfies ExpiryPayload,
+    { tz: "UTC" },
+  );
+
+  // Nightly FAQ-flywheel sweep (SPEC §16.6) at 03:45 UTC, after the 03:00 rollup:
+  // draftFaqSuggestionsDue() clusters recurring knowledge-gap misses per tenant and
+  // upserts one pending FAQ draft per cluster for the owner to approve. Idempotent
+  // via the per-question upsert; no model call (the docs don't answer these).
+  await boss.schedule(
+    QUEUES.faqSuggestion,
+    FAQ_SUGGESTION_CRON,
+    { trigger: "nightly" } satisfies FaqSuggestionPayload,
+    { tz: "UTC" },
+  );
+
   log.info("chaty worker up", {
     queues: queueRegistry.map((q) => ({
       name: q.name,
@@ -189,10 +251,15 @@ async function main(): Promise<void> {
       { queue: QUEUES.analysis, cron: ANALYSIS_SWEEP_CRON, tz: "UTC" },
       { queue: QUEUES.sync, cron: SYNC_NIGHTLY_CRON, tz: "UTC" },
       { queue: QUEUES.allowance, cron: ALLOWANCE_SWEEP_CRON, tz: "UTC" },
+      { queue: QUEUES.retention, cron: RETENTION_SWEEP_CRON, tz: "UTC" },
+      { queue: QUEUES.tenantDaily, cron: TENANT_DAILY_CRON, tz: "UTC" },
+      { queue: QUEUES.expiry, cron: EXPIRY_SWEEP_CRON, tz: "UTC" },
+      { queue: QUEUES.faqSuggestion, cron: FAQ_SUGGESTION_CRON, tz: "UTC" },
     ],
     pgbossSchemaVersion: await boss.schemaVersion(),
     node: process.version,
     pid: process.pid,
+    sentry: sentryOn ? "enabled" : "disabled",
   });
 
   if (bootCheck) {
@@ -204,5 +271,7 @@ try {
   await main();
 } catch (err) {
   log.error("worker failed to start", errorFields(err));
+  captureWorkerException(err);
+  await flushSentry();
   process.exit(1);
 }

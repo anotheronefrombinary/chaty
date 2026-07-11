@@ -28,6 +28,8 @@ export const WIDGET_SETTINGS_KEYS = {
   launcherPosition: "launcher_position",
   allowedDomains: "allowed_domains",
   locale: "locale",
+  /** §14.3 per-tenant image-upload toggle (default on when the platform bucket is set). */
+  imageUploads: "image_uploads_enabled",
 } as const;
 
 /** The public config the widget frontend renders (SPEC §6 / §15.3). */
@@ -40,6 +42,17 @@ export interface PublicWidgetConfig {
   suggestedQuestions: string[];
   launcherPosition: LauncherPosition;
   locale?: string;
+  /**
+   * §14.3 image uploads: present + true only when the platform bucket is
+   * configured AND the tenant hasn't turned it off. Omitted (falsy) otherwise —
+   * the composer shows the attach button only when this is true.
+   */
+  uploadsEnabled?: boolean;
+}
+
+/** The per-tenant image-upload toggle (§14.3). Default on; only an explicit false disables. */
+export function readUploadsToggle(settings: Record<string, unknown> | null | undefined): boolean {
+  return settings?.[WIDGET_SETTINGS_KEYS.imageUploads] !== false;
 }
 
 /** Sane platform defaults — used whenever a tenant hasn't set a field. */
@@ -72,6 +85,7 @@ function nonEmptyString(value: unknown): string | null {
 export function resolveWidgetConfig(
   name: string,
   settings: Record<string, unknown> | null | undefined,
+  opts?: { uploadsEnabled?: boolean },
 ): PublicWidgetConfig {
   const s = settings ?? {};
 
@@ -114,6 +128,10 @@ export function resolveWidgetConfig(
 
   const locale = nonEmptyString(s[WIDGET_SETTINGS_KEYS.locale]);
   if (locale) config.locale = locale;
+
+  // Only surface the flag when uploads are actually available — absent (not
+  // `false`) otherwise, so callers/tests treat it exactly like `locale`.
+  if (opts?.uploadsEnabled) config.uploadsEnabled = true;
 
   return config;
 }

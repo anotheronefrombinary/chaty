@@ -136,11 +136,25 @@ export const TABLE_FIXTURES: Record<string, TableFixture> = {
   },
   messages: {
     pk: ["id"],
+    // §14.3 customer image uploads land in messages.attachments (jsonb, NOT NULL
+    // default '[]'). The fixture carries a NON-EMPTY attachments payload in the
+    // frozen [{type:'image', url, mime, bytes}] shape so the RLS matrix proves a
+    // message row holding attachment PII is tenant-isolated (read/insert/update)
+    // exactly like every other column — a stored image ref must never cross
+    // tenants any more than the message body does.
     row: (t) => ({
       tenant_id: t.tenantId,
       conversation_id: t.conversationId,
       role: "user",
       content: `fixture message ${nonce()}`,
+      attachments: JSON.stringify([
+        {
+          type: "image",
+          url: `https://uploads.isolation.test/${t.slug}/${nonce()}.png`,
+          mime: "image/png",
+          bytes: 2048,
+        },
+      ]),
     }),
   },
   credit_ledger: {
@@ -306,6 +320,31 @@ export const TABLE_FIXTURES: Record<string, TableFixture> = {
       to_plan: "starter",
       actor: `iso-admin-${nonce()}`,
       reason: "isolation fixture",
+    }),
+  },
+  // ---- final-audit punch-list (§14.7 owner analytics) ----
+  // §14.7 owner-analytics nightly rollup — tenant-owned (RLS-isolated) like every
+  // other tenant_id table. Composite pk (tenant_id, day); every aggregate column
+  // is NOT NULL DEFAULT 0, so a minimal valid row is just tenant_id + day (A and
+  // B differ by tenant_id, so a shared fixed day never collides on the pk). The
+  // real writer is the nightly rollup on the BYPASSRLS ops role; this fixture
+  // only proves per-tenant RLS on the read path.
+  tenant_daily: {
+    pk: ["tenant_id", "day"],
+    row: (t) => ({
+      tenant_id: t.tenantId,
+      day: "2026-01-01",
+    }),
+  },
+  // §16.6 FAQ-flywheel draft queue — tenant-owned, RLS-isolated. Unique key is
+  // (tenant_id, question); A and B differ by tenant_id so a fixed question never
+  // collides. question + question_display are NOT NULL.
+  faq_drafts: {
+    pk: ["id"],
+    row: (t) => ({
+      tenant_id: t.tenantId,
+      question: "do you ship to the moon",
+      question_display: "Do you ship to the moon?",
     }),
   },
 };

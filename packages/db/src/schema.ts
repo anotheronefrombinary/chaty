@@ -17,6 +17,7 @@ import {
   bigint,
   boolean,
   customType,
+  date,
   foreignKey,
   index,
   integer,
@@ -426,6 +427,26 @@ export const conversations = pgTable(
   (t) => [tenantIsolation()],
 );
 
+/**
+ * SPEC §14.3 — a customer image upload persisted on a message. The widget
+ * uploads to the R2 bucket (5 MB, jpeg/png/webp, EXIF stripped), and the stored
+ * object's URL + metadata ride here; the agent passes each as an image part to a
+ * vision-capable model via LiteLLM. Field names are the frozen punch-list
+ * contract ({type, url, mime, bytes}) — distinct from the channel-adapter
+ * `InboundAttachment` (@chaty/core), which is the inbound-parse shape, not the
+ * persisted one. v1 only mints `type:'image'`; the union stays open for future
+ * media types.
+ */
+export interface MessageAttachment {
+  type: "image";
+  /** the stored R2 object URL (server-generated; never client-supplied raw) */
+  url: string;
+  /** image/jpeg | image/png | image/webp */
+  mime: string;
+  /** stored object size in bytes */
+  bytes: number;
+}
+
 export const messages = pgTable(
   "messages",
   {
@@ -441,6 +462,16 @@ export const messages = pgTable(
     role: text("role").notNull(),
     content: text("content"),
     toolCalls: jsonb("tool_calls"),
+    /**
+     * §14.3 customer image uploads: [{type:'image', url, mime, bytes}]. NOT NULL
+     * default '[]' so every existing row backfills to the empty array and no
+     * reader ever special-cases null. $type pins the frozen contract above so
+     * the widget upload handler and the vision agent can't write a bad shape.
+     */
+    attachments: jsonb("attachments")
+      .$type<MessageAttachment[]>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
     /** §14.2; excluded from client analytics */
     isPlayground: boolean("is_playground").notNull().default(false),
     inputTokens: integer("input_tokens"),
@@ -1196,6 +1227,110 @@ export const planEvents = pgTable(
   },
   (t) => [
     index("plan_events_tenant_idx").on(t.tenantId, t.createdAt),
+    tenantIsolation(),
+  ],
+);
+
+/**
+ * SPEC §14.7 — owner-analytics nightly rollup. One row per (tenant, day),
+ * materializing what the dashboard previously computed on the fly (the audit's
+ * missing-table finding). Built from `messages` + `credit_ledger` by the nightly
+ * rollup job so the owner dashboard (margin per tenant, 14-day usage slope, model
+ * cost mix) and the daily-cost anomaly alert read a cheap pre-aggregated table.
+ *
+ * TENANT-OWNED — tenant_id + ENABLE + FORCE RLS + tenant_isolation, the same
+ * universal invariant as every other tenant table (per-tenant analytics belong
+ * to the tenant). Two asymmetric paths:
+ *  - WRITE: the nightly rollup is a SANCTIONED §3 cross-tenant writer — it runs
+ *    on the BYPASSRLS chaty_ops role (rollups/reconciliation/platform-analytics
+ *    are exactly the cross-tenant work §3 carves out for that role), upserting
+ *    every tenant's row `ON CONFLICT (tenant_id, day) DO UPDATE`. It is NEVER a
+ *    request handler and NEVER a per-tenant job.
+ *  - READ: the owner dashboard reads inside withTenant(tenantId), so a tenant
+ *    only ever sees its own daily rows through RLS.
+ * cost_usd is numeric(12,6) — reconciled against per-tenant LiteLLM spend
+ * (§5.6/§14.7); a wider precision than messages.cost_usd's per-row (10,6) so a
+ * full day's summed spend can't overflow. Aggregate columns are NOT NULL
+ * DEFAULT 0 (a zero-activity day is a real, explicit row, not NULLs).
+ * The composite PRIMARY KEY (tenant_id, day) is also the (tenant_id, day) btree
+ * index every §14.7 read path uses (`where tenant_id = $1 and day >= …`), and
+ * the upsert conflict target.
+ */
+export const tenantDaily = pgTable(
+  "tenant_daily",
+  {
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    /** the UTC calendar day this row aggregates */
+    day: date("day").notNull(),
+    /** billable assistant replies that day (is_playground excluded, §14.2) */
+    replies: integer("replies").notNull().default(0),
+    /** summed prompt tokens (bigint headroom for a whole day) */
+    inputTokens: bigint("input_tokens", { mode: "number" }).notNull().default(0),
+    /** summed completion tokens */
+    outputTokens: bigint("output_tokens", { mode: "number" })
+      .notNull()
+      .default(0),
+    /** reconciled true spend for the day (§5.6/§14.7); numeric string, not float */
+    costUsd: numeric("cost_usd", { precision: 12, scale: 6 })
+      .notNull()
+      .default("0"),
+    /** credits consumed that day (sum of -delta ai_reply ledger rows) */
+    creditsUsed: integer("credits_used").notNull().default(0),
+    /** credits bought that day (sum of +delta purchase ledger rows) */
+    creditsPurchased: integer("credits_purchased").notNull().default(0),
+  },
+  (t) => [
+    // PK (tenant_id, day) IS the (tenant_id, day) index §14.7's per-tenant
+    // day-range reads and the rollup upsert's ON CONFLICT target both use.
+    primaryKey({ columns: [t.tenantId, t.day] }),
+    tenantIsolation(),
+  ],
+);
+
+/**
+ * SPEC §16.6 — the "I don't know is a flywheel" auto-FAQ-draft queue. The nightly
+ * flywheel job clusters recurring knowledge-gap misses (found:false / handoff
+ * turns) and upserts one pending draft per normalized question for one-click
+ * owner approval into a `faq` document. The draft carries NO model-written answer
+ * (the docs don't answer it by definition — §16.1); the owner writes it.
+ */
+export const faqDrafts = pgTable(
+  "faq_drafts",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    /** normalized clustering key: lower(trim(question)) — the upsert conflict key */
+    question: text("question").notNull(),
+    /** representative display phrasing */
+    questionDisplay: text("question_display").notNull(),
+    /** a few example phrasings, jsonb string[] */
+    examples: jsonb("examples").notNull().default(sql`'[]'::jsonb`),
+    askCount: integer("ask_count").notNull().default(0),
+    lastConversationId: uuid("last_conversation_id").references(
+      () => conversations.id,
+      { onDelete: "set null" },
+    ),
+    lastAskedAt: timestamp("last_asked_at", { withTimezone: true }),
+    /** pending | approved | dismissed */
+    status: text("status").notNull().default("pending"),
+    approvedDocumentId: uuid("approved_document_id").references(
+      () => documents.id,
+      { onDelete: "set null" },
+    ),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("faq_drafts_tenant_question_idx").on(t.tenantId, t.question),
+    index("faq_drafts_tenant_status_idx").on(t.tenantId, t.status),
     tenantIsolation(),
   ],
 );

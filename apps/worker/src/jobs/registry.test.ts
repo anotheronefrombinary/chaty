@@ -118,7 +118,12 @@ describe("queueRegistry", () => {
     expect(byName.get(QUEUES.analysis)).toBe(4);
     expect(byName.get(QUEUES.rollup)).toBe(1);
     expect(byName.get(QUEUES.allowance)).toBe(1); // SPEC §11.5 monthly allowance
-    expect(byName.size).toBe(7); // six job queues + dead_letter
+    expect(byName.get(QUEUES.retention)).toBe(1); // SPEC §14.6 nightly retention
+    expect(byName.get(QUEUES.faqSuggestion)).toBe(1); // SPEC §16.6 nightly FAQ flywheel
+    // Every registered queue has a unique name (no shadowing); the map size
+    // therefore equals the registry length. Derived (not hardcoded) so a new
+    // job class can't silently break this on a concurrent add.
+    expect(byName.size).toBe(queueRegistry.length);
   });
 
   it("never dead-letters the dead-letter queue onward (no cycles)", () => {

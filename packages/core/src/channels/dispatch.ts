@@ -20,7 +20,7 @@
  * satisfy the port. The inbound message is persisted exactly once in EVERY
  * branch, so a message is never silently dropped.
  */
-import { getChannelHistory, refundChannelCredit, reserveChannelCredit, resolveChannelConversation, saveChannelAssistantMessage, saveChannelUserMessage } from "./store";
+import { getChannelHistory, getChannelPendingOrder, refundChannelCredit, reserveChannelCredit, resolveChannelConversation, saveChannelAssistantMessage, saveChannelUserMessage } from "./store";
 import type {
   ChannelAgentRunner,
   ChannelConnection,
@@ -86,6 +86,10 @@ export async function dispatchInbound(
   // Read history BEFORE persisting the current message (so it is not duplicated
   // as both history and `message`), then persist the inbound.
   const history = await getChannelHistory(tenant.id, convo.id, historyLimit);
+  // §11.3: re-surface a previewed order awaiting confirmation from the prior turn
+  // (the history window strips the tool result that held the token) so a bare
+  // "yes" on THIS turn can reach create_order — mirrors the widget handler.
+  const pendingOrder = await getChannelPendingOrder(tenant.id, convo.id);
   await saveChannelUserMessage(tenant.id, convo.id, inbound.text);
 
   let run;
@@ -100,6 +104,7 @@ export async function dispatchInbound(
       conversation: { id: convo.id },
       history,
       message: inbound.text,
+      ...(pendingOrder ? { pendingOrder } : {}),
     });
   } catch (err) {
     // No reply landed → compensate the reservation (§4/§5.3), then rethrow so the
@@ -116,6 +121,8 @@ export async function dispatchInbound(
     toolCalls: run.toolCalls,
     inputTokens: run.usage.inputTokens,
     outputTokens: run.usage.outputTokens,
+    // §11.3: persist a fresh preview so the NEXT turn's dispatch can re-surface it.
+    ...(run.pendingOrder ? { pendingOrder: run.pendingOrder } : {}),
   }).catch(() => {});
 
   return {

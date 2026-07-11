@@ -53,3 +53,8 @@ export * from "./plans/index";
 // + privileged setTenantPlan for pilots, and the monthly-allowance grant/sweep
 // (rides the credit ledger). Root barrel.
 export * from "./subscriptions/index";
+// Data protection / PII (SPEC §14.6): per-end-user erasure (GDPR right-to-be-
+// forgotten), per-end-user data-subject export, and the nightly retention sweep.
+// Backs the admin end-users routes (apps/web) + the retention worker job. Rides
+// the root barrel (exports map frozen — same pattern as ./subscriptions).
+export * from "./pii/index";

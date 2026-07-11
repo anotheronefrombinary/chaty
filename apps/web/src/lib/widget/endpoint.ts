@@ -12,7 +12,10 @@
  * override, or the raw settings blob.
  */
 import { getTenantByPublicKey } from "../chat";
-import { resolveWidgetConfig } from "./config";
+// Import the dependency-free config gate directly (not the uploads barrel) so the
+// widget-config route doesn't pull in sharp / the S3 SDK it never uses.
+import { uploadsConfigured } from "../uploads/config";
+import { readUploadsToggle, resolveWidgetConfig } from "./config";
 
 /**
  * Permissive READ CORS. The iframe app fetches this; today same-origin
@@ -51,7 +54,10 @@ export async function handleWidgetConfig(request: Request): Promise<Response> {
     );
   }
 
-  const config = resolveWidgetConfig(tenant.name, tenant.settings);
+  // §14.3 uploads are available only when the platform bucket is configured AND
+  // this tenant hasn't turned the feature off.
+  const uploadsEnabled = uploadsConfigured() && readUploadsToggle(tenant.settings);
+  const config = resolveWidgetConfig(tenant.name, tenant.settings, { uploadsEnabled });
   return new Response(JSON.stringify(config), {
     status: 200,
     headers: {

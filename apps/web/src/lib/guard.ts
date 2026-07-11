@@ -17,6 +17,7 @@ import { resolveTenantForUser, type Tenant } from "@chaty/core/tenants";
 import { headers } from "next/headers";
 import { NextResponse } from "next/server";
 import { auth } from "./auth";
+import { captureServerException, tagTenantScope } from "./observability";
 
 export class GuardError extends Error {
   constructor(
@@ -67,6 +68,10 @@ export async function requireTenant(): Promise<TenantContext> {
       "Your account has no workspace yet — complete onboarding first.",
     );
   }
+  // Tag this request's Sentry scope so any exception captured downstream in the
+  // same request carries the tenant id (§14.5). Zero-cost no-op when Sentry is
+  // off (returns before loading the SDK).
+  await tagTenantScope(membership.tenant.id);
   return { user, session, tenant: membership.tenant, role: membership.role };
 }
 
@@ -83,6 +88,10 @@ export function guardResponse(error: unknown): NextResponse {
     );
   }
   console.error("admin route error:", error);
+  // Report the caught 5xx to Sentry (§14.5): withRouteErrors/guardResponse
+  // swallow the throw into a JSON body, so Next's onRequestError never sees it.
+  // tenant_id is already on the request scope (requireTenant). No-op when off.
+  captureServerException(error);
   return NextResponse.json(
     { error: "internal_error", message: "Something went wrong." },
     { status: 500 },

@@ -10,6 +10,7 @@ const CONFIG: PublicWidgetConfig = {
   disclosureText: "AI",
   suggestedQuestions: [],
   launcherPosition: "bottom-right",
+  uploadsEnabled: false,
 };
 
 function ready(): WidgetState {

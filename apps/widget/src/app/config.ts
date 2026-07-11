@@ -15,6 +15,8 @@ export interface PublicWidgetConfig {
   suggestedQuestions: string[];
   launcherPosition: LauncherPosition;
   locale?: string;
+  /** §14.3 show the image-attach affordance only when the server says uploads are on. */
+  uploadsEnabled: boolean;
 }
 
 /** Must match @/lib/widget WIDGET_DEFAULTS. */
@@ -64,6 +66,7 @@ export function coerceConfig(raw: unknown): PublicWidgetConfig {
     disclosureText: str(o["disclosureText"]) ?? CONFIG_DEFAULTS.disclosureText,
     suggestedQuestions: questions,
     launcherPosition: o["launcherPosition"] === "bottom-left" ? "bottom-left" : CONFIG_DEFAULTS.launcherPosition,
+    uploadsEnabled: o["uploadsEnabled"] === true,
   };
 
   const locale = str(o["locale"]);

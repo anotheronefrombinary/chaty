@@ -24,6 +24,8 @@ export interface ChatMessage {
   handoffOffered: boolean;
   /** Visual treatment: a normal bubble, the offline notice, or a system line. */
   variant: "normal" | "offline" | "system";
+  /** §14.3 an image the customer attached to this turn (preview URL), if any. */
+  image?: string;
 }
 
 export interface WidgetState {
@@ -52,7 +54,7 @@ export const initialState: WidgetState = {
 export type Action =
   | { type: "config_loaded"; config: PublicWidgetConfig }
   | { type: "config_failed" }
-  | { type: "user_message"; id: string; text: string }
+  | { type: "user_message"; id: string; text: string; image?: string }
   | { type: "assistant_start"; id: string }
   | { type: "assistant_delta"; id: string; delta: string }
   | { type: "assistant_products"; id: string; cards: ProductCard[] }
@@ -95,7 +97,16 @@ export function reducer(state: WidgetState, action: Action): WidgetState {
         contact: { ...state.contact, open: false },
         messages: [
           ...state.messages,
-          { id: action.id, role: "user", text: action.text, streaming: false, products: [], handoffOffered: false, variant: "normal" },
+          {
+            id: action.id,
+            role: "user",
+            text: action.text,
+            streaming: false,
+            products: [],
+            handoffOffered: false,
+            variant: "normal",
+            ...(action.image ? { image: action.image } : {}),
+          },
         ],
       };
 

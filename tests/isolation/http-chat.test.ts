@@ -337,6 +337,25 @@ httpDescribe("agent HTTP matrix (real app on :3100, chaty_test)", () => {
   });
 
   // -------------------------------------------------------------------------
+  describe("widget image upload is gated + dormant in the keyless test env (§14.3)", () => {
+    it("POST /v1/upload → 503 uploads_not_configured (no bucket → nothing stored, no cross-tenant surface)", async () => {
+      // No UPLOADS_S3_* in the test env → the feature is dormant: the gate rejects
+      // BEFORE any multipart is buffered or object is stored, so no image can cross
+      // tenants because none is ever written. A valid tenant+token still 503s. The
+      // tenant-binding auth matrix (unknown key / foreign token → 401), the
+      // magic-byte/size/EXIF validation, and the cross-tenant object-key guard are
+      // unit-tested against handleUpload/resolveChatAttachments in
+      // apps/web/src/lib/uploads/uploads.test.ts.
+      const res = await api(null, "POST", "/v1/upload", {
+        publicKey: publicKeyA,
+        anonToken: anonTokenA,
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(503);
+      expect(errorCode(res)).toBe("uploads_not_configured");
+    });
+  });
+
+  // -------------------------------------------------------------------------
   describe("admin playground is session-gated + tenant-scoped (SPEC §14.2)", () => {
     it("POST /api/admin/playground/chat without a session → 401 unauthenticated", async () => {
       const res = await api(null, "POST", "/api/admin/playground/chat", { message: "hi" });
@@ -453,6 +472,13 @@ const COVERED_ALL: CoveredRoute[] = [
   { method: "POST", route: "/v1/anon-token" },
   { method: "POST", route: "/v1/chat" },
   { method: "POST", route: "/v1/handoff/contact" },
+  // §14.3 customer image upload — anon-token-authed, GATED on UPLOADS_S3_* (503
+  // uploads_not_configured when unset, as in the keyless test env). The dormant
+  // gate probe is in this file; the tenant-binding auth matrix (unknown key /
+  // foreign token → 401) + magic-byte/size/EXIF validation are unit-tested in
+  // apps/web/src/lib/uploads/uploads.test.ts, and the cross-tenant object-key
+  // guard (a tenant never re-presigns another's key) in resolveChatAttachments.
+  { method: "POST", route: "/v1/upload" },
   // GET /v1/widget/config (public, key-authed) + its CORS OPTIONS preflight are
   // covered by http-billing.test.ts (no-secret-leak + unknown-key 401).
   { method: "GET", route: "/v1/widget/config" },
@@ -540,6 +566,22 @@ const COVERED_ALL: CoveredRoute[] = [
   // + plan-change-authz matrix in http-plans.test.ts (401 sweep in http.test.ts).
   { method: "GET", route: "/api/admin/plan" },
   { method: "POST", route: "/api/admin/plan/change" },
+  // --- final-audit punch-list: §14.6 data-subject erasure/export, §15.2 Settings
+  // (profile / handoff rules / pause / regenerate widget key), §16.6 FAQ-flywheel
+  // review queue. The cross-tenant + owner-scoping + PII-scrub-safety matrix for
+  // end-users/profile/handoff lives in http-privacy.test.ts; the 401 sweep for all
+  // of them lives in http.test.ts. faq-drafts is dormant (no faq_drafts table yet)
+  // → covered by the entry + 401 sweep until the flywheel migration lands. ---
+  { method: "GET", route: "/api/admin/profile" },
+  { method: "PATCH", route: "/api/admin/profile" },
+  { method: "GET", route: "/api/admin/agent-settings/handoff" },
+  { method: "PUT", route: "/api/admin/agent-settings/handoff" },
+  { method: "POST", route: "/api/admin/agent-settings/pause" },
+  { method: "POST", route: "/api/admin/widget-settings/regenerate-key" },
+  { method: "GET", route: "/api/admin/faq-drafts" },
+  { method: "PATCH", route: "/api/admin/faq-drafts/[id]" },
+  { method: "GET", route: "/api/admin/end-users/[id]/export" },
+  { method: "DELETE", route: "/api/admin/end-users/[id]" },
   // --- platform owner console (app/api/platform/**) — the SECURITY-CRITICAL
   // god-mode surface. Full 404-for-normal-user sweep + audited/tenant-scoped
   // impersonation matrix live in http-platform.test.ts. ---
@@ -574,12 +616,13 @@ describe("full-api route inventory guard (apps/web/src/app/{api,v1})", () => {
 
   it("finds the widget + admin API on disk (sanity floor)", () => {
     // 6 public /v1 handlers (widget/config GET + OPTIONS, anon-token, chat,
-    // handoff/contact, and the phase-2 /v1/stream GET) + 62 admin (phase 4 added
-    // plan GET + plan/change POST on top of phase-3's channels + catalog routes and
-    // the phase-2 orders/tags + conversation marking/takeover sub-routes) + 9
-    // platform handlers (phase 4 added plan + plan/allowance POST) — an
-    // empty/renamed directory must fail loudly, not vacuously pass the comparison
-    // below.
+    // handoff/contact, upload POST, and the phase-2 /v1/stream GET) + 72 admin
+    // (the final-audit punch-list added profile, agent-settings/handoff + pause,
+    // widget-settings/regenerate-key, faq-drafts + [id], and end-users [id] DELETE +
+    // export on top of phase-4's plan routes, phase-3's channels/catalog, and the
+    // phase-2 orders/tags + conversation marking/takeover sub-routes) + 9 platform
+    // handlers — an empty/renamed directory must fail loudly, not vacuously pass the
+    // comparison below.
     expect(publicEndpoints.length).toBeGreaterThanOrEqual(4);
     expect(discoveredKeys.length).toBeGreaterThanOrEqual(55);
   });

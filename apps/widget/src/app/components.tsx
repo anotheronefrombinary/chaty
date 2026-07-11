@@ -4,10 +4,11 @@
  * aria-live streaming region, focusable chips/cards, keyboard send.
  */
 import { type VNode } from "preact";
-import { useState } from "preact/hooks";
+import { useRef, useState } from "preact/hooks";
 import type { PublicWidgetConfig } from "./config";
 import type { ChatMessage } from "./state";
 import type { ProductCard } from "./sse";
+import { UPLOAD_ACCEPT, type ComposerAttachment } from "./upload";
 
 function initials(name: string): string {
   const parts = name.trim().split(/\s+/).slice(0, 2);
@@ -101,6 +102,7 @@ export function MessageBubble(props: { message: ChatMessage }): VNode {
         class={`chaty-msg ${m.role} ${m.variant !== "normal" ? m.variant : ""}`.trim()}
         aria-live={m.role === "assistant" && m.streaming ? "polite" : undefined}
       >
+        {m.image && <img class="chaty-msg-image" src={m.image} alt="Attached image" />}
         {showTyping ? <TypingDots /> : m.text}
       </div>
       {m.products.length > 0 && <ProductCards cards={m.products} />}
@@ -212,35 +214,105 @@ export function Composer(props: {
   onInput: (v: string) => void;
   onSend: () => void;
   inputRef: (el: HTMLTextAreaElement | null) => void;
+  /** §14.3 image uploads — shown only when the tenant/platform enable it. */
+  uploadsEnabled: boolean;
+  attachment: ComposerAttachment | null;
+  onPickFile: (file: File) => void;
+  onRemoveAttachment: () => void;
 }): VNode {
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const att = props.attachment;
+  const uploading = att?.status === "uploading";
+  const ready = att?.status === "ready";
+  // Send when there is text OR a fully-uploaded image; never mid-upload.
+  const canSend = !props.disabled && !uploading && (props.value.trim() !== "" || ready);
+
   function onKeyDown(e: KeyboardEvent): void {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      props.onSend();
+      if (canSend) props.onSend();
     }
   }
+
+  function onFileChange(e: Event): void {
+    const target = e.target as HTMLInputElement;
+    const file = target.files?.[0];
+    // Reset so re-picking the same file after a remove still fires onChange.
+    target.value = "";
+    if (file) props.onPickFile(file);
+  }
+
   return (
-    <div class="chaty-composer">
-      <textarea
-        ref={props.inputRef}
-        rows={1}
-        value={props.value}
-        placeholder={props.placeholder}
-        aria-label="Type your message"
-        onInput={(e) => props.onInput((e.target as HTMLTextAreaElement).value)}
-        onKeyDown={onKeyDown}
-      />
-      <button
-        type="button"
-        class="chaty-send"
-        aria-label="Send message"
-        disabled={props.disabled || props.value.trim() === ""}
-        onClick={props.onSend}
-      >
-        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-          <path fill="currentColor" d="M3.4 20.4 21 12 3.4 3.6 3 10l12 2-12 2z" />
-        </svg>
-      </button>
+    <div class="chaty-composer-wrap">
+      {att && (
+        <div class={`chaty-attach ${att.status}`} role="status">
+          {att.previewUrl && <img class="chaty-attach-thumb" src={att.previewUrl} alt="Attachment preview" />}
+          <span class="chaty-attach-label">
+            {uploading ? "Uploading…" : att.status === "error" ? (att.message ?? "Upload failed") : "Image ready"}
+          </span>
+          <button
+            type="button"
+            class="chaty-attach-remove"
+            aria-label="Remove attachment"
+            onClick={props.onRemoveAttachment}
+          >
+            <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
+              <path
+                fill="currentColor"
+                d="M18.3 5.71 12 12.01l-6.3-6.3-1.4 1.41 6.29 6.3-6.3 6.3 1.41 1.4 6.3-6.29 6.3 6.3 1.4-1.41-6.29-6.3 6.3-6.3z"
+              />
+            </svg>
+          </button>
+        </div>
+      )}
+      <div class="chaty-composer">
+        {props.uploadsEnabled && (
+          <>
+            <input
+              ref={fileRef}
+              type="file"
+              class="chaty-file-input"
+              accept={UPLOAD_ACCEPT}
+              onChange={onFileChange}
+            />
+            <button
+              type="button"
+              class="chaty-attach-btn"
+              aria-label="Attach an image"
+              title="Attach an image"
+              disabled={props.disabled || att !== null}
+              onClick={() => fileRef.current?.click()}
+            >
+              <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+                <path
+                  fill="currentColor"
+                  d="M16.5 6v11.5a4 4 0 0 1-8 0V5a2.5 2.5 0 0 1 5 0v10.5a1 1 0 0 1-2 0V6H10v9.5a2.5 2.5 0 0 0 5 0V5a4 4 0 0 0-8 0v12.5a5.5 5.5 0 0 0 11 0V6h-1.5z"
+                />
+              </svg>
+            </button>
+          </>
+        )}
+        <textarea
+          ref={props.inputRef}
+          rows={1}
+          value={props.value}
+          placeholder={props.placeholder}
+          aria-label="Type your message"
+          onInput={(e) => props.onInput((e.target as HTMLTextAreaElement).value)}
+          onKeyDown={onKeyDown}
+        />
+        <button
+          type="button"
+          class="chaty-send"
+          aria-label="Send message"
+          disabled={!canSend}
+          onClick={props.onSend}
+        >
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+            <path fill="currentColor" d="M3.4 20.4 21 12 3.4 3.6 3 10l12 2-12 2z" />
+          </svg>
+        </button>
+      </div>
     </div>
   );
 }

@@ -23,12 +23,18 @@
 import { getModelEnvConfig } from "@chaty/agent";
 import {
   ANALYSIS_SYSTEM,
+  MEMORY_SYSTEM,
   analyzeConversation,
+  buildMemoryPrompt,
   buildTranscript,
   heuristicAnalyze,
+  heuristicMemorySummary,
   parseAnalysisResult,
+  parseMemoryResult,
   type AnalysisMessage,
   type ConversationAnalyzer,
+  type MemorySummarizer,
+  type MemorySummaryInput,
 } from "@chaty/core";
 import { dangerouslyCrossTenantDb } from "@chaty/db";
 import { z } from "zod";
@@ -153,6 +159,58 @@ function getAnalyzer(): ConversationAnalyzer {
   return (analyzer ??= createModelAnalyzer());
 }
 
+/**
+ * Build the SPEC §14.3 returning-customer memory summarizer. Same credential-
+ * gated, injectable belt as createModelAnalyzer: under MODEL_PROVIDER=mock (or a
+ * missing internal key) it is the deterministic heuristic fold; under litellm it
+ * is ONE cheap completion on the INTERNAL master key (platform cost, 0 credits —
+ * §5.4/§14.2), parsed + clamped to ≤150 tokens, with the heuristic as the
+ * parse/failure fallback. Never throws — a failure leaves memory unchanged.
+ */
+export function createModelMemorySummarizer(options: ModelAnalyzerOptions = {}): MemorySummarizer {
+  const env = options.env ?? process.env;
+  const fetchImpl = options.fetchImpl ?? (globalThis.fetch as unknown as AnalysisFetch);
+  return {
+    async summarize(input: MemorySummaryInput) {
+      const fallback = heuristicMemorySummary(input);
+      let config: ReturnType<typeof getModelEnvConfig>;
+      try {
+        config = getModelEnvConfig(env);
+      } catch {
+        return fallback;
+      }
+      if (config.provider === "mock") return fallback;
+      if (!config.baseUrl || !config.masterKey) {
+        log.warn("memory: LITELLM_BASE_URL/LITELLM_MASTER_KEY unset — deterministic fallback", {
+          queue: QUEUES.analysis,
+        });
+        return fallback;
+      }
+      try {
+        const text = await litellmComplete(fetchImpl, {
+          baseUrl: config.baseUrl,
+          apiKey: config.masterKey,
+          model: config.defaultModelId,
+          system: MEMORY_SYSTEM,
+          user: buildMemoryPrompt(input),
+        });
+        return parseMemoryResult(text, fallback);
+      } catch (err) {
+        log.warn("memory model call failed — using deterministic fallback (SPEC §14.3)", {
+          queue: QUEUES.analysis,
+          ...errorFields(err),
+        });
+        return fallback;
+      }
+    },
+  };
+}
+
+let memorySummarizer: MemorySummarizer | null = null;
+function getMemorySummarizer(): MemorySummarizer {
+  return (memorySummarizer ??= createModelMemorySummarizer());
+}
+
 // ---------------------------------------------------------------------------
 // Sweep: cross-tenant discovery → per-conversation fan-out
 // ---------------------------------------------------------------------------
@@ -260,7 +318,7 @@ export const analysisQueue = defineQueue({
     const outcome = await analyzeConversation(
       payload.tenantId,
       payload.conversationId,
-      { analyzer: getAnalyzer() },
+      { analyzer: getAnalyzer(), memorySummarizer: getMemorySummarizer() },
     );
     log.info("conversation analysis job done", {
       queue: QUEUES.analysis,

@@ -27,6 +27,7 @@
 import { withTenant } from "@chaty/db";
 import { drizzleOperators } from "../products/operators";
 import { heuristicAnalyzer } from "./heuristic";
+import { isMemoryEnabled, type MemorySummarizer } from "./memory";
 import {
   MAX_PRODUCTS_MENTIONED,
   MIN_PRODUCT_NAME_LEN,
@@ -40,12 +41,28 @@ import {
 export interface AnalyzeConversationOptions {
   /** Injected analyzer (worker supplies a model-backed one); defaults to the deterministic heuristic. */
   analyzer?: ConversationAnalyzer;
+  /**
+   * Injected returning-customer memory summarizer (§14.3). When supplied AND the
+   * tenant's memory toggle is on AND the conversation has an end_user, the job
+   * rolls that end_user's `memory_summary` forward from this conversation. Absent
+   * → memory is skipped entirely (the summarizer is the platform's internal-key
+   * model, injected by the worker; core ships only the heuristic).
+   */
+  memorySummarizer?: MemorySummarizer;
 }
 
 type ConversationRow = {
   channel: string;
   analyzed_at: Date | null;
+  end_user_id: string | null;
 };
+
+/** The end_user memory context gathered in tx1 when a summarizer is injected. */
+interface MemoryContext {
+  endUserId: string;
+  priorSummary: string | null;
+  name: string | null;
+}
 
 type MessageRow = {
   role: string;
@@ -64,6 +81,7 @@ export async function analyzeConversation(
   options: AnalyzeConversationOptions = {},
 ): Promise<AnalysisOutcome> {
   const analyzer = options.analyzer ?? heuristicAnalyzer;
+  const memorySummarizer = options.memorySummarizer;
   const { sql } = drizzleOperators();
 
   // ── tx1: read + decide + grounded product match ──────────────────────────
@@ -73,10 +91,11 @@ export async function analyzeConversation(
         messages: AnalysisMessage[];
         latestMessageAt: Date;
         products: ProductMention[];
+        memory: MemoryContext | null;
       }
   > => {
     const convoRes = await tx.execute<ConversationRow>(sql`
-      select channel, analyzed_at
+      select channel, analyzed_at, end_user_id::text as end_user_id
         from conversations
        where id = ${conversationId} and tenant_id = ${tenantId}
        limit 1`);
@@ -132,7 +151,32 @@ export async function analyzeConversation(
       name: r.name,
     }));
 
-    return { messages, latestMessageAt, products };
+    // §14.3 returning-customer memory: only gathered when a summarizer is
+    // injected AND the tenant toggle is on AND this conversation belongs to a
+    // known end_user. Reads the tenant toggle + the end_user's prior summary/
+    // name in the SAME tx1 (RLS-bound), so tx2 only writes.
+    let memory: MemoryContext | null = null;
+    if (memorySummarizer && convo.end_user_id) {
+      const tRes = await tx.execute<{ settings: Record<string, unknown> | null }>(sql`
+        select settings from tenants where id = ${tenantId} limit 1`);
+      if (isMemoryEnabled(tRes.rows[0]?.settings ?? null)) {
+        const euRes = await tx.execute<{ memory_summary: string | null; name: string | null }>(sql`
+          select memory_summary, name
+            from end_users
+           where id = ${convo.end_user_id} and tenant_id = ${tenantId}
+           limit 1`);
+        const eu = euRes.rows[0];
+        if (eu) {
+          memory = {
+            endUserId: convo.end_user_id,
+            priorSummary: eu.memory_summary,
+            name: eu.name,
+          };
+        }
+      }
+    }
+
+    return { messages, latestMessageAt, products, memory };
   });
 
   if ("skip" in plan) return plan.skip;
@@ -145,6 +189,24 @@ export async function analyzeConversation(
     sentiment: fields.sentiment,
     productsMentioned: plan.products,
   };
+
+  // §14.3 roll the returning-customer memory forward — a SECOND cheap model call
+  // on the platform key, also OUTSIDE any transaction. Never throws (the
+  // summarizer contract); if it does, memory is left unchanged and the analysis
+  // still lands.
+  let rolledMemory: string | null = null;
+  if (memorySummarizer && plan.memory) {
+    try {
+      rolledMemory = await memorySummarizer.summarize({
+        priorSummary: plan.memory.priorSummary,
+        name: plan.memory.name,
+        messages: plan.messages,
+        conversationSummary: analysis.summary,
+      });
+    } catch {
+      rolledMemory = null;
+    }
+  }
 
   // ── tx2: persist. Guard on the watermark so a concurrent runner that already
   // wrote a newer analysis is not clobbered by this one. ────────────────────
@@ -159,6 +221,16 @@ export async function analyzeConversation(
        where id = ${conversationId}
          and tenant_id = ${tenantId}
          and (analyzed_at is null or analyzed_at < ${plan.latestMessageAt})`);
+
+    // §14.3: write the rolled memory onto the end_user (RLS-bound). Guarded on
+    // tenant_id belt-and-suspenders; the toggle was already checked in tx1.
+    if (rolledMemory !== null && plan.memory) {
+      await tx.execute(sql`
+        update end_users
+           set memory_summary = ${rolledMemory}
+         where id = ${plan.memory.endUserId}
+           and tenant_id = ${tenantId}`);
+    }
   });
 
   return { status: "analyzed", analysis };

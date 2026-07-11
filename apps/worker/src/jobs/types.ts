@@ -24,6 +24,10 @@ export const QUEUES = {
   analysis: "analysis",
   rollup: "rollup",
   allowance: "allowance",
+  retention: "retention",
+  faqSuggestion: "faq_suggestion",
+  expiry: "expiry",
+  tenantDaily: "tenant_daily",
 } as const;
 
 export type QueueName = (typeof QUEUES)[keyof typeof QUEUES];
@@ -150,3 +154,64 @@ export const allowancePayloadSchema = z.strictObject({
   trigger: z.enum(["monthly-sweep", "manual"]).default("monthly-sweep"),
 });
 export type AllowancePayload = z.output<typeof allowancePayloadSchema>;
+
+/**
+ * retention — SPEC §14.6 nightly data-retention sweep. A single scheduled marker;
+ * the handler calls @chaty/core runRetentionSweep(), which discovers every tenant
+ * (ids + settings only — the §3 rollup-style cross-tenant read) and, inside each
+ * tenant's own withTenant(), scrubs old orders' PII, hard-deletes conversations
+ * past that tenant's settings.retention_days (default 365), and sweeps orphaned
+ * end_users. Fully idempotent within a window, so a daily/nightly run is safe.
+ * `trigger` distinguishes the scheduled run from an ad-hoc manual one; scheduled
+ * jobs may arrive with an empty payload, hence the default.
+ */
+export const retentionPayloadSchema = z.strictObject({
+  trigger: z.enum(["nightly-sweep", "manual"]).default("nightly-sweep"),
+});
+export type RetentionPayload = z.output<typeof retentionPayloadSchema>;
+
+/**
+ * faq_suggestion — SPEC §16.6 nightly FAQ-flywheel sweep. A single scheduled
+ * marker; the handler calls @chaty/core draftFaqSuggestionsDue(), which discovers
+ * recently-active tenants (ids only — the §3 rollup-style cross-tenant read) and,
+ * inside each tenant's own withTenant(), clusters the knowledge-gap misses and
+ * upserts one pending FAQ draft per cluster for the owner to approve. Idempotent
+ * (upsert on the normalized question), so a nightly run only refreshes counts.
+ * `trigger` distinguishes the scheduled run from an ad-hoc manual one; scheduled
+ * jobs may arrive with an empty payload, hence the default.
+ */
+export const faqSuggestionPayloadSchema = z.strictObject({
+  trigger: z.enum(["nightly", "manual"]).default("nightly"),
+});
+export type FaqSuggestionPayload = z.output<typeof faqSuggestionPayloadSchema>;
+
+/**
+ * expiry — SPEC §5.7 monthly 12-month FIFO credit-expiry sweep. A single
+ * scheduled marker; the handler calls @chaty/core expireCreditsDue(), which
+ * discovers tenants holding a positive balance (ids only — the §3 rollup-style
+ * cross-tenant read) and, inside each tenant's own withTenant(), replays the
+ * ordered ledger to write reason='expiry' rows for over-aged credits and
+ * decrement the cached balance in the same transaction. Idempotent per calendar
+ * month via the per-tenant 'expiry:YYYY-MM' ref, so a re-run is a clean no-op.
+ * `trigger` distinguishes the scheduled run from an ad-hoc manual one; scheduled
+ * jobs may arrive with an empty payload, hence the default.
+ */
+export const expiryPayloadSchema = z.strictObject({
+  trigger: z.enum(["monthly", "manual"]).default("monthly"),
+});
+export type ExpiryPayload = z.output<typeof expiryPayloadSchema>;
+
+/**
+ * tenant_daily — SPEC §5.6/§14.7 nightly reconciliation leg-2 + tenant_daily
+ * rollup writer. A single scheduled marker; the handler calls @chaty/core
+ * reconcileTenantDaily() (cross-tenant BYPASSRLS): it reconciles summed
+ * messages.cost_usd against per-tenant LiteLLM /spend/logs, records the
+ * ancillary-cost ratio, and upserts the tenant_daily rollup with cost_usd
+ * sourced from the reconciled true spend — then pushes any 5× spend anomalies
+ * to the owner's Telegram. `trigger` distinguishes the scheduled run from an
+ * ad-hoc manual one; scheduled jobs may arrive with an empty payload.
+ */
+export const tenantDailyPayloadSchema = z.strictObject({
+  trigger: z.enum(["nightly", "manual"]).default("nightly"),
+});
+export type TenantDailyPayload = z.output<typeof tenantDailyPayloadSchema>;

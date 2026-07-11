@@ -16,6 +16,7 @@ export * from "./mock-adapter";
 export {
   channelAnonId,
   getChannelHistory,
+  getChannelPendingOrder,
   reserveChannelCredit,
   refundChannelCredit,
   resolveChannelConversation,

@@ -23,6 +23,9 @@ export const LIMITS = {
   chatTenantPerDay: 2000,
   mintIpPerHour: 30,
   contactAnonPerHour: 10,
+  /** §14.3 image uploads: per-visitor and per-IP hourly caps (uploads spend no credit). */
+  uploadAnonPerHour: 20,
+  uploadIpPerHour: 40,
   /**
    * §10 wk6 public-signup anti-abuse: tenant provisioning per source IP per
    * hour. A legit user signs up once; this bounds a script that creates many

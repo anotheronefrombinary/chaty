@@ -18,7 +18,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { requirePlatformAdminPage } from "@/lib/platform/guard";
-import { listTenantMetrics } from "@/lib/platform/metrics";
+import { listModelCostMix, listTenantMetrics } from "@/lib/platform/metrics";
 import { num, usd, usdPrecise } from "@/lib/platform/format";
 import { listTenantPlanStates, rollupByPlan } from "./_lib/plans";
 
@@ -28,9 +28,10 @@ const TRIAL_PLAN: PlanId = "trial";
 
 export default async function PlatformTenantsPage() {
   await requirePlatformAdminPage();
-  const [tenants, planStates] = await Promise.all([
+  const [tenants, planStates, modelMix] = await Promise.all([
     listTenantMetrics(),
     listTenantPlanStates(),
+    listModelCostMix(30),
   ]);
 
   // Merge the real plan column (phase 4) onto each usage/margin row.
@@ -86,6 +87,43 @@ export default async function PlatformTenantsPage() {
             </Card>
           ))}
         </div>
+      ) : null}
+
+      {modelMix.length > 0 ? (
+        <Card>
+          <CardContent className="p-4">
+            <div className="mb-3 flex items-center justify-between">
+              <span className="text-sm font-medium">Model cost mix</span>
+              <span className="text-xs text-muted-foreground">true reply cost · last 30d</span>
+            </div>
+            <div className="space-y-2">
+              {modelMix.map((m) => (
+                <div key={m.model} className="flex items-center gap-3">
+                  <span className="w-32 shrink-0 truncate font-mono text-xs">{m.model}</span>
+                  <div className="h-2 flex-1 overflow-hidden rounded-full bg-muted">
+                    <div
+                      className="h-full rounded-full bg-primary"
+                      style={{ width: `${Math.round(m.costShare * 100)}%` }}
+                    />
+                  </div>
+                  <span className="w-16 shrink-0 text-right text-xs tabular-nums text-muted-foreground">
+                    {Math.round(m.costShare * 100)}%
+                  </span>
+                  <span className="w-24 shrink-0 text-right text-xs tabular-nums">
+                    {usdPrecise(m.costUsd)}
+                  </span>
+                  <span className="w-24 shrink-0 text-right text-xs tabular-nums text-muted-foreground">
+                    {num(m.replies)} replies
+                  </span>
+                </div>
+              ))}
+            </div>
+            <p className="mt-3 text-xs text-muted-foreground">
+              Cost attributed by each tenant&apos;s configured model — an estimate, not
+              per-request truth.
+            </p>
+          </CardContent>
+        </Card>
       ) : null}
 
       {rows.length === 0 ? (

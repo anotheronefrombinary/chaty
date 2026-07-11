@@ -13,10 +13,12 @@ import {
   isEventStream,
   postChat,
   postContact,
+  postUpload,
   readConversationId,
   readOutcome,
   fetchWidgetConfig,
   type ApiDeps,
+  type ImageAttachmentRef,
 } from "./api";
 import { contrastText } from "./config";
 import { Chips, Composer, ContactForm, Header, MessageBubble } from "./components";
@@ -24,6 +26,7 @@ import { readUIMessageStream } from "./sse";
 import { openConversationStream } from "./stream";
 import { initialState, reducer } from "./state";
 import { ensureAnonToken, remintAnonToken, type TokenStore } from "./token";
+import { validateImageFile, type ComposerAttachment } from "./upload";
 import { FROM_APP, isWidgetMessage, TO_APP, widgetMessage } from "../protocol";
 
 /** Same-origin: the iframe app is served by the app itself, so relative URLs. */
@@ -76,6 +79,9 @@ export function App(): VNode {
   const store = useMemo(makeStore, []);
   const [state, dispatch] = useReducer(reducer, initialState);
   const [input, setInput] = useState("");
+  // §14.3 the single in-flight image attachment (composer preview + upload state).
+  const [attachment, setAttachment] = useState<ComposerAttachment | null>(null);
+  const readyAttachRef = useRef<{ ref: ImageAttachmentRef; previewUrl: string } | null>(null);
 
   const tokenRef = useRef<string | null>(null);
   const convRef = useRef<string | null>(null);
@@ -141,7 +147,7 @@ export function App(): VNode {
     if (el) el.scrollTop = el.scrollHeight;
     // Report a height hint to the loader (clamped parent-side).
     postToParent(FROM_APP.resize, { height: document.documentElement.scrollHeight });
-  }, [state.messages, state.contact.open, state.banner, state.mode]);
+  }, [state.messages, state.contact.open, state.banner, state.mode, attachment]);
 
   // ---- persistent takeover channel (§11.4) -----------------------------
   // Once a conversation exists, hold GET /v1/stream open so a human takeover
@@ -176,7 +182,10 @@ export function App(): VNode {
   }, [state.conversationId, publicKey]);
 
   // ---- actions ----------------------------------------------------------
-  async function runChat(text: string, isRetry = false): Promise<void> {
+  async function runChat(
+    text: string,
+    opts: { attachments?: ImageAttachmentRef[]; isRetry?: boolean } = {},
+  ): Promise<void> {
     const token = tokenRef.current;
     if (!token) {
       dispatch({ type: "chat_error", id: uid(), text: GENERIC_ERROR });
@@ -189,6 +198,7 @@ export function App(): VNode {
         anonToken: token,
         message: text,
         ...(convRef.current ? { conversationId: convRef.current } : {}),
+        ...(opts.attachments && opts.attachments.length > 0 ? { attachments: opts.attachments } : {}),
       });
     } catch {
       dispatch({ type: "chat_error", id: uid(), text: GENERIC_ERROR });
@@ -250,11 +260,11 @@ export function App(): VNode {
         dispatch({ type: "banner", text: "Please try again in a moment." });
         break;
       default: {
-        if (res.status === 401 && body["error"] === "bad_token" && !isRetry) {
+        if (res.status === 401 && body["error"] === "bad_token" && !opts.isRetry) {
           const fresh = await remintAnonToken({ ...API, publicKey: publicKey as string, store });
           if (fresh) {
             tokenRef.current = fresh;
-            return runChat(text, true);
+            return runChat(text, { ...(opts.attachments ? { attachments: opts.attachments } : {}), isRetry: true });
           }
         }
         dispatch({
@@ -268,10 +278,58 @@ export function App(): VNode {
 
   function send(raw: string): void {
     const text = raw.trim();
-    if (text === "" || state.sending || state.status !== "ready") return;
+    const ready = readyAttachRef.current;
+    if ((text === "" && !ready) || state.sending || state.status !== "ready") return;
+    if (attachment?.status === "uploading") return; // wait for the upload to finish
     setInput("");
-    dispatch({ type: "user_message", id: uid(), text });
-    void runChat(text);
+    const image = ready?.previewUrl;
+    const attachments = ready ? [ready.ref] : undefined;
+    // Clear the composer attachment; the preview URL is captured on the bubble.
+    readyAttachRef.current = null;
+    setAttachment(null);
+    dispatch({ type: "user_message", id: uid(), text, ...(image ? { image } : {}) });
+    void runChat(text, attachments ? { attachments } : {});
+  }
+
+  // §14.3 attach flow: client-validate → upload → hold the ref for the next send.
+  async function onPickFile(file: File): Promise<void> {
+    const token = tokenRef.current;
+    if (!token || !publicKey) {
+      setAttachment({ status: "error", message: "Something went wrong — please try again." });
+      return;
+    }
+    const check = validateImageFile(file);
+    if (!check.ok) {
+      setAttachment({ status: "error", message: check.message });
+      return;
+    }
+    const previewUrl = URL.createObjectURL(file);
+    setAttachment({ status: "uploading", previewUrl });
+    const result = await postUpload(API, { publicKey, anonToken: token, file });
+    if (result.ok) {
+      readyAttachRef.current = { ref: result.image.ref, previewUrl };
+      setAttachment({ status: "ready", previewUrl });
+    } else {
+      readyAttachRef.current = null;
+      setAttachment({
+        status: "error",
+        previewUrl,
+        message: result.error === "too_large" ? "That image is over 5 MB." : "Couldn't upload that image.",
+      });
+    }
+  }
+
+  function removeAttachment(): void {
+    const prev = readyAttachRef.current?.previewUrl ?? attachment?.previewUrl;
+    if (prev) {
+      try {
+        URL.revokeObjectURL(prev);
+      } catch {
+        /* ignore */
+      }
+    }
+    readyAttachRef.current = null;
+    setAttachment(null);
   }
 
   async function submitContact(data: { email: string; phone: string; message: string }): Promise<void> {
@@ -344,6 +402,10 @@ export function App(): VNode {
         onInput={setInput}
         onSend={() => send(input)}
         inputRef={(el) => (composerRef.current = el)}
+        uploadsEnabled={config.uploadsEnabled}
+        attachment={attachment}
+        onPickFile={(file) => void onPickFile(file)}
+        onRemoveAttachment={removeAttachment}
       />
       <div class="chaty-footer">Powered by chaty</div>
     </div>

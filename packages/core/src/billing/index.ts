@@ -51,6 +51,48 @@ export {
 } from "./usage";
 
 export {
+  LOW_CREDIT_THRESHOLD_RATIO,
+  getLowCreditBaseline,
+  lowCreditThreshold,
+  lowCreditThresholdCrossed,
+  crossedLowCreditThreshold,
+} from "./alerts";
+
+export {
+  CREDIT_EXPIRY_WINDOW_MONTHS,
+  expiryPeriod,
+  monthsBefore,
+  computeFifoExpiry,
+  expireCreditsForTenant,
+  expireCreditsDue,
+  type FifoLedgerRow,
+  type FifoExpiryComputation,
+  type ExpireCreditsResult,
+  type ExpireCreditsDueResult,
+} from "./expiry";
+
+export {
+  previousUtcDay,
+  ancillaryCostRatio,
+  reconcileTenantDaily,
+  type ReconcileSource,
+  type TenantDailyReconRow,
+  type ReconcileTenantDailyOptions,
+  type ReconcileTenantDailyResult,
+} from "./reconcile";
+
+export {
+  SPEND_ANOMALY_MULTIPLIER,
+  detectSpendAnomalies,
+  spendAnomalyMessage,
+  pushSpendAnomalies,
+  type SpendAnomaly,
+  type DetectAnomaliesOptions,
+  type PushAnomaliesOptions,
+  type PushAnomaliesResult,
+} from "./anomaly";
+
+export {
   purchaseFromStripeEvent,
   settleStripePurchase,
   type StripeEventInput,

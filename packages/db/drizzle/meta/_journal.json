@@ -64,6 +64,20 @@
       "when": 1783727373312,
       "tag": "0008_outgoing_moon_knight",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1783737177775,
+      "tag": "0009_gigantic_crystal",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1783750996298,
+      "tag": "0010_greedy_union_jack",
+      "breakpoints": true
     }
   ]
 }

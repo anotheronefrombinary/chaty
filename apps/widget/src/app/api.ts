@@ -46,12 +46,20 @@ export async function fetchWidgetConfig(
   }
 }
 
+/** §14.3 a stored image ref returned by /v1/upload, echoed back on the next chat turn. */
+export interface ImageAttachmentRef {
+  key: string;
+  mime: string;
+  bytes: number;
+}
+
 export interface ChatRequest {
   publicKey: string;
   anonToken: string;
   message: string;
   conversationId?: string;
   turnstileToken?: string;
+  attachments?: ImageAttachmentRef[];
 }
 
 /** POST /v1/chat. Returns the raw Response so the caller can read headers + stream. */
@@ -61,6 +69,60 @@ export function postChat(deps: ApiDeps, body: ChatRequest): Promise<Response> {
     headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
     body: JSON.stringify(body),
   });
+}
+
+/** §14.3 uploaded-image result: the durable ref + a short-lived presigned preview URL. */
+export interface UploadedImage {
+  ref: ImageAttachmentRef;
+  /** Presigned GET URL for the thumbnail preview (short-lived). */
+  url: string;
+  expiresIn: number;
+}
+
+export type UploadResult =
+  | { ok: true; image: UploadedImage }
+  | { ok: false; error: string; status: number };
+
+export interface UploadRequest {
+  publicKey: string;
+  anonToken: string;
+  file: File;
+}
+
+/**
+ * POST /v1/upload (multipart) — send one image, get back a stored ref + presigned
+ * preview URL. The browser sets the multipart boundary, so no Content-Type here.
+ */
+export async function postUpload(deps: ApiDeps, body: UploadRequest): Promise<UploadResult> {
+  const form = new FormData();
+  form.set("publicKey", body.publicKey);
+  form.set("anonToken", body.anonToken);
+  form.set("file", body.file);
+  let res: Response;
+  try {
+    res = await deps.fetchFn(`${deps.baseUrl}/v1/upload`, { method: "POST", body: form });
+  } catch {
+    return { ok: false, error: "network", status: 0 };
+  }
+  let data: Record<string, unknown> = {};
+  try {
+    data = (await res.json()) as Record<string, unknown>;
+  } catch {
+    /* ignore */
+  }
+  if (
+    res.ok &&
+    data["ref"] &&
+    typeof data["ref"] === "object" &&
+    typeof data["url"] === "string"
+  ) {
+    const ref = data["ref"] as ImageAttachmentRef;
+    return {
+      ok: true,
+      image: { ref, url: data["url"] as string, expiresIn: typeof data["expiresIn"] === "number" ? (data["expiresIn"] as number) : 0 },
+    };
+  }
+  return { ok: false, error: typeof data["error"] === "string" ? (data["error"] as string) : "upload_failed", status: res.status };
 }
 
 export interface ContactRequest {

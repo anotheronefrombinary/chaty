@@ -430,6 +430,96 @@ describe("handleChat", () => {
     expect(msgs.some((m) => m.role === "user")).toBe(true);
   });
 
+  it("§14.3 image attachment → multimodal image part to the agent, persisted, still 1 credit", async () => {
+    const tenant = await createTenant({ creditBalance: 5 });
+    const token = signAnonToken(tenant.id, { anonId: "anonIMG" });
+    const key = `uploads/${tenant.id}/2026/07/${crypto.randomUUID()}.jpg`;
+
+    let captured: RunAgentInput | null = null;
+    const res = await handleChat(
+      makeRequest({
+        publicKey: tenant.publicKey,
+        anonToken: token,
+        message: "what colour is this?",
+        attachments: [{ key, mime: "image/jpeg", bytes: 1234 }],
+      }),
+      {
+        rateLimiter: new InMemoryRateLimiter(),
+        runAgent: async (input: RunAgentInput) => {
+          captured = input;
+          return fakeRun("It looks navy blue.");
+        },
+        resolveAttachments: async () => ({
+          forAgent: [{ url: "https://signed.example.com/x?sig=1", mime: "image/jpeg" }],
+          forDb: [{ type: "image", url: `https://r2/${key}`, mime: "image/jpeg", bytes: 1234 }],
+        }),
+      },
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get("X-Chaty-Outcome")).toBe("served");
+    // the presigned image part reached the vision model
+    expect(captured).not.toBeNull();
+    expect(captured!.attachments).toEqual([{ url: "https://signed.example.com/x?sig=1", mime: "image/jpeg" }]);
+    // still exactly one credit — an image reply costs the same as any reply
+    expect(await balanceOf(tenant.id)).toBe(4);
+
+    // the user turn persisted its durable attachment row
+    const convoId = res.headers.get("X-Chaty-Conversation-Id");
+    const rows = await withTenant(tenant.id, (tx) =>
+      tx.query.messages.findMany({
+        columns: { role: true, attachments: true },
+        where: (m, { and, eq }) => and(eq(m.tenantId, tenant.id), eq(m.conversationId, convoId!)),
+      }),
+    );
+    const userRow = rows.find((r) => r.role === "user");
+    expect(userRow?.attachments).toEqual([
+      { type: "image", url: `https://r2/${key}`, mime: "image/jpeg", bytes: 1234 },
+    ]);
+  });
+
+  it("§14.3 image-only turn (no caption) is accepted; a neutral caption stands in", async () => {
+    const tenant = await createTenant({ creditBalance: 2 });
+    const token = signAnonToken(tenant.id, { anonId: "anonIMGONLY" });
+    const key = `uploads/${tenant.id}/2026/07/${crypto.randomUUID()}.png`;
+    let captured: RunAgentInput | null = null;
+    const res = await handleChat(
+      makeRequest({
+        publicKey: tenant.publicKey,
+        anonToken: token,
+        attachments: [{ key, mime: "image/png", bytes: 10 }],
+      }),
+      {
+        rateLimiter: new InMemoryRateLimiter(),
+        runAgent: async (input: RunAgentInput) => {
+          captured = input;
+          return fakeRun("ok");
+        },
+        resolveAttachments: async () => ({
+          forAgent: [{ url: "https://signed.example.com/y", mime: "image/png" }],
+          forDb: [{ type: "image", url: `https://r2/${key}`, mime: "image/png", bytes: 10 }],
+        }),
+      },
+    );
+    expect(res.status).toBe(200);
+    expect(captured!.message.length).toBeGreaterThan(0); // a caption was substituted
+  });
+
+  it("rejects a malformed attachment key at the schema boundary (400)", async () => {
+    const tenant = await createTenant({ creditBalance: 2 });
+    const token = signAnonToken(tenant.id, { anonId: "anonBADKEY" });
+    const res = await handleChat(
+      makeRequest({
+        publicKey: tenant.publicKey,
+        anonToken: token,
+        message: "x",
+        attachments: [{ key: "../etc/passwd", mime: "image/jpeg", bytes: 5 }],
+      }),
+      servedDeps("unused"),
+    );
+    expect(res.status).toBe(400);
+  });
+
   it("model error → refund (balance restored) + generic 503, never the offline fallback", async () => {
     const tenant = await createTenant({ creditBalance: 4 });
     const token = signAnonToken(tenant.id, { anonId: "anonERR" });

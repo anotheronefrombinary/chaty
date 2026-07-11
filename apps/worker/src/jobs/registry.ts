@@ -5,10 +5,15 @@
  */
 import type { Job } from "pg-boss";
 import { log } from "../log.js";
+import { captureWorkerException } from "../sentry.js";
 import { allowanceQueue } from "./allowance.js";
 import { analysisQueue } from "./analysis.js";
 import type { QueueDefinition } from "./define.js";
+import { expiryQueue } from "./expiry.js";
+import { faqSuggestionQueue } from "./faq-suggestion.js";
 import { ingestQueue } from "./ingest.js";
+import { tenantDailyQueue } from "./reconciliation.js";
+import { retentionQueue } from "./retention.js";
 import { rollupQueue } from "./rollup.js";
 import { syncQueue } from "./sync.js";
 import { DEAD_LETTER_QUEUE } from "./types.js";
@@ -22,6 +27,18 @@ import { webhookQueue } from "./webhook.js";
  * via defineQueue: it accepts any payload and must never retry or
  * dead-letter onward (that would cycle).
  */
+/** Pull tenant/conversation ids out of an exhausted job's payload, if present. */
+function payloadIds(data: unknown): { tenantId?: string; conversationId?: string } {
+  if (typeof data !== "object" || data === null) return {};
+  const record = data as Record<string, unknown>;
+  const ids: { tenantId?: string; conversationId?: string } = {};
+  if (typeof record["tenantId"] === "string") ids.tenantId = record["tenantId"];
+  if (typeof record["conversationId"] === "string") {
+    ids.conversationId = record["conversationId"];
+  }
+  return ids;
+}
+
 const deadLetterQueue: QueueDefinition = {
   name: DEAD_LETTER_QUEUE,
   queueOptions: { retryLimit: 0, retryBackoff: false, retryDelay: 0 },
@@ -34,6 +51,14 @@ const deadLetterQueue: QueueDefinition = {
         // Original payloads are ids by design (jobs/types.ts) — safe to log.
         payload: job.data,
       });
+      // Terminal alert to Sentry (§14.5) — one event per exhausted job, tagged
+      // with the payload's tenant/conversation ids where present (ids only, no
+      // bodies). No-op when Sentry is off.
+      const ids = payloadIds(job.data);
+      captureWorkerException(
+        new Error(`job dead-lettered after exhausting all retries (job ${job.id})`),
+        { queue: DEAD_LETTER_QUEUE, jobId: String(job.id), ...ids },
+      );
     }
   },
 };
@@ -51,4 +76,8 @@ export const queueRegistry: readonly QueueDefinition[] = [
   analysisQueue, // concurrency 4
   rollupQueue, // concurrency 1
   allowanceQueue, // concurrency 1 — SPEC §11.5 monthly allowance sweep
+  retentionQueue, // concurrency 1 — SPEC §14.6 nightly data-retention sweep
+  faqSuggestionQueue, // concurrency 1 — SPEC §16.6 nightly FAQ-flywheel sweep
+  expiryQueue, // concurrency 1 — SPEC §5.7 monthly FIFO credit-expiry sweep
+  tenantDailyQueue, // concurrency 1 — SPEC §5.6/§14.7 nightly reconciliation + rollup
 ];

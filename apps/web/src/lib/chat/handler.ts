@@ -15,6 +15,7 @@
  */
 import { runAgent, ModelKeyMissingError, type RunAgentInput, type AgentRun } from "@chaty/agent";
 import {
+  crossedLowCreditThreshold,
   renewAnonToken,
   signAnonToken,
   verifyAnonToken,
@@ -53,6 +54,13 @@ import { rateLimiter, type RateLimiter } from "./rate-limit";
 import { reserveCredit, refundCredit } from "./reservation";
 import { getTenantByPublicKey, type PublicTenant } from "./tenant";
 import { turnstileConfigured, verifyTurnstile } from "./turnstile";
+import {
+  resolveChatAttachments,
+  EMPTY_ATTACHMENTS,
+  MAX_UPLOAD_BYTES,
+  type AttachmentRef,
+  type ResolvedAttachments,
+} from "../uploads";
 
 // ---------------------------------------------------------------------------
 // Dependency injection (defaults = the real wiring)
@@ -67,6 +75,8 @@ export interface WidgetDeps {
   verifyTurnstile: typeof verifyTurnstile;
   /** §17.3 platform-wide kill switch — cached read; true → degrade every tenant. */
   isPlatformPaused: () => Promise<boolean>;
+  /** §14.3 resolve image attachment refs → presigned image parts + durable rows. */
+  resolveAttachments: (tenantId: string, refs: AttachmentRef[]) => Promise<ResolvedAttachments>;
   env: Record<string, string | undefined>;
 }
 
@@ -78,6 +88,7 @@ function withDefaults(deps?: Partial<WidgetDeps>): WidgetDeps {
     rateLimiter: deps?.rateLimiter ?? rateLimiter,
     verifyTurnstile: deps?.verifyTurnstile ?? verifyTurnstile,
     isPlatformPaused: deps?.isPlatformPaused ?? (() => isPlatformPausedCached()),
+    resolveAttachments: deps?.resolveAttachments ?? ((tenantId, refs) => resolveChatAttachments(tenantId, refs)),
     env: deps?.env ?? process.env,
   };
 }
@@ -115,13 +126,32 @@ const publicKeyField = z.string().min(1).max(128);
 const anonTokenField = z.string().min(1).max(512);
 const optionalContact = z.string().trim().min(1).max(200).optional();
 
-const chatBodySchema = z.object({
-  publicKey: publicKeyField,
-  conversationId: z.string().min(1).max(64).optional(),
-  anonToken: anonTokenField,
-  message: z.string().trim().min(1).max(4000),
-  turnstileToken: z.string().min(1).max(4096).optional(),
+/** §14.3: at most this many image attachments ride one chat turn. */
+const MAX_CHAT_ATTACHMENTS = 3;
+/** The vision-model caption used when a customer sends only an image (no text). */
+const DEFAULT_IMAGE_CAPTION = "The customer sent an image.";
+
+/** A stored image ref (from /v1/upload) — the object key + its mime/bytes, never a raw URL. */
+const attachmentRefSchema = z.object({
+  key: z.string().min(1).max(512).regex(/^uploads\/[A-Za-z0-9/_.-]+$/),
+  mime: z.enum(["image/jpeg", "image/png", "image/webp"]),
+  bytes: z.number().int().positive().max(MAX_UPLOAD_BYTES),
 });
+
+const chatBodySchema = z
+  .object({
+    publicKey: publicKeyField,
+    conversationId: z.string().min(1).max(64).optional(),
+    anonToken: anonTokenField,
+    // Optional so an image-only turn is legal; the refine below requires that a
+    // turn carry text OR at least one attachment.
+    message: z.string().trim().max(4000).optional(),
+    attachments: z.array(attachmentRefSchema).max(MAX_CHAT_ATTACHMENTS).optional(),
+    turnstileToken: z.string().min(1).max(4096).optional(),
+  })
+  .refine((b) => (b.message?.length ?? 0) > 0 || (b.attachments?.length ?? 0) > 0, {
+    message: "message or attachments required",
+  });
 
 const anonTokenBodySchema = z.object({
   publicKey: publicKeyField,
@@ -222,12 +252,28 @@ export async function handleChat(req: Request, depsInput?: Partial<WidgetDeps>):
   }
   const convo = resolved.conversation;
 
+  // §14.3: resolve any image attachment refs → presigned image parts (for the
+  // vision model) + durable rows (for messages.attachments). A store hiccup or a
+  // foreign/dormant ref degrades to text-only rather than failing the turn.
+  let attachments: ResolvedAttachments = EMPTY_ATTACHMENTS;
+  if (body.attachments && body.attachments.length > 0) {
+    try {
+      attachments = await deps.resolveAttachments(tenant.id, body.attachments);
+    } catch (e) {
+      alertOps("attachment_resolve_failed", { tenantId: tenant.id, error: String(e) });
+    }
+  }
+  const messageText = body.message ?? "";
+  // The vision model always needs some text; when the customer sent only an
+  // image, stand in a neutral caption (never shown to the customer).
+  const effectiveMessage = messageText !== "" ? messageText : DEFAULT_IMAGE_CAPTION;
+
   // status != 'ai' → human/handoff: queue to the inbox, no agent, no credit (§11.4).
   // NOTIFY the conversation channel so a human agent's open /v1/stream sees the
   // customer's message instantly (otherwise it waits for the ~25s heartbeat
   // catch-up). Best-effort — the message is already durably persisted.
   if (convo.status !== "ai") {
-    const seq = await saveUserMessage(tenant.id, convo.id, body.message);
+    const seq = await saveUserMessage(tenant.id, convo.id, messageText, attachments.forDb);
     await notifyConversation(convo.id, { type: "message", seq }).catch(() => {});
     return jsonWithOutcome({ queued: true, conversationId: convo.id }, 200, "queued");
   }
@@ -242,6 +288,16 @@ export async function handleChat(req: Request, depsInput?: Partial<WidgetDeps>):
   // Owner heads-up the moment the last credit is spent (§5.5), throttled 1/day.
   if (reservation.balance === 0) {
     await notifyLowCreditsThrottled(deps.notifier, deps.rateLimiter, tenant, "zero");
+  } else if (await crossedLowCreditThreshold(tenant.id, reservation.balance ?? 0).catch(() => false)) {
+    // §5.5 10%-remaining heads-up: fire the moment THIS reservation crosses the
+    // balance below 10% of the tenant's recent top-up. Throttled 1/day; the
+    // alert carries the post-reservation balance, not the stale loaded value.
+    await notifyLowCreditsThrottled(
+      deps.notifier,
+      deps.rateLimiter,
+      { id: tenant.id, name: tenant.name, creditBalance: reservation.balance ?? 0 },
+      "threshold",
+    );
   }
 
   const handoffNotifier = createHandoffNotifier(deps.notifier, { env: deps.env });
@@ -254,7 +310,7 @@ export async function handleChat(req: Request, depsInput?: Partial<WidgetDeps>):
     // §11.3: re-surface a previewed order awaiting confirmation from the prior
     // turn (the history window strips the tool result that held the token).
     const pendingOrder = await getPendingOrder(tenant.id, convo.id);
-    await saveUserMessage(tenant.id, convo.id, body.message);
+    await saveUserMessage(tenant.id, convo.id, messageText, attachments.forDb);
     run = await deps.runAgent({
       tenant: {
         id: tenant.id,
@@ -264,10 +320,11 @@ export async function handleChat(req: Request, depsInput?: Partial<WidgetDeps>):
       },
       conversation: { id: convo.id },
       history,
-      message: body.message,
+      message: effectiveMessage,
       mode: "widget",
       notifier: handoffNotifier,
       orderNotifier: deps.orderNotifier,
+      ...(attachments.forAgent.length > 0 ? { attachments: attachments.forAgent } : {}),
       ...(pendingOrder
         ? { pendingOrder: { token: pendingOrder.token, summary: pendingOrder.summary, expiresAt: pendingOrder.expiresAt } }
         : {}),

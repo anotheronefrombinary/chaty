@@ -345,6 +345,54 @@ const COVERED_ENDPOINTS: CoveredEndpoint[] = [
   // http-plans.test.ts; here they only need a covered entry + the 401 sweep below. ---
   { method: "GET", route: "/api/admin/plan", probePath: () => "/api/admin/plan" },
   { method: "POST", route: "/api/admin/plan/change", probePath: () => "/api/admin/plan/change" },
+  // --- final-audit punch-list: §14.6 data-subject erasure/export, §15.2 Settings
+  // (profile / handoff rules / pause / regenerate widget key), §16.6 FAQ-flywheel
+  // review queue. Every handler is requireSession/requireTenant-gated, so the
+  // automatic 401 sweep below covers each live. The rich cross-tenant + owner-
+  // scoping + PII-scrub-safety matrix for end-users/profile/handoff lives in
+  // http-privacy.test.ts; faq-drafts is dormant (no faq_drafts table yet → the
+  // store returns [] once authed) so the covered entry + 401 sweep is its floor. ---
+  { method: "GET", route: "/api/admin/profile", probePath: () => "/api/admin/profile" },
+  { method: "PATCH", route: "/api/admin/profile", probePath: () => "/api/admin/profile" },
+  {
+    method: "GET",
+    route: "/api/admin/agent-settings/handoff",
+    probePath: () => "/api/admin/agent-settings/handoff",
+  },
+  {
+    method: "PUT",
+    route: "/api/admin/agent-settings/handoff",
+    probePath: () => "/api/admin/agent-settings/handoff",
+  },
+  {
+    method: "POST",
+    route: "/api/admin/agent-settings/pause",
+    probePath: () => "/api/admin/agent-settings/pause",
+  },
+  {
+    method: "POST",
+    route: "/api/admin/widget-settings/regenerate-key",
+    probePath: () => "/api/admin/widget-settings/regenerate-key",
+  },
+  { method: "GET", route: "/api/admin/faq-drafts", probePath: () => "/api/admin/faq-drafts" },
+  {
+    method: "PATCH",
+    route: "/api/admin/faq-drafts/[id]",
+    probePath: () => `/api/admin/faq-drafts/${FALLBACK_UUID}`,
+  },
+  // §14.6 per-end-user export (GET, any member) + hard-delete erasure (DELETE,
+  // owner-only). Id routes use FALLBACK_UUID — the sweep fires unauthenticated,
+  // so requireTenant answers 401 before any id is read.
+  {
+    method: "GET",
+    route: "/api/admin/end-users/[id]/export",
+    probePath: () => `/api/admin/end-users/${FALLBACK_UUID}/export`,
+  },
+  {
+    method: "DELETE",
+    route: "/api/admin/end-users/[id]",
+    probePath: () => `/api/admin/end-users/${FALLBACK_UUID}`,
+  },
 ];
 
 // --- tiny unknown-body accessors (route responses are untyped JSON) ---
@@ -959,11 +1007,13 @@ describe("route inventory guard (apps/web/src/app/api/admin)", () => {
   const coveredKeys = COVERED_ENDPOINTS.map((e) => `${e.method} ${e.route}`);
 
   it("finds the admin API on disk (sanity floor)", () => {
-    // 62 handlers as of phase 4 (added plan GET + plan/change POST on top of the
-    // phase-3 set: channels GET/POST + [id] DELETE, catalog GET/POST + [id] DELETE
-    // + [id]/sync POST on top of the phase-2 orders/tags + conversation
-    // marking/takeover surface) — an empty/renamed directory must fail loudly,
-    // not vacuously pass the coverage comparison below.
+    // 72 handlers post-final-audit (the punch-list added profile GET/PATCH,
+    // agent-settings/handoff GET/PUT, agent-settings/pause POST,
+    // widget-settings/regenerate-key POST, faq-drafts GET + [id] PATCH, and
+    // end-users [id] DELETE + [id]/export GET on top of the phase-4 set: plan GET +
+    // plan/change POST, phase-3 channels/catalog, phase-2 orders/tags + conversation
+    // marking/takeover) — an empty/renamed directory must fail loudly, not
+    // vacuously pass the coverage comparison below.
     expect(discoveredKeys.length).toBeGreaterThanOrEqual(45);
   });
 

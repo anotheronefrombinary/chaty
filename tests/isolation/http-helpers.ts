@@ -23,7 +23,10 @@
  *  - DATABASE_URL_OPS    → rewritten to chaty_test defensively (web code
  *                          never uses it; if it ever does, it must not reach
  *                          production data from a test run);
- *  - PORT / BETTER_AUTH_URL → :3100 (PORT must be real env, not .env — it is);
+ *  - PORT / BETTER_AUTH_URL → a per-boot DYNAMIC free port (findFreePort),
+ *                          not a hardcoded :3100, so two server-booting suites
+ *                          under `pnpm -r test` never collide on the same port
+ *                          (PORT must be real env, not .env — it is);
  *  - NODE_ENV=development   → dev cookies must not be Secure-only over http;
  *  - UPLOADS_DIR            → throwaway temp dir, removed on teardown, so test
  *                             uploads never land in the real uploads tree.
@@ -32,12 +35,66 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { ADMIN_TEST_URL, APP_TEST_URL, REPO_ROOT, adminPool } from "./helpers.js";
 
-export const HTTP_PORT = 3100;
-export const BASE_URL = `http://127.0.0.1:${HTTP_PORT}`;
+/**
+ * The port + base URL of the CURRENTLY booted web server. No longer a hardcoded
+ * :3100 — startWebServer() assigns them per boot from findFreePort(), so
+ * concurrent server-booting suites (e.g. under `pnpm -r test`) never clash on
+ * the same port. These are ES-module `let` exports (live bindings): a test file
+ * that reads `${BASE_URL}` AFTER `await startWebServer()` resolves sees the
+ * active server's URL. Nothing reads them before the first boot.
+ */
+export let HTTP_PORT = 0;
+export let BASE_URL = "";
+
+/** Ports this process has already handed out — never reused within a run, so
+ *  findFreePort() always returns DISTINCT values (also its unit-test contract). */
+const claimedPorts = new Set<number>();
+
+/**
+ * Ask the OS for a currently-free TCP port on 127.0.0.1: bind to :0, read the
+ * OS-assigned ephemeral port, release it. Ports already claimed in this process
+ * are skipped so repeated calls never return the same number. A dynamic port
+ * per server boot is what lets two http suites run side by side without the old
+ * hardcoded-:3100 collision.
+ */
+export async function findFreePort(): Promise<number> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const port = await new Promise<number>((resolve, reject) => {
+      const probe = net.createServer();
+      probe.unref();
+      probe.once("error", reject);
+      probe.listen(0, "127.0.0.1", () => {
+        const address = probe.address();
+        const assigned =
+          typeof address === "object" && address ? address.port : 0;
+        probe.close(() => resolve(assigned));
+      });
+    });
+    if (port > 0 && !claimedPorts.has(port)) {
+      claimedPorts.add(port);
+      return port;
+    }
+  }
+  throw new Error(
+    "http isolation suite: could not find a free TCP port after 100 attempts",
+  );
+}
+
+/** Thrown by a boot attempt whose port turned out to be taken — retryable on a
+ *  fresh port (unlike a bad build or a down DB, which fail identically again). */
+class PortInUseError extends Error {}
+
+/** Heuristic: does dev-server output signal the port was already bound? */
+function looksLikePortInUse(output: string): boolean {
+  return /EADDRINUSE|address already in use|already in use|is in use/i.test(
+    output,
+  );
+}
 
 /** How long the dev server may take to answer /api/health (cold Turbopack). */
 const BOOT_TIMEOUT_MS = 120_000;
@@ -63,9 +120,11 @@ export interface WebServer {
 }
 
 /**
- * Boot `pnpm --filter @chaty/web dev` against chaty_test on :3100 and wait
- * for /api/health. Throws (after killing the process tree) if the port is
- * already taken, the child exits early, or health never comes up.
+ * Boot `pnpm --filter @chaty/web dev` against chaty_test on a DYNAMIC free port
+ * and wait for /api/health. If the chosen port turns out to be taken (the tiny
+ * race between findFreePort releasing it and `next dev` binding it), retries on
+ * a fresh port; any other boot failure (bad build, DB down, health never up)
+ * throws after killing the process tree.
  *
  * `extraEnv` layers ON TOP of the fixed child env (winning over it) for a
  * single suite's needs — e.g. http-billing.test.ts sets a DUMMY STRIPE_SECRET_KEY
@@ -79,20 +138,47 @@ export interface WebServer {
 export async function startWebServer(
   extraEnv: NodeJS.ProcessEnv = {},
 ): Promise<WebServer> {
-  // Preflight: refuse to silently reuse a foreign server (whatever is on
-  // 3100 would NOT be wired to chaty_test — every assertion would be void).
-  let portBusy = false;
-  try {
-    await fetch(`${BASE_URL}/api/health`, { signal: AbortSignal.timeout(1_500) });
-    portBusy = true;
-  } catch {
-    // connection refused / timeout — the port is free, which is what we want
+  const MAX_BOOT_ATTEMPTS = 3;
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= MAX_BOOT_ATTEMPTS; attempt += 1) {
+    const port = await findFreePort();
+    try {
+      return await bootWebServer(port, extraEnv);
+    } catch (err) {
+      lastError = err;
+      // Only a port collision is worth a retry on a fresh port; a genuine boot
+      // failure would reproduce identically next time.
+      if (err instanceof PortInUseError && attempt < MAX_BOOT_ATTEMPTS) continue;
+      throw err;
+    }
   }
-  if (portBusy) {
-    throw new Error(
-      `http isolation suite: something is already listening on ${BASE_URL} — ` +
-        "refusing to run the matrix against an unknown server. Stop it (or change HTTP_PORT) and re-run.",
+  throw lastError;
+}
+
+/**
+ * One boot attempt on a specific port. Publishes HTTP_PORT/BASE_URL for this
+ * server BEFORE waiting on health, so the shared api() helper and any
+ * `${BASE_URL}` reads in the suite target this instance.
+ */
+async function bootWebServer(
+  port: number,
+  extraEnv: NodeJS.ProcessEnv,
+): Promise<WebServer> {
+  const baseUrl = `http://127.0.0.1:${port}`;
+  HTTP_PORT = port;
+  BASE_URL = baseUrl;
+
+  // Preflight: findFreePort just released this port, so it should be free — but
+  // refuse to reuse a foreign server that grabbed it in the interim (whatever
+  // is there would NOT be wired to chaty_test). Retryable on a fresh port.
+  try {
+    await fetch(`${baseUrl}/api/health`, { signal: AbortSignal.timeout(1_500) });
+    throw new PortInUseError(
+      `http isolation suite: ${baseUrl} unexpectedly already answering — retrying on a fresh port.`,
     );
+  } catch (err) {
+    if (err instanceof PortInUseError) throw err;
+    // connection refused / timeout — the port is free, which is what we want
   }
 
   const uploadsDir = fs.mkdtempSync(path.join(os.tmpdir(), "chaty-http-uploads-"));
@@ -101,8 +187,8 @@ export async function startWebServer(
     ...process.env,
     DATABASE_URL: APP_TEST_URL,
     DATABASE_URL_ADMIN: ADMIN_TEST_URL,
-    PORT: String(HTTP_PORT),
-    BETTER_AUTH_URL: BASE_URL,
+    PORT: String(port),
+    BETTER_AUTH_URL: baseUrl,
     NODE_ENV: "development",
     UPLOADS_DIR: uploadsDir,
     NEXT_TELEMETRY_DISABLED: "1",
@@ -117,6 +203,19 @@ export async function startWebServer(
     ALLOW_MOCK_MODEL: "1",
     EMBEDDINGS_PROVIDER: "fake",
     ALLOW_FAKE_EMBEDDINGS: "1",
+    // §14.5 error tracking is credential-gated on SENTRY_DSN. The box .env now
+    // carries a LIVE DSN (production/staging), which the isolation runner loads
+    // into process.env and would otherwise inherit here — turning the booted dev
+    // server's Next `instrumentation.ts` register() hook non-dormant. Under
+    // Turbopack dev that pulls the full @sentry/nextjs SDK into the
+    // "Compiling instrumentation" graph, which NEVER finishes in the sandbox, so
+    // the server reaches "Ready" but /api/health is never served and every boot
+    // times out. instrumentation.ts is written to be a zero-cost no-op when the
+    // DSN is absent ("the isolation suite's booted server" is called out by name
+    // in its doc), so force it OFF here — the same build-the-path/gate-the-live-
+    // call belt as MODEL_PROVIDER above. A suite that WANTS Sentry on can still
+    // set SENTRY_DSN via extraEnv (which wins over this fixed env).
+    SENTRY_DSN: "",
   };
   const ops = opsTestUrl();
   if (ops) env["DATABASE_URL_OPS"] = ops;
@@ -162,8 +261,8 @@ export async function startWebServer(
     } catch {
       child.kill("SIGTERM");
     }
-    const deadline = Date.now() + SHUTDOWN_GRACE_MS;
-    while (!exited && Date.now() < deadline) await sleep(100);
+    const graceDeadline = Date.now() + SHUTDOWN_GRACE_MS;
+    while (!exited && Date.now() < graceDeadline) await sleep(100);
     if (!exited) {
       try {
         process.kill(-child.pid, "SIGKILL");
@@ -184,13 +283,22 @@ export async function startWebServer(
   const deadline = Date.now() + BOOT_TIMEOUT_MS;
   while (Date.now() < deadline) {
     if (exited) {
+      const tail = outputTail();
       await stop();
+      // A port grabbed by another process in the race window surfaces as an
+      // early exit with an address-in-use error — signal a retry on a fresh
+      // port rather than failing the suite.
+      if (looksLikePortInUse(tail)) {
+        throw new PortInUseError(
+          `http isolation suite: port ${port} was taken during boot — retrying on a fresh port.`,
+        );
+      }
       throw new Error(
-        `http isolation suite: web dev server exited during boot (${exitDescription}).\n--- output tail ---\n${outputTail()}`,
+        `http isolation suite: web dev server exited during boot (${exitDescription}).\n--- output tail ---\n${tail}`,
       );
     }
     try {
-      const res = await fetch(`${BASE_URL}/api/health`, {
+      const res = await fetch(`${baseUrl}/api/health`, {
         signal: AbortSignal.timeout(2_000),
       });
       if (res.ok) {
@@ -212,7 +320,7 @@ export async function startWebServer(
           } catch {
             /* best-effort — worst case a later bootstrap sees the shared budget */
           }
-          return { baseUrl: BASE_URL, stop };
+          return { baseUrl, stop };
         }
       }
     } catch {
@@ -222,7 +330,7 @@ export async function startWebServer(
   }
   await stop();
   throw new Error(
-    `http isolation suite: ${BASE_URL}/api/health never became healthy within ${BOOT_TIMEOUT_MS / 1000}s.\n--- output tail ---\n${outputTail()}`,
+    `http isolation suite: ${baseUrl}/api/health never became healthy within ${BOOT_TIMEOUT_MS / 1000}s.\n--- output tail ---\n${outputTail()}`,
   );
 }
 
@@ -289,8 +397,16 @@ export async function api(
   const init: RequestInit = {
     method,
     headers,
+    // 60s (not 20s): under `pnpm test:isolation` each server-booting file boots a
+    // FRESH `next dev`, so the first hit of a heavy route pays a cold Turbopack
+    // in-memory compile — and /v1/chat pulls the whole @chaty/agent graph. By the
+    // later files in the sequence the box is under enough accumulated pressure
+    // that a cold /v1/chat compile can edge past 20s and abort the request
+    // (surfacing as a spurious 400/404 downstream). 60s is comfortably above the
+    // worst cold compile yet still bounds a genuinely hung handler; the per-test
+    // ceiling (vitest.config.ts testTimeout) sits above it.
     redirect: "manual",
-    signal: AbortSignal.timeout(20_000),
+    signal: AbortSignal.timeout(60_000),
   };
   if (body !== undefined) init.body = JSON.stringify(body);
   const res = await fetch(`${BASE_URL}${pathname}`, init);

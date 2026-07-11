@@ -8,7 +8,7 @@
  * one (SPEC §4: get/createConversation reopen closed convos as fresh). Every
  * unit of work opens its own withTenant transaction (iron rule 2).
  */
-import { conversations, endUsers, messages, withTenant, type TenantTx } from "@chaty/db";
+import { conversations, endUsers, messages, withTenant, type MessageAttachment, type TenantTx } from "@chaty/db";
 import type { AgentHistoryMessage } from "@chaty/agent";
 import { z } from "zod";
 
@@ -92,11 +92,16 @@ export async function resolveConversation(
   });
 }
 
-/** Persist the customer's message and return its replay `seq` (for a NOTIFY wake). */
+/**
+ * Persist the customer's message and return its replay `seq` (for a NOTIFY wake).
+ * §14.3: any image attachments ride the `attachments` jsonb (frozen shape
+ * `{type:'image', url, mime, bytes}`); omitted → the column's default `[]`.
+ */
 export async function saveUserMessage(
   tenantId: string,
   conversationId: string,
   content: string,
+  attachments?: readonly MessageAttachment[],
 ): Promise<number> {
   return withTenant(tenantId, async (tx) => {
     const [row] = await tx
@@ -106,6 +111,7 @@ export async function saveUserMessage(
         conversationId,
         role: "user",
         content,
+        ...(attachments && attachments.length > 0 ? { attachments: attachments as MessageAttachment[] } : {}),
       })
       .returning({ seq: messages.seq });
     return Number(row?.seq ?? 0);

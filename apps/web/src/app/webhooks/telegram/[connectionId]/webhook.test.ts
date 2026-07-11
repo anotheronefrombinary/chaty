@@ -18,15 +18,21 @@ import {
   channelConnections,
   closePools,
   getAppDb,
+  orders,
   tenants,
   webhookEvents,
   withTenant,
 } from "@chaty/db";
 import {
+  confirmOrder,
+  createProduct,
   drizzleOperators,
   encryptCredential,
+  previewOrder,
   TelegramChannelAdapter,
+  type ChannelAgentRunInput,
   type ChannelAgentRunner,
+  type ConfirmOrderResult,
   type TelegramBotClientFactory,
 } from "@chaty/core";
 import { handleCustomerTelegramWebhook } from "./_lib";
@@ -300,5 +306,89 @@ describe("handleCustomerTelegramWebhook", () => {
     expect(runner.calls).toBe(0);
     expect(sends).toHaveLength(0);
     expect(await balanceOf(tenantId)).toBe(5);
+  });
+
+  it("two-phase order over two Telegram updates: preview → 'yes' → PLACED (server-priced) → replay rejected", async () => {
+    const tenantId = await makeTenant(5);
+    const connectionId = await encryptedConnection(tenantId);
+    const { adapter, sends } = spyAdapter();
+    const product = await createProduct(tenantId, {
+      name: "Batumi Tee",
+      variants: [{ price: "12.00", stockStatus: "in_stock" }],
+    });
+
+    // A runner that drives the REAL order services: preview on the first update,
+    // confirm on the next using the token the WEBHOOK → dispatcher threaded back
+    // in as input.pendingOrder. Without that threading the "yes" update cannot
+    // reach confirmOrder and the order silently never places (the fixed bug).
+    let confirmResult: ConfirmOrderResult | undefined;
+    let mintedToken: string | undefined;
+    let convoId: string | undefined;
+    const orderRunner: ChannelAgentRunner = async (input: ChannelAgentRunInput) => {
+      convoId = input.conversation.id;
+      if (input.pendingOrder) {
+        confirmResult = await confirmOrder(input.tenant.id, input.conversation.id, input.pendingOrder.token);
+        return { text: "Placed — thank you!", handoff: false, usage: { inputTokens: 1, outputTokens: 1 }, toolCalls: [] };
+      }
+      const preview = await previewOrder(input.tenant.id, input.conversation.id, {
+        items: [{ productId: product.id, qty: 2 }],
+        contact: { name: "Nino", address: "1 Rustaveli" },
+      });
+      if (!preview.ok) throw new Error("preview failed");
+      mintedToken = preview.confirmationToken;
+      return {
+        text: `That's ${preview.total} ${preview.currency}. Confirm?`,
+        handoff: false,
+        usage: { inputTokens: 1, outputTokens: 1 },
+        toolCalls: [],
+        pendingOrder: {
+          token: preview.confirmationToken,
+          summary: `2× Batumi Tee = ${preview.total} ${preview.currency}`,
+          expiresAt: Math.floor(Date.now() / 1000) + 900,
+        },
+      };
+    };
+
+    const fromId = 909;
+    const previewUpdate = ++seq;
+    track(connectionId, previewUpdate);
+    const yesUpdate = ++seq;
+    track(connectionId, yesUpdate);
+
+    // Update 1: the customer asks to order → preview minted + persisted.
+    const first = await handleCustomerTelegramWebhook(
+      connectionId,
+      JSON.stringify(textUpdate(previewUpdate, fromId, "I'll take 2 tees")),
+      SECRET,
+      { adapter, runAgent: orderRunner },
+    );
+    expect(first.status).toBe(200);
+
+    // Update 2: the customer says "yes" → threaded token → order PLACED.
+    const second = await handleCustomerTelegramWebhook(
+      connectionId,
+      JSON.stringify(textUpdate(yesUpdate, fromId, "yes")),
+      SECRET,
+      { adapter, runAgent: orderRunner },
+    );
+    expect(second.status).toBe(200);
+
+    // Server-priced: 2 × 12.00 = 24.00, computed from product_variants.
+    expect(confirmResult?.ok).toBe(true);
+    if (confirmResult?.ok) expect(confirmResult.total).toBe("24.00");
+    const orderRows = await withTenant(tenantId, async (tx) => {
+      const { eq } = drizzleOperators(tx);
+      return tx.select().from(orders).where(eq(orders.tenantId, tenantId));
+    });
+    expect(orderRows).toHaveLength(1);
+    expect(orderRows[0]!.total).toBe("24.00");
+
+    // Two replies sent (preview + placed), two credits charged.
+    expect(sends).toHaveLength(2);
+    expect(await balanceOf(tenantId)).toBe(3);
+
+    // Replay the SAME token → single-use consume rejects it (no duplicate order).
+    const replay = await confirmOrder(tenantId, convoId!, mintedToken!);
+    expect(replay).toEqual({ ok: false, reason: "already_used" });
   });
 });

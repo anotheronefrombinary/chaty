@@ -16,7 +16,7 @@ import {
   type TenantTx,
 } from "@chaty/db";
 import { drizzleOperators } from "../products/operators";
-import type { ChannelPlatform, HistoryMessage, NormalizedInbound } from "./types";
+import type { ChannelPendingOrder, ChannelPlatform, HistoryMessage, NormalizedInbound } from "./types";
 
 /** The stable per-channel end_user identity (unique on end_users(tenant_id, anon_id)). */
 export function channelAnonId(platform: ChannelPlatform, externalUserId: string): string {
@@ -110,18 +110,28 @@ export interface ChannelAssistantMessageInput {
   toolCalls?: unknown;
   inputTokens?: number | undefined;
   outputTokens?: number | undefined;
+  /** A preview_order result from THIS turn awaiting confirmation next turn (§11.3). */
+  pendingOrder?: ChannelPendingOrder;
 }
 
 /**
  * Persist the vetted assistant reply. The message id IS the reservation replyId
  * (= the -1 ai_reply ledger ref), tying the reply to its charge — identical to
- * the widget's saveAssistantMessage.
+ * the widget's saveAssistantMessage. When a pending order rides along it is
+ * folded into the tool_calls jsonb (object shape `{ toolCalls, pendingOrder }`)
+ * so getChannelPendingOrder can re-surface the confirmation_token next turn —
+ * exactly the storage the widget's saveAssistantMessage uses (no schema change).
  */
 export async function saveChannelAssistantMessage(
   tenantId: string,
   conversationId: string,
   input: ChannelAssistantMessageInput,
 ): Promise<void> {
+  const toolCallsValue =
+    input.pendingOrder !== undefined
+      ? { toolCalls: input.toolCalls ?? [], pendingOrder: input.pendingOrder }
+      : input.toolCalls;
+
   await withTenant(tenantId, async (tx) => {
     await tx.insert(messages).values({
       tenantId,
@@ -129,11 +139,51 @@ export async function saveChannelAssistantMessage(
       id: input.replyId,
       role: "assistant",
       content: input.text,
-      ...(input.toolCalls !== undefined ? { toolCalls: input.toolCalls } : {}),
+      ...(toolCallsValue !== undefined ? { toolCalls: toolCallsValue } : {}),
       ...(input.inputTokens !== undefined ? { inputTokens: input.inputTokens } : {}),
       ...(input.outputTokens !== undefined ? { outputTokens: input.outputTokens } : {}),
     });
   });
+}
+
+/**
+ * The still-valid pending order (if any) from the most recent assistant message —
+ * the §11.3 cross-turn bridge for channels. Returns undefined when the last
+ * assistant turn did not preview an order, or when the preview has already
+ * expired. A consumed preview is naturally not returned: once create_order runs,
+ * the following assistant message carries no `pendingOrder`, so it stops being
+ * surfaced. Faithful port of the widget's getPendingOrder.
+ */
+export async function getChannelPendingOrder(
+  tenantId: string,
+  conversationId: string,
+): Promise<ChannelPendingOrder | undefined> {
+  const row = await withTenant(tenantId, async (tx) =>
+    tx.query.messages.findFirst({
+      columns: { toolCalls: true },
+      where: (m, { and, eq }) =>
+        and(
+          eq(m.tenantId, tenantId),
+          eq(m.conversationId, conversationId),
+          eq(m.role, "assistant"),
+        ),
+      orderBy: (m, { desc }) => [desc(m.seq)],
+    }),
+  );
+  const raw = row?.toolCalls;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const p = (raw as { pendingOrder?: unknown }).pendingOrder;
+  if (!p || typeof p !== "object") return undefined;
+  const rec = p as Record<string, unknown>;
+  if (
+    typeof rec.token !== "string" ||
+    typeof rec.summary !== "string" ||
+    typeof rec.expiresAt !== "number"
+  ) {
+    return undefined;
+  }
+  if (rec.expiresAt <= Math.floor(Date.now() / 1000)) return undefined;
+  return { token: rec.token, summary: rec.summary, expiresAt: rec.expiresAt };
 }
 
 /** Prior user/assistant turns, oldest→newest, capped — the agent's history window. */

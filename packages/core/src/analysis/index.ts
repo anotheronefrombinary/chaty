@@ -21,3 +21,5 @@ export * from "./heuristic";
 export * from "./prompt";
 export * from "./analyze";
 export * from "./analytics";
+export * from "./memory";
+export * from "./flywheel";

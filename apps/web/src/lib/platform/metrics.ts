@@ -297,6 +297,66 @@ export async function listAnomalies(): Promise<AnomalyRow[]> {
 }
 
 // ---------------------------------------------------------------------------
+// Model cost mix (§14.7 — "model cost mix" owner analytic).
+// ---------------------------------------------------------------------------
+
+/**
+ * The platform default model (DEFAULT_MODEL, §5.4/§16.7) — the bucket for a
+ * tenant that hasn't overridden settings.model. Matches resolveModel's
+ * unknown→default fallback so an unset/blank model attributes to the default.
+ */
+export const DEFAULT_MODEL_LABEL = process.env.DEFAULT_MODEL || "gpt-4o-mini";
+
+export interface ModelCostMixRow {
+  /** The model replies were attributed to (tenant's settings.model, or default). */
+  model: string;
+  replies: number;
+  /** true reply cost over the window (numeric, USD). */
+  costUsd: number;
+  /** costUsd / total window cost, 0..1 (0 when the window has no cost). */
+  costShare: number;
+}
+
+/**
+ * Cost distribution across models over the last `days` (§14.7 "model cost mix").
+ * messages carries no per-row model, so each tenant's assistant-reply cost is
+ * attributed to its CONFIGURED model (settings.model, unknown/blank → the
+ * platform default) — a defensible estimate for the console, not per-request
+ * truth (a tenant that switched models re-attributes its history). Cross-tenant
+ * aggregate → ops pool; is_playground excluded (§14.2).
+ */
+export async function listModelCostMix(days = 30): Promise<ModelCostMixRow[]> {
+  const { sql } = drizzleOperators();
+  const res = await dangerouslyCrossTenantDb().execute<{
+    model: string;
+    replies: number | string;
+    cost_usd: number | string;
+  }>(sql`
+    select
+      coalesce(nullif(t.settings->>'model', ''), ${DEFAULT_MODEL_LABEL}) as model,
+      count(*) filter (where m.role = 'assistant')::int as replies,
+      coalesce(sum(m.cost_usd), 0) as cost_usd
+    from tenants t
+    join messages m on m.tenant_id = t.id
+    where m.role = 'assistant' and m.is_playground = false
+      and m.created_at >= now() - (${days} * interval '1 day')
+    group by 1
+    order by cost_usd desc, replies desc
+  `);
+  const rows = res.rows as Array<{ model: string; replies: number | string; cost_usd: number | string }>;
+  const total = rows.reduce((s, r) => s + Number(r.cost_usd ?? 0), 0);
+  return rows.map((r) => {
+    const costUsd = Number(r.cost_usd ?? 0);
+    return {
+      model: r.model,
+      replies: Number(r.replies ?? 0),
+      costUsd,
+      costShare: total > 0 ? costUsd / total : 0,
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Deep tenant inspection — PII. Caller MUST gate on an active impersonation
 // bound to this exact tenant before rendering any of this (impersonation.ts).
 // ---------------------------------------------------------------------------

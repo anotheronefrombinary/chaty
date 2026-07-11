@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { tool } from "ai";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
-import { runAgent, type RunAgentInput } from "./run";
+import { buildMessages, runAgent, type RunAgentInput } from "./run";
 
 interface Counts {
   search_products: number;
@@ -145,5 +145,36 @@ describe("runAgent", () => {
     expect(run.debug.rewrittenQuery).toBe("How much is the Alpha Loafer?");
     expect(run.debug.model.provider).toBe("mock");
     expect(run.debug.usage.totalTokens).toBeGreaterThan(0);
+  });
+});
+
+describe("buildMessages (§14.3 multimodal assembly)", () => {
+  const img = { url: "https://signed.example.com/uploads/t/2026/07/a.jpg?sig=x", mime: "image/jpeg" };
+
+  it("keeps a text-only turn as a plain string message", () => {
+    const msgs = buildMessages([], "hello");
+    expect(msgs).toHaveLength(1);
+    expect(msgs[0]).toEqual({ role: "user", content: "hello" });
+  });
+
+  it("turns an image attachment into a text part + AI SDK file part (URL data)", () => {
+    const msgs = buildMessages([{ role: "assistant", content: "hi" }], "what is this?", [img]);
+    expect(msgs).toHaveLength(2);
+    const last = msgs[1] as { role: string; content: Array<Record<string, unknown>> };
+    expect(last.role).toBe("user");
+    expect(Array.isArray(last.content)).toBe(true);
+    expect(last.content[0]).toEqual({ type: "text", text: "what is this?" });
+    const filePart = last.content[1]!;
+    expect(filePart.type).toBe("file");
+    expect(filePart.mediaType).toBe("image/jpeg");
+    expect(filePart.data).toBeInstanceOf(URL);
+    expect((filePart.data as URL).href).toBe(img.url);
+  });
+
+  it("omits the text part when the customer sent only an image", () => {
+    const msgs = buildMessages([], "", [img]);
+    const content = (msgs[0] as { content: Array<Record<string, unknown>> }).content;
+    expect(content).toHaveLength(1);
+    expect(content[0]!.type).toBe("file");
   });
 });

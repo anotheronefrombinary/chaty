@@ -147,12 +147,32 @@ export interface ChannelAdapter {
 // The web webhook route provides a thin wrapper that calls @chaty/agent's
 // runAgent with mode:'widget' + the injected notifier/orderNotifier and maps
 // its AgentRun → ChannelAgentResult ({ text: run.buffered.text, handoff:
-// run.handoff, usage: run.usage, toolCalls: run.debug.toolCalls }).
+// run.handoff, usage: run.usage, toolCalls: run.debug.toolCalls }). It also
+// forwards input.pendingOrder into runAgent and lifts any fresh preview_order
+// result back out as result.pendingOrder (§11.3 two-phase order threading).
 // ---------------------------------------------------------------------------
 
 export interface HistoryMessage {
   role: "user" | "assistant";
   content: string;
+}
+
+/**
+ * A previewed-but-unconfirmed order carried across channel turns (SPEC §11.3).
+ * Mirrors the widget's PendingOrderRecord and the agent's PendingOrder: the
+ * confirmation_token minted by preview_order on a PRIOR turn, re-surfaced on the
+ * NEXT turn so a customer's bare "yes" reaches create_order (the §4 history
+ * window strips tool results, so the token would otherwise be lost). The channel
+ * dispatcher loads it (getChannelPendingOrder), the runner threads it into
+ * runAgent (→ create_order), and persists any fresh preview for the turn after.
+ */
+export interface ChannelPendingOrder {
+  /** The confirmation_token from the prior turn's preview_order. */
+  token: string;
+  /** The human summary the model read back, re-shown so it need not re-derive it. */
+  summary: string;
+  /** Absolute expiry, unix seconds — a stale preview is not surfaced. */
+  expiresAt: number;
 }
 
 export interface ChannelAgentRunInput {
@@ -165,6 +185,12 @@ export interface ChannelAgentRunInput {
   conversation: { id: string };
   history: readonly HistoryMessage[];
   message: string;
+  /**
+   * A prior turn's previewed order awaiting confirmation (§11.3), loaded by the
+   * dispatcher. The runner forwards it to runAgent's `pendingOrder` so the model
+   * reminder + the server-threaded confirmation_token reach create_order.
+   */
+  pendingOrder?: ChannelPendingOrder;
 }
 
 export interface ChannelAgentResult {
@@ -175,6 +201,13 @@ export interface ChannelAgentResult {
   usage: { inputTokens?: number | undefined; outputTokens?: number | undefined };
   /** Optional tool-call trace persisted alongside the assistant message. */
   toolCalls?: unknown;
+  /**
+   * A preview_order result minted on THIS turn awaiting confirmation next turn
+   * (§11.3). The runner extracts it from the run's tool results; the dispatcher
+   * persists it on the assistant message so getChannelPendingOrder can bridge it
+   * to the following turn.
+   */
+  pendingOrder?: ChannelPendingOrder;
 }
 
 export type ChannelAgentRunner = (

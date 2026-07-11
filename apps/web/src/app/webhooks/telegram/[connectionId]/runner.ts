@@ -10,13 +10,43 @@
  * reaches the identical guarded agent loop, and its handoff/order alerts fan out
  * through the tenant's notification_routes exactly like a widget conversation.
  */
-import { runAgent as coreRunAgent } from "@chaty/agent";
-import type { ChannelAgentRunner } from "@chaty/core";
+import { runAgent as coreRunAgent, type AgentRun } from "@chaty/agent";
+import type { ChannelAgentResult, ChannelAgentRunner, ChannelPendingOrder } from "@chaty/core";
 // Relative (not "@/") imports: these are runtime VALUE imports, and vitest does
 // not resolve the tsconfig "@/*" path alias for non-type imports (the platform
 // webhook only aliases `import type`, which is erased). Mirrors handler.ts.
 import { resolveOrderNotifier } from "../../../../lib/notify";
 import { createHandoffNotifier, resolveNotifier } from "../../../../lib/chat/notify";
+
+/**
+ * Lift a still-to-confirm previewed order out of this turn's tool results (§11.3).
+ * Faithful port of the widget handler's extractPendingOrder — the run's history
+ * window strips tool results, so the confirmation_token must be carried forward
+ * on the assistant message for the next turn's create_order.
+ */
+export function extractPendingOrder(run: AgentRun): ChannelPendingOrder | undefined {
+  let found: ChannelPendingOrder | undefined;
+  for (const tr of run.buffered.toolResults) {
+    if (tr.toolName !== "preview_order") continue;
+    const o = tr.output;
+    if (!o || typeof o !== "object") continue;
+    const rec = o as Record<string, unknown>;
+    if (rec.ok !== true) continue;
+    if (
+      typeof rec.confirmation_token === "string" &&
+      typeof rec.summary === "string" &&
+      typeof rec.expires_at === "number"
+    ) {
+      // Keep the last successful preview of the turn.
+      found = {
+        token: rec.confirmation_token,
+        summary: rec.summary,
+        expiresAt: rec.expires_at,
+      };
+    }
+  }
+  return found;
+}
 
 /**
  * Build a ChannelAgentRunner bound to the real widget wiring. Notifiers are
@@ -37,8 +67,11 @@ export function makeChannelAgentRunner(
       mode: "widget",
       notifier,
       orderNotifier,
+      // §11.3: forward a prior-turn preview so a bare "yes" reaches create_order
+      // (create_order still re-validates the HMAC/binding/turn/single-use token).
+      ...(input.pendingOrder ? { pendingOrder: input.pendingOrder } : {}),
     });
-    return {
+    const result: ChannelAgentResult = {
       text: run.buffered.text,
       handoff: run.handoff,
       usage: {
@@ -47,5 +80,10 @@ export function makeChannelAgentRunner(
       },
       toolCalls: run.debug.toolCalls,
     };
+    // §11.3: lift a fresh preview back out so the dispatcher persists it for the
+    // following turn's confirmation.
+    const nextPending = extractPendingOrder(run);
+    if (nextPending) result.pendingOrder = nextPending;
+    return result;
   };
 }
