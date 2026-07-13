@@ -227,6 +227,53 @@ export async function withUser<T>(
   });
 }
 
+/**
+ * Provisioning-transaction guard (v1.2 multi-workspace). Call FIRST inside the
+ * withTenant(newTenantId, …) transaction that creates a workspace:
+ *
+ *  1. Takes pg_advisory_xact_lock on a per-user key, so two concurrent
+ *     provisioning attempts for the same user serialize; the second acquires
+ *     the lock only after the first COMMITs and therefore sees its membership
+ *     row. This replaces the pre-v1.2 UNIQUE index on tenant_members(user_id)
+ *     as the double-provision race backstop.
+ *  2. Sets app.user_id transaction-locally (parameterized set_config), so the
+ *     tenant_members_self_select policy makes the caller's OWN membership rows
+ *     SELECT-visible for the workspace-count check — the tenant GUC alone only
+ *     shows rows of the tenant being created.
+ *  3. PRECONDITION (asserted, fail-loud): the transaction must run at READ
+ *     COMMITTED. The loser-sees-winner guarantee in (1) relies on per-statement
+ *     snapshots: under REPEATABLE READ the snapshot freezes at the tx's FIRST
+ *     statement (withTenant's set_config), before this lock blocks, so the
+ *     post-lock membership count would miss the winner's committed row and
+ *     both provisions would commit. Nothing in the repo changes the default
+ *     today; this assert turns any future default_transaction_isolation /
+ *     drizzle isolationLevel change into an immediate error instead of a
+ *     silent double-provision.
+ *
+ * userId is always the server-side session user id — never client input.
+ */
+export async function claimProvisioning(tx: TenantTx, userId: string): Promise<void> {
+  const parsed = userIdSchema.safeParse(userId);
+  if (!parsed.success) {
+    throw new Error(
+      `claimProvisioning: userId must be a non-empty string (≤255 chars), received ${JSON.stringify(userId)}`,
+    );
+  }
+  const iso = await tx.execute(
+    sql`select current_setting('transaction_isolation') as level`,
+  );
+  const level = (iso.rows[0] as { level: string }).level;
+  if (level !== "read committed") {
+    throw new Error(
+      `claimProvisioning requires READ COMMITTED (the post-lock membership count must see rows committed while blocked on the advisory lock); transaction_isolation=${level}`,
+    );
+  }
+  await tx.execute(
+    sql`select pg_advisory_xact_lock(hashtextextended(${"chaty:provision:" + parsed.data}, 0))`,
+  );
+  await tx.execute(sql`select set_config('app.user_id', ${parsed.data}, true)`);
+}
+
 // ---------------------------------------------------------------------------
 // §14.1 durable rate limiter — rate_counters (UNLOGGED, non-tenant, no RLS).
 // These run on the RLS-bound app pool but touch a table with NO RLS and NO
