@@ -99,6 +99,13 @@
       "when": 1783941746656,
       "tag": "0013_typical_stature",
       "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1783943622332,
+      "tag": "0014_magenta_longshot",
+      "breakpoints": true
     }
   ]
 }
