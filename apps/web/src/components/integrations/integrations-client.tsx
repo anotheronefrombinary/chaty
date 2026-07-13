@@ -25,6 +25,7 @@ import {
 } from "./api";
 import { CatalogPanel } from "./catalog-panel";
 import { ChannelsPanel } from "./channels-panel";
+import { TelegramInboxPanel } from "./telegram-inbox-panel";
 
 const QK = ["integrations"] as const;
 
@@ -130,6 +131,9 @@ export function IntegrationsClient() {
 
       {/* ---- Customer channels (SPEC §11.1) ---- */}
       <ChannelsPanel />
+
+      {/* ---- Telegram inbox: group-pool (SPEC §11.1 group-inbox) ---- */}
+      <TelegramInboxPanel />
 
       {/* ---- Product catalog sync (SPEC §11.2) ---- */}
       <CatalogPanel />
