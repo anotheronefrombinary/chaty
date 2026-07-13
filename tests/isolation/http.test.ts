@@ -400,6 +400,25 @@ const COVERED_ENDPOINTS: CoveredEndpoint[] = [
   { method: "GET",  route: "/api/admin/workspaces",        probePath: () => "/api/admin/workspaces" },
   { method: "POST", route: "/api/admin/workspaces",        probePath: () => "/api/admin/workspaces" },
   { method: "POST", route: "/api/admin/workspaces/switch", probePath: () => "/api/admin/workspaces/switch" },
+  // --- telegram group-inbox (pool/detect/list) — session-authed via
+  // requireTenant; tenant-scoping is enforced inside the services (all reads/
+  // writes under withTenant). Covered here for the inventory guard + the
+  // automatic 401 sweep below. ---
+  {
+    method: "GET",
+    route: "/api/admin/integrations/telegram-groups",
+    probePath: () => "/api/admin/integrations/telegram-groups",
+  },
+  {
+    method: "POST",
+    route: "/api/admin/integrations/telegram-groups/detect",
+    probePath: () => "/api/admin/integrations/telegram-groups/detect",
+  },
+  {
+    method: "POST",
+    route: "/api/admin/integrations/telegram-groups/pool",
+    probePath: () => "/api/admin/integrations/telegram-groups/pool",
+  },
 ];
 
 // --- tiny unknown-body accessors (route responses are untyped JSON) ---

@@ -531,6 +531,10 @@ const COVERED_ALL: CoveredRoute[] = [
   // integrations / notification routing (SPEC §11.3/§14.4) — matrix in http.test.ts.
   { method: "GET", route: "/api/admin/integrations" },
   { method: "POST", route: "/api/admin/integrations/telegram/link" },
+  // telegram group-inbox — 401 sweep + inventory in http.test.ts.
+  { method: "GET", route: "/api/admin/integrations/telegram-groups" },
+  { method: "POST", route: "/api/admin/integrations/telegram-groups/detect" },
+  { method: "POST", route: "/api/admin/integrations/telegram-groups/pool" },
   { method: "GET", route: "/api/admin/integrations/routes" },
   { method: "POST", route: "/api/admin/integrations/routes" },
   { method: "DELETE", route: "/api/admin/integrations/routes/[id]" },
