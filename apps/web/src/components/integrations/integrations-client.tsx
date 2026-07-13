@@ -1,25 +1,18 @@
 "use client";
 
 /**
- * Integrations panel (SPEC §11.3 / §14.4 / §15.2): the add-@PlatformBot member
- * link + group/topic routing, and the Google Sheets connect flow. Server-side
+ * Integrations directory (SPEC §11 / §14.4 / §15.2): a flat, progressively-
+ * disclosed list of Channels, Catalog, and Order-alert integrations. Server-side
  * enforcement is the API layer's job; this is the operator UI over it.
  */
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ApiError } from "@/lib/api";
+import { IntegrationRow, IntegrationSection, type StatusTone } from "./integration-row";
 import {
   connectSheets,
   deleteRoute,
@@ -111,13 +104,21 @@ export function IntegrationsClient() {
     );
   };
 
+  const tgRoutes = data?.telegram.routes ?? [];
+  const sheetRoutes = data?.sheets.routes ?? [];
+
+  const telegramStatus: { tone: StatusTone; label: string } = data?.telegram.configured
+    ? { tone: "live", label: tgRoutes.length > 0 ? "Live" : "Bot live" }
+    : { tone: "off", label: "Not configured" };
+  const sheetsStatus: { tone: StatusTone; label: string } =
+    sheetRoutes.length > 0 ? { tone: "live", label: "Connected" } : { tone: "off", label: "Not connected" };
+
   return (
-    <div className="mx-auto flex max-w-3xl flex-col gap-6 p-4 sm:p-6">
+    <div className="mx-auto flex max-w-2xl flex-col gap-10 p-4 sm:p-6">
       <header>
-        <h1 className="text-2xl font-semibold">Integrations</h1>
+        <h1 className="text-2xl font-semibold tracking-tight">Integrations</h1>
         <p className="text-muted-foreground text-sm">
-          Connect customer channels and your product catalog, then wire order alerts to Telegram and
-          Google Sheets.
+          Connect where customers reach you, sync your catalog, then route order alerts.
         </p>
       </header>
 
@@ -127,63 +128,75 @@ export function IntegrationsClient() {
       {/* ---- Product catalog sync (SPEC §11.2) ---- */}
       <CatalogPanel />
 
-      {/* ---- Telegram order notifications (SPEC §11.3) ---- */}
-      <Card>
-        <CardHeader>
-          <div className="flex items-center justify-between gap-2">
-            <CardTitle>Telegram order notifications</CardTitle>
-            <Badge variant={data?.telegram.configured ? "default" : "secondary"}>
-              {data?.telegram.configured ? "Bot live" : "Bot not configured"}
-            </Badge>
-          </div>
-          <CardDescription>
+      {/* ---- Order alerts (SPEC §11.3) ---- */}
+      <IntegrationSection
+        title="Order alerts"
+        intro="Get new orders where your team already works — with Confirm / Cancel / Mark-shipped built in."
+      >
+        {/* Telegram groups */}
+        <IntegrationRow
+          monogram="TG"
+          name="Telegram groups"
+          meta={
+            tgRoutes.length > 0
+              ? `${tgRoutes.length} group${tgRoutes.length === 1 ? "" : "s"} linked`
+              : "New orders, with action buttons"
+          }
+          status={telegramStatus}
+        >
+          <p className="text-muted-foreground text-sm">
             Connect your Telegram, then add{" "}
             {data?.telegram.botUsername ? `@${data.telegram.botUsername}` : "the platform bot"} to your
-            team group. New orders arrive with Confirm / Cancel / Mark-shipped buttons.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="flex flex-col gap-4">
-          <div className="flex flex-col gap-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <Button onClick={() => mintLink.mutate()} disabled={mintLink.isPending}>
-                {mintLink.isPending ? "Generating…" : "Connect my Telegram"}
-              </Button>
-              <span className="text-muted-foreground text-xs">
-                One-time link, expires in 15 minutes, single-use.
-              </span>
-            </div>
-            {link && (
-              <div className="bg-muted flex flex-col gap-2 rounded-md p-3 text-sm">
-                {link.deepLink ? (
-                  <>
-                    <p>Open this link in Telegram to link your account:</p>
-                    <a className="text-primary break-all underline" href={link.deepLink} target="_blank" rel="noreferrer">
-                      {link.deepLink}
-                    </a>
-                    <Button size="sm" variant="outline" className="w-fit" onClick={() => copy(link.deepLink!)}>
-                      Copy link
-                    </Button>
-                  </>
-                ) : (
-                  <>
-                    <p>
-                      Bot username not configured yet. Open a chat with the platform bot and send{" "}
-                      <code className="bg-background rounded px-1">/start {link.nonce}</code>
-                    </p>
-                    <Button size="sm" variant="outline" className="w-fit" onClick={() => copy(`/start ${link.nonce}`)}>
-                      Copy command
-                    </Button>
-                  </>
-                )}
-              </div>
-            )}
+            team group — it captures the group automatically.
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button onClick={() => mintLink.mutate()} disabled={mintLink.isPending}>
+              {mintLink.isPending ? "Generating…" : "Connect my Telegram"}
+            </Button>
+            <span className="text-muted-foreground text-xs">
+              One-time link · expires in 15 min · single-use.
+            </span>
           </div>
-
+          {link && (
+            <div className="bg-secondary flex flex-col gap-2 rounded-md p-3 text-sm">
+              {link.deepLink ? (
+                <>
+                  <p>Open this link in Telegram to link your account:</p>
+                  <a
+                    className="text-brand break-all underline"
+                    href={link.deepLink}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    {link.deepLink}
+                  </a>
+                  <Button size="sm" variant="outline" className="w-fit" onClick={() => copy(link.deepLink!)}>
+                    Copy link
+                  </Button>
+                </>
+              ) : (
+                <>
+                  <p>
+                    Bot username not configured yet. Open a chat with the platform bot and send{" "}
+                    <code className="bg-background rounded px-1">/start {link.nonce}</code>
+                  </p>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="w-fit"
+                    onClick={() => copy(`/start ${link.nonce}`)}
+                  >
+                    Copy command
+                  </Button>
+                </>
+              )}
+            </div>
+          )}
           <RouteList
-            title="Linked Telegram groups"
-            routes={data?.telegram.routes ?? []}
+            title="Linked groups"
+            routes={tgRoutes}
             loading={isLoading}
-            emptyHint="Add the bot to a group as a linked member — it captures the group automatically."
+            emptyHint="No groups yet — add the bot to a team group to capture it."
             renderExtra={(r) => (
               <div className="flex items-center gap-2">
                 <Input
@@ -196,7 +209,13 @@ export function IntegrationsClient() {
                 <Button
                   size="sm"
                   variant="outline"
-                  onClick={() => setTopic.mutate({ id: r.id, event: r.event, thread: threadInputs[r.id] ?? routeThread(r) ?? "" })}
+                  onClick={() =>
+                    setTopic.mutate({
+                      id: r.id,
+                      event: r.event,
+                      thread: threadInputs[r.id] ?? routeThread(r) ?? "",
+                    })
+                  }
                   disabled={setTopic.isPending}
                 >
                   Set topic
@@ -204,31 +223,24 @@ export function IntegrationsClient() {
               </div>
             )}
             onDelete={(id) => removeRoute.mutate(id)}
-            describe={(r) => `${r.event} → chat ${routeChatId(r)}${routeThread(r) ? ` · topic ${routeThread(r)}` : ""}`}
+            describe={(r) =>
+              `${r.event} → chat ${routeChatId(r)}${routeThread(r) ? ` · topic ${routeThread(r)}` : ""}`
+            }
           />
-        </CardContent>
-      </Card>
+        </IntegrationRow>
 
-      {/* ---- Google Sheets ---- */}
-      <Card>
-        <CardHeader>
-          <div className="flex items-center justify-between gap-2">
-            <CardTitle>Google Sheets sync</CardTitle>
-            <Badge variant={data?.sheets.configured ? "default" : "secondary"}>
-              {data?.sheets.configured ? "Service account live" : "Not configured"}
-            </Badge>
-          </div>
-          <CardDescription>
-            Share your spreadsheet (Editor) with our service account, then paste its link. We append a
-            row per order and update the status cell on every change.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="flex flex-col gap-4">
+        {/* Google Sheets */}
+        <IntegrationRow
+          monogram="GS"
+          name="Google Sheets"
+          meta="A row per order, status kept in sync"
+          status={sheetsStatus}
+        >
           <div className="flex flex-col gap-1">
-            <Label>Share the sheet with</Label>
+            <Label>Share the sheet (Editor) with</Label>
             {data?.sheets.serviceAccountEmail ? (
-              <div className="flex items-center gap-2">
-                <code className="bg-muted rounded px-2 py-1 text-sm break-all">
+              <div className="flex flex-wrap items-center gap-2">
+                <code className="bg-secondary rounded px-2 py-1 text-sm break-all">
                   {data.sheets.serviceAccountEmail}
                 </code>
                 <Button size="sm" variant="outline" onClick={() => copy(data.sheets.serviceAccountEmail!)}>
@@ -242,22 +254,40 @@ export function IntegrationsClient() {
             )}
           </div>
 
-          <div className="flex flex-col gap-2">
-            <Label htmlFor="ss">Spreadsheet link or id</Label>
-            <Input
-              id="ss"
-              value={spreadsheet}
-              onChange={(e) => setSpreadsheet(e.target.value)}
-              placeholder="https://docs.google.com/spreadsheets/d/…"
-            />
-            <Label htmlFor="tab">Tab name (optional)</Label>
-            <Input id="tab" value={sheetName} onChange={(e) => setSheetName(e.target.value)} placeholder="Orders" />
+          <div className="flex flex-col gap-3">
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="flex flex-col gap-1">
+                <Label htmlFor="ss">Spreadsheet link or id</Label>
+                <Input
+                  id="ss"
+                  value={spreadsheet}
+                  onChange={(e) => setSpreadsheet(e.target.value)}
+                  placeholder="https://docs.google.com/spreadsheets/d/…"
+                />
+              </div>
+              <div className="flex flex-col gap-1">
+                <Label htmlFor="tab">Tab name (optional)</Label>
+                <Input
+                  id="tab"
+                  value={sheetName}
+                  onChange={(e) => setSheetName(e.target.value)}
+                  placeholder="Orders"
+                />
+              </div>
+            </div>
             <div className="flex gap-2">
-              <Button onClick={() => connect.mutate()} disabled={connect.isPending || spreadsheet.trim() === ""}>
+              <Button
+                onClick={() => connect.mutate()}
+                disabled={connect.isPending || spreadsheet.trim() === ""}
+              >
                 {connect.isPending ? "Connecting…" : "Connect spreadsheet"}
               </Button>
-              {(data?.sheets.routes.length ?? 0) > 0 && (
-                <Button variant="destructive" onClick={() => disconnect.mutate()} disabled={disconnect.isPending}>
+              {sheetRoutes.length > 0 && (
+                <Button
+                  variant="destructive"
+                  onClick={() => disconnect.mutate()}
+                  disabled={disconnect.isPending}
+                >
                   Disconnect
                 </Button>
               )}
@@ -266,14 +296,14 @@ export function IntegrationsClient() {
 
           <RouteList
             title="Connected sheets"
-            routes={data?.sheets.routes ?? []}
+            routes={sheetRoutes}
             loading={isLoading}
             emptyHint="No spreadsheet connected yet."
             onDelete={(id) => removeRoute.mutate(id)}
             describe={(r) => `${r.event} → ${String(r.target.spreadsheet_id ?? "?")}`}
           />
-        </CardContent>
-      </Card>
+        </IntegrationRow>
+      </IntegrationSection>
     </div>
   );
 }
@@ -303,9 +333,9 @@ function RouteList({
       ) : routes.length === 0 ? (
         <p className="text-muted-foreground text-sm">{emptyHint}</p>
       ) : (
-        <ul className="flex flex-col gap-2">
+        <ul className="divide-border flex flex-col divide-y">
           {routes.map((r) => (
-            <li key={r.id} className="flex flex-wrap items-center justify-between gap-2 rounded-md border p-2">
+            <li key={r.id} className="flex flex-wrap items-center justify-between gap-2 py-2 first:pt-0">
               <span className="font-mono text-xs break-all">{describe(r)}</span>
               <div className="flex items-center gap-2">
                 {renderExtra?.(r)}

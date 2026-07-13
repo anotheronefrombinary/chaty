@@ -9,18 +9,11 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { Badge, type BadgeProps } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ApiError } from "@/lib/api";
+import { IntegrationRow, IntegrationSection, type StatusTone } from "./integration-row";
 import {
   connectCatalog,
   disconnectCatalog,
@@ -32,7 +25,6 @@ import {
 } from "./catalog-api";
 
 const QK = ["catalog"] as const;
-type BadgeVariant = NonNullable<BadgeProps["variant"]>;
 
 function errMessage(e: unknown): string {
   return e instanceof ApiError ? e.message : "Something went wrong.";
@@ -44,11 +36,12 @@ function formatWhen(iso: string | null): string {
   return Number.isNaN(d.getTime()) ? "—" : d.toLocaleString();
 }
 
-function statusBadge(c: CatalogConnection): { label: string; variant: BadgeVariant } {
-  if (c.status === "failed") return { label: "Sync failed", variant: "destructive" };
-  if (c.status === "disabled") return { label: "Disabled", variant: "outline" };
-  if (!c.lastSyncAt) return { label: "Not synced yet", variant: "secondary" };
-  return { label: "Synced", variant: "success" };
+function rowStatus(conn: CatalogConnection | undefined): { tone: StatusTone; label: string } {
+  if (!conn) return { tone: "off", label: "Not connected" };
+  if (conn.status === "failed") return { tone: "bad", label: "Sync failed" };
+  if (conn.status === "disabled") return { tone: "off", label: "Disabled" };
+  if (!conn.lastSyncAt) return { tone: "wait", label: "Not synced yet" };
+  return { tone: "live", label: "Synced" };
 }
 
 interface FieldSpec {
@@ -60,12 +53,13 @@ interface FieldSpec {
 
 const PLATFORM_META: Record<
   CatalogPlatform,
-  { title: string; blurb: string; fields: FieldSpec[] }
+  { monogram: string; title: string; meta: string; hint: string; fields: FieldSpec[] }
 > = {
   woocommerce: {
+    monogram: "Wo",
     title: "WooCommerce",
-    blurb:
-      "Generate a REST API consumer key/secret in WooCommerce → Settings → Advanced → REST API, then paste them with your store URL.",
+    meta: "REST API key + secret",
+    hint: "Generate a REST API consumer key/secret in WooCommerce → Settings → Advanced → REST API, then paste them with your store URL.",
     fields: [
       { name: "storeUrl", label: "Store URL", placeholder: "https://shop.example.com" },
       { name: "consumerKey", label: "Consumer key", placeholder: "ck_…" },
@@ -73,18 +67,20 @@ const PLATFORM_META: Record<
     ],
   },
   shopify: {
+    monogram: "Sh",
     title: "Shopify",
-    blurb:
-      "Create a custom app in your Shopify admin, grant read_products, and paste the Admin API access token with your shop domain.",
+    meta: "Custom app · read_products",
+    hint: "Create a custom app in your Shopify admin, grant read_products, and paste the Admin API access token with your shop domain.",
     fields: [
       { name: "shop", label: "Shop domain", placeholder: "my-store.myshopify.com" },
       { name: "accessToken", label: "Admin API access token", placeholder: "shpat_…", type: "password" },
     ],
   },
   cscart: {
+    monogram: "CS",
     title: "CS-Cart",
-    blurb:
-      "Enable the API for an admin user in CS-Cart, then paste the store URL, that admin's email, and their API key.",
+    meta: "Admin API key",
+    hint: "Enable the API for an admin user in CS-Cart, then paste the store URL, that admin's email, and their API key.",
     fields: [
       { name: "storeUrl", label: "Store URL", placeholder: "https://shop.example.com" },
       { name: "adminEmail", label: "Admin email", placeholder: "admin@example.com" },
@@ -129,77 +125,72 @@ export function CatalogPanel() {
     (data?.items ?? []).find((c) => c.platform === p);
 
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Product catalog</CardTitle>
-        <CardDescription>
-          Sync products straight from your store so the agent quotes live prices and stock. One
-          store per platform. Nightly syncs catch drift; use “Sync now” for an immediate refresh.
-        </CardDescription>
-      </CardHeader>
-      <CardContent className="flex flex-col gap-6">
-        {PLATFORM_ORDER.map((platform) => {
-          const meta = PLATFORM_META[platform];
-          const conn = connectionFor(platform);
-          return (
-            <section key={platform} className="flex flex-col gap-3 rounded-lg border p-4">
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="font-medium">{meta.title}</h3>
-                {conn && (
-                  <Badge variant={statusBadge(conn).variant}>{statusBadge(conn).label}</Badge>
-                )}
-              </div>
-              <p className="text-muted-foreground text-sm">{meta.blurb}</p>
-
-              {conn ? (
-                <div className="flex flex-col gap-3 rounded-md bg-muted/50 p-3 text-sm">
-                  <dl className="grid grid-cols-2 gap-x-4 gap-y-1">
-                    {Object.entries(conn.credentialHint).map(([k, v]) => (
-                      <div key={k} className="contents">
-                        <dt className="text-muted-foreground">{k}</dt>
-                        <dd className="font-mono break-all">{v || "—"}</dd>
-                      </div>
-                    ))}
-                    <dt className="text-muted-foreground">last sync</dt>
-                    <dd>{formatWhen(conn.lastSyncAt)}</dd>
-                    <dt className="text-muted-foreground">currency</dt>
-                    <dd>{conn.currency ?? "—"}</dd>
-                  </dl>
-                  {conn.status === "failed" && (
-                    <p className="text-destructive text-xs">
-                      The last sync failed — the catalog was left untouched (wipeout guard). Check the
-                      credentials and store, then Sync now.
-                    </p>
-                  )}
-                  <div className="flex flex-wrap gap-2">
-                    <Button size="sm" onClick={() => sync.mutate(conn.id)} disabled={sync.isPending}>
-                      {sync.isPending ? "Queuing…" : "Sync now"}
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="destructive"
-                      onClick={() => disconnect.mutate(conn.id)}
-                      disabled={disconnect.isPending}
-                    >
-                      Disconnect
-                    </Button>
-                  </div>
-                  <details className="text-muted-foreground text-xs">
-                    <summary className="cursor-pointer">Update credentials</summary>
-                    <div className="pt-3">
-                      <ConnectForm
-                        platform={platform}
-                        fields={meta.fields}
-                        pending={connect.isPending}
-                        submitLabel="Update"
-                        onSubmit={(values) =>
-                          connect.mutate({ platform, ...values } as ConnectCatalogInput)
-                        }
-                      />
+    <IntegrationSection
+      title="Catalog"
+      intro="Sync products from your store so the agent quotes live prices and stock. One store per platform; nightly syncs catch drift, or refresh on demand."
+    >
+      {PLATFORM_ORDER.map((platform) => {
+        const meta = PLATFORM_META[platform];
+        const conn = connectionFor(platform);
+        return (
+          <IntegrationRow
+            key={platform}
+            monogram={meta.monogram}
+            name={meta.title}
+            meta={conn?.lastSyncAt ? `Synced ${formatWhen(conn.lastSyncAt)}` : meta.meta}
+            status={rowStatus(conn)}
+          >
+            {conn ? (
+              <>
+                <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
+                  {Object.entries(conn.credentialHint).map(([k, v]) => (
+                    <div key={k} className="contents">
+                      <dt className="text-muted-foreground">{k}</dt>
+                      <dd className="font-mono break-all">{v || "—"}</dd>
                     </div>
-                  </details>
+                  ))}
+                  <dt className="text-muted-foreground">last sync</dt>
+                  <dd>{formatWhen(conn.lastSyncAt)}</dd>
+                  <dt className="text-muted-foreground">currency</dt>
+                  <dd>{conn.currency ?? "—"}</dd>
+                </dl>
+                {conn.status === "failed" && (
+                  <p className="text-destructive text-xs">
+                    The last sync failed — the catalog was left untouched (wipeout guard). Check the
+                    credentials and store, then Sync now.
+                  </p>
+                )}
+                <div className="flex flex-wrap gap-2">
+                  <Button size="sm" onClick={() => sync.mutate(conn.id)} disabled={sync.isPending}>
+                    {sync.isPending ? "Queuing…" : "Sync now"}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="destructive"
+                    onClick={() => disconnect.mutate(conn.id)}
+                    disabled={disconnect.isPending}
+                  >
+                    Disconnect
+                  </Button>
                 </div>
-              ) : (
+                <details className="text-muted-foreground text-xs">
+                  <summary className="w-fit cursor-pointer">Update credentials</summary>
+                  <div className="pt-3">
+                    <ConnectForm
+                      platform={platform}
+                      fields={meta.fields}
+                      pending={connect.isPending}
+                      submitLabel="Update"
+                      onSubmit={(values) =>
+                        connect.mutate({ platform, ...values } as ConnectCatalogInput)
+                      }
+                    />
+                  </div>
+                </details>
+              </>
+            ) : (
+              <>
+                <p className="text-muted-foreground text-sm">{meta.hint}</p>
                 <ConnectForm
                   platform={platform}
                   fields={meta.fields}
@@ -209,13 +200,13 @@ export function CatalogPanel() {
                     connect.mutate({ platform, ...values } as ConnectCatalogInput)
                   }
                 />
-              )}
-            </section>
-          );
-        })}
-        {isLoading && <p className="text-muted-foreground text-sm">Loading stores…</p>}
-      </CardContent>
-    </Card>
+              </>
+            )}
+          </IntegrationRow>
+        );
+      })}
+      {isLoading && <p className="text-muted-foreground px-1 py-3 text-sm">Loading stores…</p>}
+    </IntegrationSection>
   );
 }
 
@@ -237,7 +228,7 @@ function ConnectForm({
 
   return (
     <form
-      className="flex flex-col gap-3 border-t pt-3"
+      className="flex flex-col gap-3"
       onSubmit={(e) => {
         e.preventDefault();
         if (!complete) return;

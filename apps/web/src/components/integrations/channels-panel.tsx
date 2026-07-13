@@ -10,18 +10,17 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { Badge, type BadgeProps } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ApiError } from "@/lib/api";
+import {
+  IntegrationRow,
+  IntegrationSection,
+  RowGroupLabel,
+  StatusChip,
+  type StatusTone,
+} from "./integration-row";
 import {
   connectChannel,
   disconnectChannel,
@@ -37,19 +36,30 @@ function errMessage(e: unknown): string {
   return e instanceof ApiError ? e.message : "Something went wrong.";
 }
 
-type BadgeVariant = NonNullable<BadgeProps["variant"]>;
-
-function statusBadge(c: ChannelConnection): { label: string; variant: BadgeVariant } {
+/** Per-connection status → chip tone (the small chip inside an expanded row). */
+function connStatus(c: ChannelConnection): { tone: StatusTone; label: string } {
   switch (c.status) {
     case "active":
-      return { label: "Live", variant: "success" };
+      return { tone: "live", label: "Live" };
     case "pending_review":
-      return { label: "Pending Meta review", variant: "secondary" };
+      return { tone: "wait", label: "Pending review" };
     case "failed":
-      return { label: "Failed", variant: "destructive" };
+      return { tone: "bad", label: "Failed" };
     default:
-      return { label: "Disabled", variant: "outline" };
+      return { tone: "off", label: "Disabled" };
   }
+}
+
+/** Row-level status from a platform's connections (+ whether it's dormant). */
+function rowStatus(
+  connections: ChannelConnection[],
+  dormant: boolean,
+): { tone: StatusTone; label: string } {
+  if (connections.some((c) => c.status === "active")) return { tone: "live", label: "Live" };
+  if (connections.some((c) => c.status === "failed")) return { tone: "bad", label: "Failed" };
+  if (dormant || connections.some((c) => c.status === "pending_review"))
+    return { tone: "wait", label: "Pending review" };
+  return { tone: "off", label: "Not connected" };
 }
 
 interface FieldSpec {
@@ -59,51 +69,62 @@ interface FieldSpec {
   type?: string;
 }
 
-const PLATFORM_META: Record<
-  ChannelPlatform,
-  { title: string; blurb: string; fields: FieldSpec[]; dormant: boolean; refLabel: string }
-> = {
+interface PlatformMeta {
+  monogram: string;
+  title: string;
+  meta: string;
+  hint: string;
+  refLabel: string;
+  fields: FieldSpec[];
+  dormant: boolean;
+}
+
+const PLATFORM_META: Record<ChannelPlatform, PlatformMeta> = {
   telegram: {
+    monogram: "TG",
     title: "Telegram",
-    blurb:
-      "Create a bot with @BotFather and paste its token. We verify it, encrypt it, and point the webhook at your workspace — a 5-minute, fully-branded setup.",
+    meta: "Paste a BotFather token — live in ~5 min",
+    hint: "Create a bot with @BotFather, then paste its token. We verify, encrypt, and point the webhook at your workspace.",
+    refLabel: "bot",
     fields: [{ name: "botToken", label: "Bot token", placeholder: "123456:ABC-DEF…" }],
     dormant: false,
-    refLabel: "bot",
   },
   whatsapp: {
+    monogram: "WA",
     title: "WhatsApp Business",
-    blurb:
-      "Connect your own number via Meta's WhatsApp Business Cloud API (access token + phone number id). Stored encrypted; goes live once Meta App Review clears.",
+    meta: "Cloud API — your own number",
+    hint: "Stored encrypted now; goes live once Meta App Review clears. Access token + phone number id.",
+    refLabel: "number",
     fields: [
       { name: "accessToken", label: "Access token", placeholder: "EAA…", type: "password" },
       { name: "phoneNumberId", label: "Phone number id", placeholder: "1234567890" },
     ],
     dormant: true,
-    refLabel: "number",
   },
   messenger: {
+    monogram: "MS",
     title: "Facebook Messenger",
-    blurb:
-      "One Meta app powers Messenger and Instagram DMs. Full page-selection OAuth arrives with Meta App Review; until then paste a Page id + Page access token.",
+    meta: "Page id + Page access token",
+    hint: "Same Meta app as Instagram. Paste a Page id and Page access token; live after review.",
+    refLabel: "page",
     fields: [
       { name: "pageId", label: "Page id", placeholder: "1029384756" },
       { name: "pageAccessToken", label: "Page access token", placeholder: "EAA…", type: "password" },
     ],
     dormant: true,
-    refLabel: "page",
   },
   instagram: {
+    monogram: "IG",
     title: "Instagram DM",
-    blurb:
-      "Instagram Professional DMs through the same Meta app. Paste the Page access token plus the connected Instagram account id. Live after Meta App Review.",
+    meta: "Professional DMs via the Meta app",
+    hint: "Instagram account id + linked Page access token; live after review.",
+    refLabel: "account",
     fields: [
       { name: "igId", label: "Instagram account id", placeholder: "17841400000000000" },
       { name: "pageId", label: "Linked Page id", placeholder: "1029384756" },
       { name: "pageAccessToken", label: "Page access token", placeholder: "EAA…", type: "password" },
     ],
     dormant: true,
-    refLabel: "account",
   },
 };
 
@@ -134,70 +155,67 @@ export function ChannelsPanel() {
   const byPlatform = (p: ChannelPlatform): ChannelConnection[] =>
     (data?.items ?? []).filter((c) => c.platform === p && c.status !== "disabled");
 
+  const renderRow = (platform: ChannelPlatform) => {
+    const meta = PLATFORM_META[platform];
+    const connections = byPlatform(platform);
+    return (
+      <IntegrationRow
+        key={platform}
+        monogram={meta.monogram}
+        name={meta.title}
+        meta={meta.meta}
+        status={rowStatus(connections, meta.dormant)}
+        quiet={meta.dormant}
+      >
+        <p className="text-muted-foreground text-sm">{meta.hint}</p>
+
+        {connections.length > 0 && (
+          <ul className="flex flex-col gap-2">
+            {connections.map((c) => {
+              const st = connStatus(c);
+              return (
+                <li key={c.id} className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-muted-foreground font-mono text-xs break-all">
+                    {meta.refLabel}: {c.externalRef ?? "—"}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <StatusChip tone={st.tone} label={st.label} />
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => disconnect.mutate(c.id)}
+                      disabled={disconnect.isPending}
+                    >
+                      Disconnect
+                    </Button>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+
+        <ConnectForm
+          platform={platform}
+          fields={meta.fields}
+          pending={connect.isPending}
+          submitLabel={meta.dormant ? "Save for review" : "Connect"}
+          onSubmit={(values) => connect.mutate({ platform, ...values } as ConnectChannelInput)}
+        />
+      </IntegrationRow>
+    );
+  };
+
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Customer channels</CardTitle>
-        <CardDescription>
-          Let customers reach your AI agent where they already are. Every channel runs on the same
-          agent as the website widget. Credentials are encrypted at rest and never shown again.
-        </CardDescription>
-      </CardHeader>
-      <CardContent className="flex flex-col gap-6">
-        {PLATFORM_ORDER.map((platform) => {
-          const meta = PLATFORM_META[platform];
-          const connections = byPlatform(platform);
-          return (
-            <section key={platform} className="flex flex-col gap-3 rounded-lg border p-4">
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="font-medium">{meta.title}</h3>
-                {meta.dormant && <Badge variant="secondary">Pending Meta review</Badge>}
-              </div>
-              <p className="text-muted-foreground text-sm">{meta.blurb}</p>
-
-              {connections.length > 0 && (
-                <ul className="flex flex-col gap-2">
-                  {connections.map((c) => {
-                    const badge = statusBadge(c);
-                    return (
-                      <li
-                        key={c.id}
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-muted/50 p-2"
-                      >
-                        <span className="font-mono text-xs break-all">
-                          {meta.refLabel}: {c.externalRef ?? "—"}
-                        </span>
-                        <div className="flex items-center gap-2">
-                          <Badge variant={badge.variant}>{badge.label}</Badge>
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            onClick={() => disconnect.mutate(c.id)}
-                            disabled={disconnect.isPending}
-                          >
-                            Disconnect
-                          </Button>
-                        </div>
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
-
-              <ConnectForm
-                platform={platform}
-                fields={meta.fields}
-                pending={connect.isPending}
-                onSubmit={(values) =>
-                  connect.mutate({ platform, ...values } as ConnectChannelInput)
-                }
-              />
-            </section>
-          );
-        })}
-        {isLoading && <p className="text-muted-foreground text-sm">Loading channels…</p>}
-      </CardContent>
-    </Card>
+    <IntegrationSection
+      title="Channels"
+      intro="Your agent answers on every channel with the same grounded brain as the website widget. Credentials are encrypted at rest and never shown again."
+    >
+      {renderRow("telegram")}
+      <RowGroupLabel>Meta channels — one app, available after Meta review</RowGroupLabel>
+      {PLATFORM_ORDER.filter((p) => PLATFORM_META[p].dormant).map(renderRow)}
+      {isLoading && <p className="text-muted-foreground px-1 py-3 text-sm">Loading channels…</p>}
+    </IntegrationSection>
   );
 }
 
@@ -205,11 +223,13 @@ function ConnectForm({
   platform,
   fields,
   pending,
+  submitLabel,
   onSubmit,
 }: {
   platform: ChannelPlatform;
   fields: FieldSpec[];
   pending: boolean;
+  submitLabel: string;
   onSubmit: (values: Record<string, string>) => void;
 }) {
   const [values, setValues] = useState<Record<string, string>>({});
@@ -217,7 +237,7 @@ function ConnectForm({
 
   return (
     <form
-      className="flex flex-col gap-3 border-t pt-3"
+      className="flex flex-col gap-3"
       onSubmit={(e) => {
         e.preventDefault();
         if (!complete) return;
@@ -241,7 +261,7 @@ function ConnectForm({
         ))}
       </div>
       <Button type="submit" className="w-fit" disabled={pending || !complete}>
-        {pending ? "Connecting…" : "Connect"}
+        {pending ? "Connecting…" : submitLabel}
       </Button>
     </form>
   );
