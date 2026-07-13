@@ -837,6 +837,23 @@ Phase 2 before channels on purpose: orders landing live in a company's Telegram 
 
 Fine-tuning and self-hosted GPU models (cost optimizations for much later, per earlier analysis), voice calls, a full ticketing/SLA system, marketplace/app-store integrations beyond the three carts, and multi-workspace team roles beyond owner/member. The agent already answering in each customer's language removes the need for a multi-language admin UI at launch.
 
+> **v1.2 amendment (2026-07-13) — multi-workspace.** One account may hold
+> memberships in up to 10 tenants (`MAX_WORKSPACES_PER_USER`). The active
+> workspace is the `chaty_active_ws` HttpOnly cookie, honored ONLY after
+> `resolveMembershipForUser` re-verifies it against the session user's own
+> memberships under the target tenant's RLS context (forged/stale → silent
+> fallback to the first-created membership; foreign reads as nonexistent).
+> `POST /api/admin/bootstrap` remains first-workspace-only; additional
+> workspaces via `POST /api/admin/workspaces` (same §10 anti-abuse gate).
+> Each workspace keeps fully separate data, credits, plan, and billing —
+> there is no cross-workspace billing aggregation in v1.2. The pre-v1.2
+> unique index on tenant_members(user_id) is replaced by a per-user advisory
+> lock + in-transaction membership count (asserted READ COMMITTED) as the
+> provisioning race backstop. Stale-tab belt: requests may echo the tab's
+> believed-active workspace via `X-Chaty-Workspace`; a mismatch with the
+> resolved tenant is a 409 `workspace_changed`, and switches broadcast a
+> cross-tab reload.
+
 ---
 
 ## 13. Hardening checklist (not features — requirements)
