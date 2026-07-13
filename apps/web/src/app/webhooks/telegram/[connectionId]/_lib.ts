@@ -28,8 +28,16 @@
  * answers 200 so Telegram does not hammer a permanent condition.
  */
 import {
+  captureGroup,
   channelAdapterRegistry,
+  connectionBotToken,
+  customerTopicLabel,
+  defaultTelegramBotClientFactory,
+  detectBotAddedToGroup,
   dispatchInbound,
+  handleOperatorReply,
+  isPrivateCustomerUpdate,
+  mirrorInboundToTopic,
   resolveChannelConnection,
   drizzleOperators,
   registerTelegramChannelAdapter,
@@ -39,6 +47,7 @@ import {
   type ChannelDispatchResult,
   type ChannelResolution,
   type DispatchInboundInput,
+  type TelegramBotClientFactory,
 } from "@chaty/core";
 import { getAppDb, webhookEvents } from "@chaty/db";
 import { makeChannelAgentRunner } from "./runner";
@@ -59,6 +68,14 @@ export interface CustomerTelegramWebhookDeps {
   dedupe?: (eventId: string, payload: unknown) => Promise<boolean>;
   /** Release a claimed event id so a retry re-processes after a transient error. */
   releaseDedupe?: (eventId: string) => Promise<void>;
+  /** Build a per-connection Bot API client from the decrypted token (bridge B/C). */
+  botClientFactory?: TelegramBotClientFactory;
+  /** Reverse (group, topic) → conversation lookup for the operator-reply branch (bridge B). */
+  resolveConversationByTopic?: (
+    tenantId: string,
+    groupChatId: string,
+    topicId: number,
+  ) => Promise<string | null>;
   env?: Record<string, string | undefined>;
 }
 
@@ -156,6 +173,54 @@ export async function handleCustomerTelegramWebhook(
     if (!isNew) return { status: 200, body: { ok: true, duplicate: true } };
   }
 
+  // (A) GROUP CAPTURE (§11.1 bridge): the bot was added to a group/supergroup →
+  // capture it as a capacity-pool candidate for THIS connection's tenant. Best-
+  // effort: a capture failure still answers 200 so Telegram doesn't re-hammer.
+  const groupAdd = detectBotAddedToGroup(update);
+  if (groupAdd) {
+    await captureGroup(tenant.id, groupAdd.chatId, groupAdd.title).catch((err: unknown) => {
+      log("group_capture_failed", { connectionId, tenantId: tenant.id, ...errorFields(err) });
+    });
+    return { status: 200, body: { ok: true, captured: true } };
+  }
+
+  // A per-connection Bot API client from the DECRYPTED token (for the bridge's
+  // topic sends). Null when the connection carries no token — B/C then no-op.
+  const botToken = connectionBotToken(connection);
+  const botClient = botToken ? (deps.botClientFactory ?? defaultTelegramBotClientFactory)(botToken) : null;
+
+  // (B) OPERATOR REPLY (§11.1 bridge): a human replying inside a conversation's
+  // forum topic → relay to the customer + pause the AI, or "/resume". When the
+  // topic isn't bound to a conversation this returns handled:false and we fall
+  // through to normal handling (an unrelated group message). Best-effort.
+  try {
+    const opDeps = deps.resolveConversationByTopic
+      ? { resolveConversationByTopic: deps.resolveConversationByTopic }
+      : {};
+    const op = await handleOperatorReply(
+      update,
+      { tenantId: tenant.id, connection, adapter, botClient },
+      opDeps,
+    );
+    if (op.handled) {
+      return { status: 200, body: { ok: true, operator: op.action, conversationId: op.conversationId } };
+    }
+  } catch (err) {
+    log("operator_reply_failed", { connectionId, tenantId: tenant.id, ...errorFields(err) });
+  }
+
+  // Only PRIVATE-chat messages are customer conversations. The bot is a
+  // topic-admin of its pool supergroups, so it also receives group chatter (the
+  // General / Orders topic, unbound topics, and replies not tied to a bound
+  // conversation). A message in a non-private chat must NOT reach the agent —
+  // that would open a bogus conversation keyed to an operator, burn a credit,
+  // and DM that operator. (Updates with no `message` — edited_message, etc. —
+  // fall through to parseInbound's no_message path, unchanged.)
+  const rawMsg = (update as { message?: { chat?: { type?: string } } }).message;
+  if (rawMsg && rawMsg.chat?.type !== "private") {
+    return { status: 200, body: { ok: true, ignored: "non_private_chat" } };
+  }
+
   // (3) normalize → dispatch → send.
   const inbounds = adapter.parseInbound(update);
   if (inbounds.length === 0) return { status: 200, body: { ok: true, ignored: "no_message" } };
@@ -196,6 +261,26 @@ export async function handleCustomerTelegramWebhook(
       results.push({ status: result.status, sent: sent.ok });
     } else {
       results.push({ status: result.status, reason: result.reason });
+    }
+
+    // (C) MIRROR (§11.1 bridge): echo a private-chat turn into the conversation's
+    // forum topic so the team watches it live. Best-effort + gated on an eligible
+    // pool group (mirrorInboundToTopic → false when none), so a tenant WITHOUT
+    // pool groups behaves EXACTLY as before. Never affects the customer reply.
+    if (botClient && isPrivateCustomerUpdate(update)) {
+      try {
+        await mirrorInboundToTopic(
+          { tenantId: tenant.id, botClient },
+          result.conversationId,
+          {
+            label: customerTopicLabel(inbound.displayName, result.conversationId),
+            customerText: inbound.text,
+            ...(result.status === "replied" ? { agentText: result.text } : {}),
+          },
+        );
+      } catch (err) {
+        log("topic_mirror_failed", { connectionId, tenantId: tenant.id, ...errorFields(err) });
+      }
     }
   }
   return { status: 200, body: { ok: true, results } };

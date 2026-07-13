@@ -155,7 +155,10 @@ export async function connectTelegramChannel(
   const set = await client.setWebhook({
     url: webhookUrl,
     secretToken,
-    allowedUpdates: ["message"],
+    // "message" carries private customer DMs AND operator replies in group
+    // topics (§11.1 bridge B); "my_chat_member" is needed so the bot learns a
+    // group's chat id the moment it is added (bridge A / group capture).
+    allowedUpdates: ["message", "my_chat_member"],
     dropPendingUpdates: true,
   });
   if (!set.ok) {

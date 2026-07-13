@@ -19,6 +19,7 @@ import {
   closePools,
   getAppDb,
   orders,
+  telegramGroups,
   tenants,
   webhookEvents,
   withTenant,
@@ -445,5 +446,144 @@ describe("handleCustomerTelegramWebhook", () => {
     // Replay the SAME token → single-use consume rejects it (no duplicate order).
     const replay = await confirmOrder(tenantId, convoId!, mintedToken!);
     expect(replay).toEqual({ ok: false, reason: "already_used" });
+  });
+
+  it("captures a group the bot was added to (my_chat_member) for the connection's tenant", async () => {
+    const tenantId = await makeTenant(5);
+    const connectionId = await encryptedConnection(tenantId);
+    const { adapter, sends } = spyAdapter();
+    const runner = fakeRunner();
+    const updateId = ++seq;
+    track(connectionId, updateId);
+    const groupChatId = `-100${Math.floor(Math.random() * 1_000_000)}`;
+
+    const res = await handleCustomerTelegramWebhook(
+      connectionId,
+      JSON.stringify({
+        update_id: updateId,
+        my_chat_member: {
+          chat: { id: Number(groupChatId), type: "supergroup", title: "Acme Support" },
+          from: { id: 12345, is_bot: false },
+          old_chat_member: { status: "left" },
+          new_chat_member: { status: "administrator" },
+        },
+      }),
+      SECRET,
+      { adapter, runAgent: runner },
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ ok: true, captured: true });
+    expect(runner.calls).toBe(0); // the agent never runs for a membership update
+    expect(sends).toHaveLength(0);
+
+    // a telegram_groups row now exists for THIS tenant + chat.
+    const group = await withTenant(tenantId, async (tx) =>
+      tx.query.telegramGroups.findFirst({
+        columns: { title: true },
+        where: (g, { and, eq }) => and(eq(g.tenantId, tenantId), eq(g.chatId, groupChatId)),
+      }),
+    );
+    expect(group?.title).toBe("Acme Support");
+  });
+
+  it("operator reply in a group topic → relayed to the customer + AI paused, agent not run", async () => {
+    const tenantId = await makeTenant(5);
+    const connectionId = await encryptedConnection(tenantId);
+    const { adapter, sends } = spyAdapter();
+    const runner = fakeRunner();
+
+    // (1) a private customer DM first, so the conversation + end_user exist.
+    const first = ++seq;
+    track(connectionId, first);
+    await handleCustomerTelegramWebhook(
+      connectionId,
+      JSON.stringify(textUpdate(first, 777, "hi")),
+      SECRET,
+      { adapter, runAgent: runner },
+    );
+    expect(runner.calls).toBe(1);
+    const convo = await withTenant(tenantId, async (tx) =>
+      tx.query.conversations.findFirst({
+        columns: { id: true },
+        where: (c, { eq }) => eq(c.tenantId, tenantId),
+      }),
+    );
+    const conversationId = convo!.id;
+
+    // (2) an operator posts in the conversation's topic. A FAKE resolver maps the
+    // (group, topic) back to the conversation (no real group/topic seeding).
+    const opUpdate = ++seq;
+    track(connectionId, opUpdate);
+    const res = await handleCustomerTelegramWebhook(
+      connectionId,
+      JSON.stringify({
+        update_id: opUpdate,
+        message: {
+          message_id: opUpdate * 10,
+          from: { id: 55, is_bot: false, first_name: "Agent" },
+          chat: { id: -100777, type: "supergroup", title: "Support" },
+          message_thread_id: 4242,
+          text: "We can ship today.",
+        },
+      }),
+      SECRET,
+      {
+        adapter,
+        runAgent: runner,
+        resolveConversationByTopic: async () => conversationId,
+      },
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ ok: true, operator: "relayed", conversationId });
+    // agent did NOT run again for the operator update.
+    expect(runner.calls).toBe(1);
+    // the operator's text was relayed to the CUSTOMER (chat id 777).
+    expect(sends).toContainEqual({ token: BOT_TOKEN, chatId: "777", text: "We can ship today." });
+    // the AI is now paused (human takeover).
+    const status = await withTenant(tenantId, async (tx) => {
+      const c = await tx.query.conversations.findFirst({
+        columns: { status: true },
+        where: (x, { eq }) => eq(x.id, conversationId),
+      });
+      return c?.status;
+    });
+    expect(status).toBe("human");
+  });
+
+  it("a supergroup message whose topic maps to nothing is ignored — never runs the agent", async () => {
+    const tenantId = await makeTenant(5);
+    const connectionId = await encryptedConnection(tenantId);
+    const { adapter, sends } = spyAdapter();
+    const runner = fakeRunner("Sure!");
+    const updateId = ++seq;
+    track(connectionId, updateId);
+
+    // No fake resolver → resolveConversationByTopic finds nothing → not an
+    // operator reply. But it's a NON-PRIVATE (supergroup) message: the bot is a
+    // topic-admin and sees all group chatter, so this must NOT reach the agent —
+    // dispatching it would open a bogus conversation keyed to the sender and burn
+    // a credit. It is dropped as non_private_chat.
+    const res = await handleCustomerTelegramWebhook(
+      connectionId,
+      JSON.stringify({
+        update_id: updateId,
+        message: {
+          message_id: updateId * 10,
+          from: { id: 4321, is_bot: false, first_name: "Someone" },
+          chat: { id: -100555, type: "supergroup", title: "Chatter" },
+          message_thread_id: 9,
+          text: "random group chatter",
+        },
+      }),
+      SECRET,
+      { adapter, runAgent: runner },
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ ok: true, ignored: "non_private_chat" });
+    expect(runner.calls).toBe(0); // the agent never runs for group chatter
+    expect(sends).toHaveLength(0); // and no stray DM to the sender
   });
 });
