@@ -13,7 +13,7 @@
  * the one UPDATE is expressed as a PK-targeted upsert, which needs no
  * operator imports either.
  */
-import { tenantMembers, tenants, withTenant, withUser } from "@chaty/db";
+import { claimProvisioning, tenantMembers, tenants, withTenant, withUser } from "@chaty/db";
 import { z } from "zod";
 
 export type Tenant = typeof tenants.$inferSelect;
@@ -146,8 +146,30 @@ const PROVISION_ATTEMPTS = 5;
  * null leaves the column null and the agent fails closed until a key lands.
  * Omitting it (the default) preserves the pre-provisioning behavior exactly.
  */
+/** v1.2: hard cap on workspaces one account can create (anti-abuse; SPEC §10). */
+export const MAX_WORKSPACES_PER_USER = 10;
+
+/** Thrown by createTenantForUser when options.maxWorkspaces is reached. */
+export class WorkspaceLimitError extends Error {
+  constructor(readonly limit: number) {
+    super(`workspace limit reached (${limit})`);
+    this.name = "WorkspaceLimitError";
+  }
+}
+
 export interface CreateTenantOptions {
   provisionKey?: (tenantId: string) => Promise<string | null>;
+  /**
+   * v1.2: enforce "at most N workspaces for this user", race-proof, INSIDE the
+   * provisioning transaction: claimProvisioning takes a per-user advisory
+   * xact-lock (concurrent provisions serialize; the loser sees the winner's
+   * committed membership — valid because claimProvisioning asserts READ
+   * COMMITTED, where each post-lock statement takes a fresh snapshot) and
+   * sets app.user_id so the self-select policy makes
+   * the user's own membership rows countable. Throws WorkspaceLimitError at
+   * the cap. Omit = no cap (trusted internal callers only — e.g. seeds).
+   */
+  maxWorkspaces?: number;
 }
 
 /**
@@ -224,6 +246,16 @@ export async function createTenantForUser(
     const publicKey = `pk_live_${randomHex(24)}`;
     try {
       const tenant = await withTenant(id, async (tx) => {
+        if (options.maxWorkspaces !== undefined) {
+          await claimProvisioning(tx, uid);
+          const mine = await tx.query.tenantMembers.findMany({
+            columns: { tenantId: true },
+            where: (members, { eq }) => eq(members.userId, uid),
+          });
+          if (mine.length >= options.maxWorkspaces) {
+            throw new WorkspaceLimitError(options.maxWorkspaces);
+          }
+        }
         const [created] = await tx
           .insert(tenants)
           .values({
@@ -265,7 +297,40 @@ export interface TenantMembership {
 }
 
 /**
- * Resolve which tenant a session user belongs to.
+ * Authoritative membership check for ONE (user, tenant) pair, under the
+ * tenant's own RLS context. Returns null for a foreign, unknown, or malformed
+ * tenantId — indistinguishable by design (SPEC §13/§14). This is the ONLY
+ * function that may turn a client-influenced tenant id (the active-workspace
+ * cookie) into a TenantContext — never trust the id without this check.
+ */
+export async function resolveMembershipForUser(
+  userId: string,
+  tenantId: string,
+): Promise<TenantMembership | null> {
+  const uid = userIdSchema.parse(userId);
+  const parsedTenant = z.uuid().safeParse(tenantId);
+  if (!parsedTenant.success) return null;
+  const tid = parsedTenant.data;
+  return withTenant(tid, async (tx) => {
+    const member = await tx.query.tenantMembers.findFirst({
+      columns: { role: true },
+      where: (members, { and, eq }) =>
+        and(eq(members.tenantId, tid), eq(members.userId, uid)),
+    });
+    if (!member) return null;
+    const tenant = await tx.query.tenants.findFirst({
+      where: (t, { eq }) => eq(t.id, tid),
+    });
+    if (!tenant) return null;
+    return { tenant, role: member.role };
+  });
+}
+
+/**
+ * All verified memberships for a session user, ordered by tenant.createdAt
+ * ascending with tenant id as the tie-break — a TOTAL order, so the default
+ * workspace (first element) is stable even for same-millisecond creations
+ * (timestamptz microseconds truncate to ms in JS Dates).
  *
  * This lookup is the one place in the request path that is inherently
  * PRE-tenant: we cannot set app.tenant_id before we know the tenant. It runs
@@ -279,14 +344,14 @@ export interface TenantMembership {
  *     any client-supplied value. Nothing from this read is returned to
  *     callers.
  *  2. VERIFICATION (authoritative): each candidate is re-checked INSIDE
- *     withTenant(candidateId) under the tenant GUC; only the RLS-visible
- *     membership row (joined to its tenants row) is returned.
+ *     withTenant(candidateId) under the tenant GUC via
+ *     resolveMembershipForUser; only RLS-visible membership rows (joined to
+ *     their tenants rows) are returned.
  */
-export async function resolveTenantForUser(
+export async function resolveTenantsForUser(
   userId: string,
-): Promise<TenantMembership | null> {
+): Promise<TenantMembership[]> {
   const uid = userIdSchema.parse(userId);
-
   const candidates = await withUser(uid, (tx) =>
     tx.query.tenantMembers.findMany({
       columns: { tenantId: true },
@@ -294,31 +359,31 @@ export async function resolveTenantForUser(
       orderBy: (members, { asc }) => [asc(members.tenantId)],
     }),
   );
-
+  const memberships: TenantMembership[] = [];
   for (const candidate of candidates) {
-    const membership = await withTenant(candidate.tenantId, async (tx) => {
-      const member = await tx.query.tenantMembers.findFirst({
-        columns: { role: true },
-        where: (members, { and, eq }) =>
-          and(
-            eq(members.tenantId, candidate.tenantId),
-            eq(members.userId, uid),
-          ),
-      });
-      if (!member) return null;
-      const tenant = await tx.query.tenants.findFirst({
-        where: (t, { eq }) => eq(t.id, candidate.tenantId),
-      });
-      if (!tenant) return null;
-      return { tenant, role: member.role };
-    });
-    if (membership) {
-      // v1: one tenant per user — first verified membership (deterministic
-      // tenant_id order) wins.
-      return membership;
-    }
+    const membership = await resolveMembershipForUser(uid, candidate.tenantId);
+    if (membership) memberships.push(membership);
   }
-  return null;
+  memberships.sort(
+    (a, b) =>
+      a.tenant.createdAt.getTime() - b.tenant.createdAt.getTime() ||
+      a.tenant.id.localeCompare(b.tenant.id),
+  );
+  return memberships;
+}
+
+/**
+ * Resolve a session user's DEFAULT workspace: the first element of
+ * resolveTenantsForUser's total order (createdAt ascending, tenant id
+ * tie-break) — deterministic even for same-ms creations. v1.2 multi-workspace:
+ * callers that honor an active-workspace selection use
+ * resolveMembershipForUser instead; this is the fail-closed fallback.
+ */
+export async function resolveTenantForUser(
+  userId: string,
+): Promise<TenantMembership | null> {
+  const memberships = await resolveTenantsForUser(userId);
+  return memberships[0] ?? null;
 }
 
 /**
