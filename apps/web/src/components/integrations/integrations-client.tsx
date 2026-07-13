@@ -18,9 +18,6 @@ import {
   deleteRoute,
   disconnectSheets,
   getIntegrations,
-  mintTelegramLink,
-  upsertRoute,
-  type MintLinkResult,
   type NotificationRoute,
 } from "./api";
 import { CatalogPanel } from "./catalog-panel";
@@ -33,47 +30,18 @@ function errMessage(e: unknown): string {
   return e instanceof ApiError ? e.message : "Something went wrong.";
 }
 
-function routeChatId(r: NotificationRoute): string {
-  const c = r.target.chat_id;
-  return c === undefined || c === null ? "—" : String(c);
-}
-function routeThread(r: NotificationRoute): string | null {
-  const t = r.target.message_thread_id;
-  return typeof t === "number" ? String(t) : null;
-}
-
 export function IntegrationsClient() {
   const qc = useQueryClient();
   const { data, isLoading } = useQuery({ queryKey: QK, queryFn: getIntegrations });
-  const [link, setLink] = useState<MintLinkResult | null>(null);
   const [spreadsheet, setSpreadsheet] = useState("");
   const [sheetName, setSheetName] = useState("");
-  const [threadInputs, setThreadInputs] = useState<Record<string, string>>({});
 
   const invalidate = () => qc.invalidateQueries({ queryKey: QK });
 
-  const mintLink = useMutation({
-    mutationFn: mintTelegramLink,
-    onSuccess: (r) => setLink(r),
-    onError: (e) => toast.error(errMessage(e)),
-  });
   const removeRoute = useMutation({
     mutationFn: deleteRoute,
     onSuccess: () => {
       toast.success("Route removed.");
-      void invalidate();
-    },
-    onError: (e) => toast.error(errMessage(e)),
-  });
-  const setTopic = useMutation({
-    mutationFn: (v: { id: string; event: string; thread: string }) =>
-      upsertRoute({
-        event: v.event as never,
-        channel: "telegram",
-        target: { message_thread_id: Number(v.thread) },
-      }),
-    onSuccess: () => {
-      toast.success("Topic saved.");
       void invalidate();
     },
     onError: (e) => toast.error(errMessage(e)),
@@ -105,12 +73,8 @@ export function IntegrationsClient() {
     );
   };
 
-  const tgRoutes = data?.telegram.routes ?? [];
   const sheetRoutes = data?.sheets.routes ?? [];
 
-  const telegramStatus: { tone: StatusTone; label: string } = data?.telegram.configured
-    ? { tone: "live", label: tgRoutes.length > 0 ? "Live" : "Bot live" }
-    : { tone: "off", label: "Not configured" };
   // Live = a sheet is linked; else distinguish "you haven't connected one" from
   // "this deployment has no Google service account, so it's unavailable here".
   const sheetsStatus: { tone: StatusTone; label: string } =
@@ -143,100 +107,20 @@ export function IntegrationsClient() {
         title="Order alerts"
         intro="Get new orders where your team already works — with Confirm / Cancel / Mark-shipped built in."
       >
-        {/* Telegram groups */}
+        {/* Telegram — order alerts now post to the group-inbox Orders topic (SPEC §11 group-inbox) */}
         <IntegrationRow
           monogram="TG"
-          name="Telegram groups"
-          meta={
-            tgRoutes.length > 0
-              ? `${tgRoutes.length} group${tgRoutes.length === 1 ? "" : "s"} linked`
-              : "New orders, with action buttons"
-          }
-          status={telegramStatus}
+          name="Telegram"
+          meta="Orders post to your Telegram inbox"
+          status={{ tone: "off", label: "Via inbox" }}
         >
           <p className="text-muted-foreground text-sm">
-            Connect your Telegram, then add{" "}
-            {data?.telegram.botUsername ? `@${data.telegram.botUsername}` : "the platform bot"} to your
-            team group — it captures the group automatically.
+            New orders post automatically to the pinned{" "}
+            <span className="text-foreground font-medium">Orders</span> topic in your Telegram inbox,
+            with the order details and a link. Set up the groups under{" "}
+            <span className="text-foreground font-medium">Telegram inbox</span> above — no separate
+            connection needed here.
           </p>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button onClick={() => mintLink.mutate()} disabled={mintLink.isPending}>
-              {mintLink.isPending ? "Generating…" : "Connect my Telegram"}
-            </Button>
-            <span className="text-muted-foreground text-xs">
-              One-time link · expires in 15 min · single-use.
-            </span>
-          </div>
-          {link && (
-            <div className="bg-secondary flex flex-col gap-2 rounded-md p-3 text-sm">
-              {link.deepLink ? (
-                <>
-                  <p>Open this link in Telegram to link your account:</p>
-                  <a
-                    className="text-brand break-all underline"
-                    href={link.deepLink}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    {link.deepLink}
-                  </a>
-                  <Button size="sm" variant="outline" className="w-fit" onClick={() => copy(link.deepLink!)}>
-                    Copy link
-                  </Button>
-                </>
-              ) : (
-                <>
-                  <p>
-                    Bot username not configured yet. Open a chat with the platform bot and send{" "}
-                    <code className="bg-background rounded px-1">/start {link.nonce}</code>
-                  </p>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="w-fit"
-                    onClick={() => copy(`/start ${link.nonce}`)}
-                  >
-                    Copy command
-                  </Button>
-                </>
-              )}
-            </div>
-          )}
-          <RouteList
-            title="Linked groups"
-            routes={tgRoutes}
-            loading={isLoading}
-            emptyHint="No groups yet — add the bot to a team group to capture it."
-            renderExtra={(r) => (
-              <div className="flex items-center gap-2">
-                <Input
-                  className="h-8 w-28"
-                  placeholder="topic id"
-                  defaultValue={routeThread(r) ?? ""}
-                  onChange={(e) => setThreadInputs((s) => ({ ...s, [r.id]: e.target.value }))}
-                  aria-label="Forum topic id"
-                />
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() =>
-                    setTopic.mutate({
-                      id: r.id,
-                      event: r.event,
-                      thread: threadInputs[r.id] ?? routeThread(r) ?? "",
-                    })
-                  }
-                  disabled={setTopic.isPending}
-                >
-                  Set topic
-                </Button>
-              </div>
-            )}
-            onDelete={(id) => removeRoute.mutate(id)}
-            describe={(r) =>
-              `${r.event} → chat ${routeChatId(r)}${routeThread(r) ? ` · topic ${routeThread(r)}` : ""}`
-            }
-          />
         </IntegrationRow>
 
         {/* Google Sheets */}
