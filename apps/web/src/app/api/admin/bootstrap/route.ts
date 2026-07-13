@@ -12,9 +12,9 @@
  * retryable endpoint keeps signup and provisioning independently recoverable.
  *
  * Idempotency: a user with an existing membership gets 409 + their tenant.
- * (Known gap, flagged in the build report: two perfectly concurrent first
- * calls could double-provision — a unique index on tenant_members(user_id)
- * in packages/db is the proper v1 "one tenant per user" backstop.)
+ * Race-proof: createTenantForUser({ maxWorkspaces: 1 }) serializes concurrent
+ * first-bootstraps on a per-user advisory lock — the loser gets 409 with the
+ * winner's tenant.
  *
  * §10 wk6 anti-abuse: public signup + a credit-free playground on the internal
  * LiteLLM key is an unbounded platform-cost vector, so provisioning is gated by
@@ -28,6 +28,7 @@ import {
   currencySchema,
   resolveTenantForUser,
   toTenantProfile,
+  WorkspaceLimitError,
 } from "@chaty/core/tenants";
 // §5.4: LiteLLM virtual-key provisioning port, injected at the composition root.
 // ensureTenantKey is idempotent and NEVER throws — under MODEL_PROVIDER=mock (the
@@ -102,14 +103,38 @@ export async function POST(request: Request): Promise<NextResponse> {
       );
     }
 
-    const tenant = await createTenantForUser(
-      user.id,
-      {
-        name: parsed.data.businessName,
-        currency: parsed.data.currency,
-      },
-      { provisionKey: (tenantId) => ensureTenantKey(tenantId) },
-    );
+    let tenant;
+    try {
+      tenant = await createTenantForUser(
+        user.id,
+        {
+          name: parsed.data.businessName,
+          currency: parsed.data.currency,
+        },
+        {
+          provisionKey: (tenantId) => ensureTenantKey(tenantId),
+          // Bootstrap provisions the FIRST workspace only (additional
+          // workspaces go through POST /api/admin/workspaces). maxWorkspaces:1
+          // is also the race-proof replacement for the pre-v1.2 unique index:
+          // two racing first-bootstraps serialize on the per-user advisory
+          // lock and the loser lands in the catch below.
+          maxWorkspaces: 1,
+        },
+      );
+    } catch (error) {
+      if (error instanceof WorkspaceLimitError) {
+        const raced = await resolveTenantForUser(user.id);
+        return NextResponse.json(
+          {
+            error: "already_provisioned",
+            message: "This account already has a workspace.",
+            ...(raced ? { tenant: toTenantProfile(raced.tenant) } : {}),
+          },
+          { status: 409 },
+        );
+      }
+      throw error;
+    }
     return NextResponse.json(
       { tenant: toTenantProfile(tenant), role: "owner" },
       { status: 201 },
