@@ -17,6 +17,7 @@ import { TelegramChannelAdapter, type TelegramChannelAdapterOptions } from "./ad
 export * from "./client";
 export * from "./adapter";
 export * from "./connect";
+export * from "./inbox";
 
 /**
  * Register a TelegramChannelAdapter on a registry (defaults to the process-wide

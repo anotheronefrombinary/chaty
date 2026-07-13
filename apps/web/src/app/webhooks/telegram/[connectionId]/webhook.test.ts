@@ -108,6 +108,18 @@ function spyAdapter() {
       sends.push({ token, chatId, text });
       return { ok: true, messageId: 1 };
     },
+    async getChat() {
+      return { ok: true };
+    },
+    async getChatMember() {
+      return { ok: true };
+    },
+    async createForumTopic() {
+      return { ok: true };
+    },
+    async pinChatMessage() {
+      return { ok: true };
+    },
   });
   return { adapter: new TelegramChannelAdapter({ clientFactory }), sends };
 }

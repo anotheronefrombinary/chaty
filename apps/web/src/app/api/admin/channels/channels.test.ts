@@ -60,6 +60,10 @@ function mockTelegram(username = "TestChatyBot"): ConnectChannelDeps {
     setWebhook: async () => ({ ok: true }),
     deleteWebhook: async () => ({ ok: true }),
     sendMessage: async () => ({ ok: true }),
+    getChat: async () => ({ ok: true }),
+    getChatMember: async () => ({ ok: true }),
+    createForumTopic: async () => ({ ok: true }),
+    pinChatMessage: async () => ({ ok: true }),
   });
   return { telegram: { clientFactory: factory } };
 }
@@ -115,6 +119,10 @@ describe("Telegram connect (LIVE flow, mocked Bot API)", () => {
       setWebhook: async () => ({ ok: true }),
       deleteWebhook: async () => ({ ok: true }),
       sendMessage: async () => ({ ok: true }),
+      getChat: async () => ({ ok: true }),
+      getChatMember: async () => ({ ok: true }),
+      createForumTopic: async () => ({ ok: true }),
+      pinChatMessage: async () => ({ ok: true }),
     });
     const res = await connectChannel(
       tenantId,

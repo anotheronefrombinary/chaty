@@ -67,6 +67,18 @@ function fakeFactory(opts: FakeOpts = {}) {
     async sendMessage() {
       return { ok: true };
     },
+    async getChat() {
+      return { ok: true };
+    },
+    async getChatMember() {
+      return { ok: true };
+    },
+    async createForumTopic() {
+      return { ok: true };
+    },
+    async pinChatMessage() {
+      return { ok: true };
+    },
   };
   const factory: TelegramBotClientFactory = (token) => {
     calls.builtTokens.push(token);

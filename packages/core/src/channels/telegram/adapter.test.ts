@@ -51,6 +51,18 @@ function fakeClient(sendResult: { ok: boolean; messageId?: number; error?: strin
       sends.push({ chatId, text });
       return sendResult;
     },
+    async getChat() {
+      return { ok: true };
+    },
+    async getChatMember() {
+      return { ok: true };
+    },
+    async createForumTopic() {
+      return { ok: true };
+    },
+    async pinChatMessage() {
+      return { ok: true };
+    },
   };
   const factory: TelegramBotClientFactory = (token) => {
     built.push(token);
