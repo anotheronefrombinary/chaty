@@ -92,6 +92,13 @@
       "when": 1783765808611,
       "tag": "0012_pretty_swordsman",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1783941746656,
+      "tag": "0013_typical_stature",
+      "breakpoints": true
     }
   ]
 }

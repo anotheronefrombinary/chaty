@@ -45,6 +45,8 @@ export interface SeededTenant {
   orderId: string;
   /** phase-2: seeded parent tag (for the conversation_tags / end_user_tags fixtures) */
   tagId: string;
+  /** telegram group-inbox: seeded parent group (for the conversation-topics fixture) */
+  telegramGroupId: string;
 }
 
 function makeTenant(label: "A" | "B", nibble: "a" | "b", currency: string): SeededTenant {
@@ -68,6 +70,7 @@ function makeTenant(label: "A" | "B", nibble: "a" | "b", currency: string): Seed
     handoffId: deterministicUuid(nibble, 10),
     orderId: deterministicUuid(nibble, 11),
     tagId: deterministicUuid(nibble, 12),
+    telegramGroupId: deterministicUuid(nibble, 13),
   };
 }
 
@@ -345,6 +348,19 @@ export const TABLE_FIXTURES: Record<string, TableFixture> = {
       tenant_id: t.tenantId,
       question: "do you ship to the moon",
       question_display: "Do you ship to the moon?",
+    }),
+  },
+  telegram_groups: {
+    pk: ["id"],
+    row: (t) => ({ tenant_id: t.tenantId, chat_id: `-100${nonce()}` }),
+  },
+  telegram_conversation_topics: {
+    pk: ["id"],
+    row: (t) => ({
+      tenant_id: t.tenantId,
+      conversation_id: t.conversationId,
+      group_id: t.telegramGroupId,
+      topic_id: 42,
     }),
   },
   // ---- hardening (§14.7/observability grounding-trace store) ----

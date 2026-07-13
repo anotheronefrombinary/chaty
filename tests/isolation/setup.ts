@@ -188,6 +188,15 @@ async function seedTenant(t: SeededTenant, embeddingSeed: number): Promise<void>
       [t.tagId, t.tenantId],
     );
 
+    // telegram group-inbox: a seeded pool group (parent of the
+    // telegram_conversation_topics fixture).
+    await client.query(
+      `insert into telegram_groups
+         (id, tenant_id, chat_id, title, is_forum, bot_is_admin, can_manage_topics, in_pool)
+       values ($1, $2, $3, $4, true, true, true, true)`,
+      [t.telegramGroupId, t.tenantId, `-100777${t.label}`, `Iso Group ${t.label}`],
+    );
+
     await client.query("commit");
   } catch (err) {
     await client.query("rollback").catch(() => {});

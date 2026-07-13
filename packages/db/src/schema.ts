@@ -1453,3 +1453,80 @@ export const faqDrafts = pgTable(
     tenantIsolation(),
   ],
 );
+
+/**
+ * Telegram group-inbox pool (SPEC §11.1 extension). The tenant's own bot is
+ * added to one or more supergroups; each becomes a capacity slot for
+ * conversation topics. A bot cannot enumerate its groups (Telegram has no such
+ * API), so a row is created when the bot is added (my_chat_member) and its state
+ * (is_forum / admin / manage-topics) is refreshed on demand ("Detect groups").
+ * Order alerts land in a pinned "Orders" forum topic (orders_topic_id).
+ */
+export const telegramGroups = pgTable(
+  "telegram_groups",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    /** Telegram supergroup chat id (negative), stored as text. */
+    chatId: text("chat_id").notNull(),
+    title: text("title"),
+    /** forum (topics) enabled on the supergroup */
+    isForum: boolean("is_forum").notNull().default(false),
+    /** our bot is an administrator in the group */
+    botIsAdmin: boolean("bot_is_admin").notNull().default(false),
+    /** the bot admin has the Manage Topics right (createForumTopic needs it) */
+    canManageTopics: boolean("can_manage_topics").notNull().default(false),
+    /** selected into the conversation-topic capacity pool */
+    inPool: boolean("in_pool").notNull().default(false),
+    /** pool ordering for overflow (0 = primary; order alerts land here) */
+    position: integer("position").notNull().default(0),
+    /** conversation topics allocated so far (capacity accounting) */
+    topicCount: integer("topic_count").notNull().default(0),
+    /** per-group topic ceiling before overflow (Telegram caps ~5000) */
+    topicCapacity: integer("topic_capacity").notNull().default(5000),
+    /** the pinned "Orders" forum topic id (message_thread_id), once created */
+    ordersTopicId: integer("orders_topic_id"),
+    /** last time is_forum / admin state was refreshed from Telegram */
+    detectedAt: timestamp("detected_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("telegram_groups_tenant_chat_idx").on(t.tenantId, t.chatId),
+    index("telegram_groups_tenant_pool_idx").on(t.tenantId, t.inPool, t.position),
+    tenantIsolation(),
+  ],
+);
+
+/**
+ * Conversation → Telegram forum-topic mapping (SPEC §11.1 extension). Each
+ * customer conversation the team works in Telegram gets ONE topic in one pool
+ * group. The (group, topic) reverse index routes an operator's in-topic reply
+ * back to the right conversation. Kept off the core `conversations` table so the
+ * Telegram concern stays isolated.
+ */
+export const telegramConversationTopics = pgTable(
+  "telegram_conversation_topics",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    conversationId: uuid("conversation_id")
+      .notNull()
+      .references(() => conversations.id, { onDelete: "cascade" }),
+    groupId: uuid("group_id")
+      .notNull()
+      .references(() => telegramGroups.id, { onDelete: "cascade" }),
+    /** the forum topic id (message_thread_id) for this conversation */
+    topicId: integer("topic_id").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("telegram_conv_topics_tenant_conv_idx").on(t.tenantId, t.conversationId),
+    uniqueIndex("telegram_conv_topics_group_topic_idx").on(t.tenantId, t.groupId, t.topicId),
+    tenantIsolation(),
+  ],
+);
