@@ -110,8 +110,14 @@ export function IntegrationsClient() {
   const telegramStatus: { tone: StatusTone; label: string } = data?.telegram.configured
     ? { tone: "live", label: tgRoutes.length > 0 ? "Live" : "Bot live" }
     : { tone: "off", label: "Not configured" };
+  // Live = a sheet is linked; else distinguish "you haven't connected one" from
+  // "this deployment has no Google service account, so it's unavailable here".
   const sheetsStatus: { tone: StatusTone; label: string } =
-    sheetRoutes.length > 0 ? { tone: "live", label: "Connected" } : { tone: "off", label: "Not connected" };
+    sheetRoutes.length > 0
+      ? { tone: "live", label: "Connected" }
+      : data?.sheets.configured === false
+        ? { tone: "off", label: "Not available" }
+        : { tone: "off", label: "Not connected" };
 
   return (
     <div className="mx-auto flex max-w-2xl flex-col gap-10 p-4 sm:p-6">
