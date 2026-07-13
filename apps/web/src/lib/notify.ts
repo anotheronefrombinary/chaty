@@ -26,6 +26,7 @@ import {
 import {
   drizzleOperators,
   LoggingNotifier,
+  notifyOrdersTopic,
   resolveSheetsApi,
   resolveTelegramApi,
   SheetsNotifier,
@@ -130,6 +131,37 @@ function orderDeepLink(orderId: string): string {
 }
 
 // ---------------------------------------------------------------------------
+// Tenant-bot "Orders" topic delivery (§11.3 extension) — additive, best-effort.
+// Posts a concise alert into the tenant's OWN pinned Orders topic (its customer
+// bot), alongside the platform-bot / Sheets / email fan-out. notifyOrdersTopic
+// never throws; the extra .catch() is belt-and-suspenders.
+// ---------------------------------------------------------------------------
+
+/** Short 8-char order handle for the topic line (never the money). */
+function shortOrderHandle(id: string): string {
+  return id.replace(/-/g, "").slice(0, 8);
+}
+
+/** Concise Orders-topic line for a placed order. */
+function newOrderTopicText(orderId: string, total: string, currency: string, deepLink: string): string {
+  return `🛒 New order #${shortOrderHandle(orderId)}\nTotal: ${total} ${currency}\n${deepLink}`;
+}
+
+/** Concise Orders-topic line for a handoff (last lines + admin deep link). */
+function handoffTopicText(payload: HandoffAlert): string {
+  return [
+    "🙋 A customer needs a human",
+    payload.reason ? `Reason: ${payload.reason}` : "",
+    ...(payload.contactEmail ? [`Email: ${payload.contactEmail}`] : []),
+    ...(payload.contactPhone ? [`Phone: ${payload.contactPhone}`] : []),
+    ...payload.lastLines,
+    payload.deepLink,
+  ]
+    .filter((l) => l !== "")
+    .join("\n");
+}
+
+// ---------------------------------------------------------------------------
 // Order enrichment (Sheets needs the full row; the alert payload doesn't carry it)
 // ---------------------------------------------------------------------------
 
@@ -182,6 +214,13 @@ async function dispatchNewOrder(
 ): Promise<void> {
   const routes = await readRoutes(tenantId).catch(() => [] as RouteRow[]);
   const deepLink = orderDeepLink(orderId);
+  // Additive: also post into the tenant's OWN pinned Orders topic (its customer
+  // bot). No-op when the tenant has no telegram bot / no pool group. Best-effort.
+  // fire-and-forget — best-effort; never blocks order creation or the other alerts
+  void notifyOrdersTopic(tenantId, {
+    kind: "new_order",
+    text: newOrderTopicText(orderId, total, currency, deepLink),
+  }).catch(() => {});
   const tg = getTelegramApi();
   for (const target of telegramTargets(routes, "new_order")) {
     const notifier = new TelegramNotifier(tg, {
@@ -222,6 +261,12 @@ export class FanoutNotifier implements Notifier {
 
   async handoff(payload: HandoffAlert): Promise<void> {
     await this.logger.handoff(payload).catch(() => {});
+    // Additive: mirror the handoff into the tenant's own pinned Orders topic.
+    // fire-and-forget — best-effort; never blocks order creation or the other alerts
+  void notifyOrdersTopic(payload.tenantId, {
+      kind: "handoff",
+      text: handoffTopicText(payload),
+    }).catch(() => {});
     const routes = await readRoutes(payload.tenantId).catch(() => [] as RouteRow[]);
     const tg = getTelegramApi();
     for (const target of telegramTargets(routes, "handoff")) {
@@ -282,6 +327,14 @@ export function resolveOrderNotifier(): OrderNotifier {
  */
 export class RouteOrderSync implements OrderSync {
   async statusChanged(notice: OrderStatusSyncNotice): Promise<void> {
+    // Additive: post the transition into the tenant's own pinned Orders topic.
+    // fire-and-forget — best-effort; never blocks order creation or the other alerts
+  void notifyOrdersTopic(notice.tenantId, {
+      kind: "status_change",
+      text:
+        `📦 Order #${shortOrderHandle(notice.orderId)} ${notice.fromStatus || "?"} → ${notice.toStatus}\n` +
+        `Total: ${notice.total} ${notice.currency}\n${notice.deepLink}`,
+    }).catch(() => {});
     const routes = await readRoutes(notice.tenantId).catch(() => [] as RouteRow[]);
     const tg = getTelegramApi();
     // Post the transition line into the order group/topic (the new_order route).

@@ -19,6 +19,7 @@ export * from "./adapter";
 export * from "./connect";
 export * from "./inbox";
 export * from "./bridge";
+export * from "./orders-topic";
 
 /**
  * Register a TelegramChannelAdapter on a registry (defaults to the process-wide
