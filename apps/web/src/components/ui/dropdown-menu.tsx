@@ -19,7 +19,13 @@ function useDropdownContext(): DropdownContextValue {
   return ctx;
 }
 
-export function DropdownMenu({ children }: { children: React.ReactNode }) {
+export function DropdownMenu({
+  className,
+  children,
+}: {
+  className?: string;
+  children: React.ReactNode;
+}) {
   const [open, setOpen] = React.useState(false);
   const rootRef = React.useRef<HTMLDivElement>(null);
 
@@ -53,7 +59,7 @@ export function DropdownMenu({ children }: { children: React.ReactNode }) {
 
   return (
     <DropdownContext.Provider value={value}>
-      <div ref={rootRef} className="relative inline-block">
+      <div ref={rootRef} className={cn("relative inline-block", className)}>
         {children}
       </div>
     </DropdownContext.Provider>

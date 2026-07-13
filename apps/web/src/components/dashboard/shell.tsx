@@ -23,6 +23,7 @@ import {
 import { useQuery } from "@tanstack/react-query";
 
 import { CompleteWorkspace } from "@/components/dashboard/complete-workspace";
+import { WorkspaceSwitcher } from "@/components/dashboard/workspace-switcher";
 import { ThemeToggle } from "@/components/theme-toggle";
 import {
   DropdownMenu,
@@ -33,10 +34,11 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Skeleton } from "@/components/ui/skeleton";
-import { ApiError } from "@/lib/api";
+import { ApiError, setAssertedWorkspace } from "@/lib/api";
 import { signOut, useSession } from "@/lib/auth-client";
 import { getTenant } from "@/lib/tenant";
 import { cn } from "@/lib/utils";
+import { onWorkspaceChange } from "@/lib/workspaces";
 
 interface NavItem {
   href: Route;
@@ -143,6 +145,21 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
       !(error instanceof ApiError && error.status < 500) && failureCount < 2,
   });
 
+  // Stale-tab belts (v1.2 multi-workspace): (1) record which workspace this
+  // tab believes is active — apiFetch echoes it as X-Chaty-Workspace and the
+  // server 409s if another tab switched underneath us; (2) when another tab
+  // announces a switch, reload — this tab's whole render is tenant-stale.
+  const activeTenantId = tenantQuery.data?.tenant.id ?? null;
+  React.useEffect(() => {
+    setAssertedWorkspace(activeTenantId);
+    return () => setAssertedWorkspace(null);
+  }, [activeTenantId]);
+
+  React.useEffect(
+    () => onWorkspaceChange(() => window.location.reload()),
+    [],
+  );
+
   if (isPending) return <LoadingShell />;
   if (!session) return null; // redirecting
 
@@ -201,9 +218,7 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
           </div>
 
           <div className="min-w-0 flex-1">
-            <p className="truncate text-sm font-medium" title={workspaceName}>
-              {workspaceName}
-            </p>
+            <WorkspaceSwitcher fallbackName={workspaceName} />
           </div>
 
           <ThemeToggle />

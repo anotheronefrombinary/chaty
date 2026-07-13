@@ -37,6 +37,19 @@ export async function readApiError(response: Response): Promise<ApiError> {
   return new ApiError(response.status, message, code);
 }
 
+/**
+ * v1.2 multi-workspace, stale-tab belt: the tab's believed-active workspace,
+ * echoed on every admin request as X-Chaty-Workspace (server 409s on
+ * mismatch — see requireTenant). Set by the dashboard shell whenever the
+ * tenant query resolves; deliberately module-level PER TAB, because per-tab
+ * staleness is exactly what the header detects.
+ */
+let assertedWorkspaceId: string | null = null;
+
+export function setAssertedWorkspace(id: string | null): void {
+  assertedWorkspaceId = id;
+}
+
 export async function apiFetch<T>(
   input: string,
   init?: RequestInit,
@@ -45,9 +58,19 @@ export async function apiFetch<T>(
     ...init,
     headers: {
       ...(init?.body ? { "Content-Type": "application/json" } : {}),
+      ...(assertedWorkspaceId
+        ? { "X-Chaty-Workspace": assertedWorkspaceId }
+        : {}),
       ...init?.headers,
     },
   });
-  if (!response.ok) throw await readApiError(response);
+  if (!response.ok) {
+    const error = await readApiError(response);
+    if (error.code === "workspace_changed" && typeof window !== "undefined") {
+      // Another tab switched the active workspace — this tab's UI is stale.
+      window.location.reload();
+    }
+    throw error;
+  }
   return (await response.json()) as T;
 }

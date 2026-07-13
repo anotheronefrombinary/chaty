@@ -20,7 +20,8 @@ import { readOnboardingState } from "./api";
  * the shell (no extra fetch) and stays out of the shell's own no-session /
  * no-tenant handling.
  */
-const SESSION_FLAG = "chaty:onboarding-redirected";
+/** Exported so the workspace switcher can re-arm the gate after a switch. */
+export const ONBOARDING_REDIRECT_FLAG = "chaty:onboarding-redirected";
 
 export function OnboardingGate() {
   const router = useRouter();
@@ -45,8 +46,9 @@ export function OnboardingGate() {
     if (onboarded) return;
 
     try {
-      if (window.sessionStorage.getItem(SESSION_FLAG) === "1") return;
-      window.sessionStorage.setItem(SESSION_FLAG, "1");
+      if (window.sessionStorage.getItem(ONBOARDING_REDIRECT_FLAG) === "1")
+        return;
+      window.sessionStorage.setItem(ONBOARDING_REDIRECT_FLAG, "1");
     } catch {
       // sessionStorage unavailable — fall through and redirect once anyway
     }
