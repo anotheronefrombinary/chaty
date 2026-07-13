@@ -388,8 +388,9 @@ export async function api(
   method: string,
   pathname: string,
   body?: unknown,
+  extraHeaders?: Record<string, string>,
 ): Promise<ApiResponse> {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = { ...extraHeaders };
   if (body !== undefined) headers["content-type"] = "application/json";
   const cookie = jar?.header();
   if (cookie !== undefined) headers["cookie"] = cookie;

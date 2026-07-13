@@ -393,6 +393,13 @@ const COVERED_ENDPOINTS: CoveredEndpoint[] = [
     route: "/api/admin/end-users/[id]",
     probePath: () => `/api/admin/end-users/${FALLBACK_UUID}`,
   },
+  // --- v1.2 multi-workspace (list/create/switch) — the cross-tenant matrix
+  // (foreign switch 404, forged-cookie fallback, list no-leak, stale-tab 409)
+  // lives in http-workspaces.test.ts; here they need a covered entry + the
+  // automatic 401 sweep below. ---
+  { method: "GET",  route: "/api/admin/workspaces",        probePath: () => "/api/admin/workspaces" },
+  { method: "POST", route: "/api/admin/workspaces",        probePath: () => "/api/admin/workspaces" },
+  { method: "POST", route: "/api/admin/workspaces/switch", probePath: () => "/api/admin/workspaces/switch" },
 ];
 
 // --- tiny unknown-body accessors (route responses are untyped JSON) ---

@@ -512,6 +512,10 @@ const COVERED_ALL: CoveredRoute[] = [
   { method: "POST", route: "/api/admin/products/import-csv" },
   { method: "GET", route: "/api/admin/tenant" },
   { method: "PATCH", route: "/api/admin/tenant" },
+  // v1.2 multi-workspace — cross-tenant matrix in http-workspaces.test.ts
+  { method: "GET",  route: "/api/admin/workspaces" },
+  { method: "POST", route: "/api/admin/workspaces" },
+  { method: "POST", route: "/api/admin/workspaces/switch" },
   // billing / usage / handoffs / widget-settings (SPEC §5/§6/§15.2) — 401 sweep
   // in http.test.ts; cross-tenant + mass-assignment matrix in http-billing.test.ts.
   { method: "POST", route: "/api/admin/billing/checkout" },
