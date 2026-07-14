@@ -14,7 +14,14 @@
 import type { Route } from "next";
 import Link from "next/link";
 import { cookies } from "next/headers";
-import { Activity, ExternalLink, Inbox, ShieldCheck, Users } from "lucide-react";
+import {
+  Activity,
+  ExternalLink,
+  Inbox,
+  LayoutDashboard,
+  ShieldCheck,
+  Users,
+} from "lucide-react";
 import { isPlatformPaused } from "@chaty/db";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { requirePlatformAdminPage } from "@/lib/platform/guard";
@@ -85,6 +92,13 @@ export default async function PlatformLayout({
             ) : null}
           </nav>
           <div className="ml-auto flex items-center gap-3">
+            <Link
+              href={"/overview" as Route}
+              className="flex items-center gap-1.5 rounded-md border border-border px-3 py-1.5 text-sm text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground"
+            >
+              <LayoutDashboard className="size-4" />
+              Dashboard
+            </Link>
             <KillSwitch paused={paused} />
             <ThemeToggle />
           </div>
