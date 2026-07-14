@@ -18,6 +18,7 @@ export * from "./client";
 export * from "./adapter";
 export * from "./connect";
 export * from "./inbox";
+export * from "./help";
 export * from "./bridge";
 export * from "./orders-topic";
 

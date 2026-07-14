@@ -13,10 +13,11 @@ import { ModelTimeoutError } from "./model/index";
 interface Counts {
   search_products: number;
   search_knowledge: number;
+  ask_team: number;
 }
 
 function fakeToolset() {
-  const counts: Counts = { search_products: 0, search_knowledge: 0 };
+  const counts: Counts = { search_products: 0, search_knowledge: 0, ask_team: 0 };
   const tools = {
     search_products: tool({
       description: "Search products",
@@ -43,6 +44,15 @@ function fakeToolset() {
       execute: async () => {
         counts.search_knowledge++;
         return { found: false as const };
+      },
+    }),
+    // §16 ask_team — pure, mirrors the real tool: records the standalone question.
+    ask_team: tool({
+      description: "Ask a human teammate",
+      inputSchema: z.object({ question: z.string() }),
+      execute: async ({ question }) => {
+        counts.ask_team++;
+        return { ok: true as const, ask_team: true as const, question: question.trim() };
       },
     }),
   };
@@ -123,6 +133,41 @@ describe("runAgent", () => {
     );
     expect(run.handoff).toBe(true);
     expect(run.debug.guard?.violated).toBe(true);
+  });
+
+  it("ask_team: records the question on run.askTeam and sends the customer NOTHING", async () => {
+    const { tools, counts } = fakeToolset();
+    const run = await runAgent(
+      baseInput({
+        message: "Can you ask the team whether corporate orders get gift wrapping?",
+        toolset: tools,
+      }),
+    );
+
+    // The model escalated a genuine gap instead of answering/fabricating.
+    expect(counts.ask_team).toBe(1);
+    expect(run.askTeam?.question).toBe(
+      "Can you ask the team whether corporate orders get gift wrapping?",
+    );
+    // No customer-facing reply this turn (the dispatch layer sends the holding msg).
+    expect(run.buffered.text).toBe("");
+    expect(run.handoff).toBe(false);
+    expect(run.smalltalk).toBe(false);
+    // The escalation is not treated as a normal answer: no guard verdict, and the
+    // internal ask_team ack is never streamed to the client.
+    expect(run.debug.guard).toBeUndefined();
+    expect(run.debug.toolCalls.map((c) => c.toolName)).toContain("ask_team");
+    const body = await run.toUIMessageStreamResponse().text();
+    expect(body).not.toContain("gift wrapping");
+  });
+
+  it("a normal factual turn does not set run.askTeam", async () => {
+    const { tools } = fakeToolset();
+    const run = await runAgent(
+      baseInput({ message: "How much is the Alpha Loafer?", toolset: tools }),
+    );
+    expect(run.askTeam).toBeUndefined();
+    expect(run.buffered.text).toContain("49.99");
   });
 
   it("toUIMessageStreamResponse streams the vetted text + tool-result data parts", async () => {

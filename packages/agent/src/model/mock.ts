@@ -14,8 +14,8 @@
  *    available tools (product/price/stock → search_products, then
  *    get_product_details when a product's options are unresolved; policy/
  *    delivery/hours → search_knowledge / get_business_facts / compute_delivery;
- *    human/angry → request_human_handoff; pure greeting/thanks → short text, no
- *    tool);
+ *    human/angry → request_human_handoff; an explicit "ask the team …" gap →
+ *    ask_team; pure greeting/thanks → short text, no tool);
  *  - a turn WHERE tool results are present → final assistant text that QUOTES
  *    the actual numbers/strings FROM those tool results verbatim, so the §16.4
  *    price/link guards pass on the honest path.
@@ -221,6 +221,11 @@ function extractQuotables(results: CollectedToolResult[]): Quotables {
 
 const HANDOFF_RE =
   /\b(human|real person|representative|speak to (a|an|someone)|talk to (a|someone|somebody)|customer (service|support) (rep|agent|person)|manager|supervisor|agent|angry|furious|ridiculous|unacceptable|useless|worst|terrible|awful|scam|refund me now)\b/i;
+// A customer message the mock treats as a genuine knowledge GAP only a teammate
+// can close (§16 ask_team). Deterministic trigger for the tests/loop plumbing;
+// the real model decides this from whether the tools actually answered.
+const ASK_TEAM_RE =
+  /\b(ask (the|your|our) team|check with (the|your|our) team|find out from (the|your|our) team)\b/i;
 const HOURS_RE =
   /\b(hours|open|opens|opening|close|closes|closing|address|located|location|where are you|phone|phone number|call you|contact|payment|pay(ment)? method|pay with|accept .*(card|cash)|cash|card)\b/i;
 const DELIVERY_RE =
@@ -269,6 +274,17 @@ function classifyFirstTurn(userText: string, tools: Set<string>): ToolChoice {
         ...(email ? { contactEmail: email } : {}),
         ...(phone && !email ? { contactPhone: phone.trim() } : {}),
       },
+    };
+  }
+
+  // §16 ask_team: a genuine gap only a human can close — routed before the
+  // product/policy tools so the mock escalates instead of retrieving. Gated on
+  // the tool being available (the real suite includes it; older fakes may not).
+  if (ASK_TEAM_RE.test(userText) && tools.has("ask_team")) {
+    return {
+      kind: "tool",
+      toolName: "ask_team",
+      args: { question: userText.slice(0, 300) || "A customer question for the team" },
     };
   }
 

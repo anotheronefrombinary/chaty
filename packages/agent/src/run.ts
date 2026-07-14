@@ -224,6 +224,16 @@ export interface AgentRun {
   smalltalk: boolean;
   /** True when the reply is the honest handoff fallback (guard-failure). */
   handoff: boolean;
+  /**
+   * Present ONLY when the model called ask_team this turn (§16 — the alternative
+   * to fabricating): the clear, standalone question it wants a human teammate to
+   * answer. When set, the turn produced NO customer-facing reply (buffered.text
+   * is ""), the SAME way the guard-failure path suppresses the model's draft.
+   * The webhook/dispatch layer reads this, posts the question to the team
+   * (@chaty/core postHelpQuestion), and decides the customer holding message.
+   * Absent on every normal turn.
+   */
+  askTeam?: { question: string };
   /** The vetted final text + the tool results it was grounded on (both paths buffer). */
   buffered: { text: string; toolResults: Array<{ toolName: string; output: unknown }> };
   usage: AgentUsage;
@@ -512,7 +522,7 @@ type ChatyUIMessage = UIMessage<never, { toolResult: { toolName: string; output:
  * on the wire, even though create_order is model-only, single-use, and
  * turn-bounded). Product cards etc. still stream as before.
  */
-const CLIENT_HIDDEN_TOOL_RESULTS = new Set(["preview_order", "create_order"]);
+const CLIENT_HIDDEN_TOOL_RESULTS = new Set(["preview_order", "create_order", "ask_team"]);
 
 function buildUiResponse(text: string, toolResults: ReadonlyArray<{ toolName: string; output: unknown }>): Response {
   const stream = createUIMessageStream<ChatyUIMessage>({
@@ -537,6 +547,8 @@ interface BuildRunArgs {
   mode: AgentMode;
   smalltalk: boolean;
   handoff: boolean;
+  /** Set on an ask_team turn (§16): surfaced on run.askTeam; text is suppressed to "". */
+  askTeam?: { question: string };
   text: string;
   toolResults: Array<{ toolName: string; output: unknown }>;
   usage: LanguageModelUsage;
@@ -548,11 +560,33 @@ function buildRun(args: BuildRunArgs): AgentRun {
     mode: args.mode,
     smalltalk: args.smalltalk,
     handoff: args.handoff,
+    ...(args.askTeam ? { askTeam: args.askTeam } : {}),
     buffered: { text: args.text, toolResults: args.toolResults },
     usage: usageView(args.usage),
     debug: args.debug,
     toUIMessageStreamResponse: () => buildUiResponse(args.text, args.toolResults),
   };
+}
+
+/**
+ * §16 ask_team exit: if the model called ask_team on this draft, return the
+ * standalone question it recorded (read off the tool RESULT, which trims it). The
+ * run loop surfaces it on run.askTeam and suppresses the customer reply — the
+ * dispatch layer posts the question and decides the holding message. This is the
+ * sanctioned alternative to fabricating (§16.1): the model escalates a genuine
+ * gap instead of guessing. Returns undefined when ask_team was not called (or
+ * carried an empty question), so the normal guarded path proceeds.
+ */
+function askTeamQuestionFrom(draft: DraftResult): string | undefined {
+  for (const tr of draft.toolResults) {
+    if (tr.toolName !== "ask_team") continue;
+    const o = tr.output;
+    if (o !== null && typeof o === "object") {
+      const q = (o as Record<string, unknown>)["question"];
+      if (typeof q === "string" && q.trim() !== "") return q.trim();
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -695,9 +729,38 @@ export async function runAgent(input: RunAgentInput): Promise<AgentRun> {
       `details you already collected.`
     : baseSystem;
 
+  // §16 ask_team exit: if a draft called ask_team, the turn escalates a genuine
+  // knowledge gap to a human and sends the customer NOTHING this turn. We detect
+  // it BEFORE the output guards (there is no customer-facing draft to vet) and
+  // return early with the question on run.askTeam — mirroring how the
+  // guard-failure path exits without the model's own text. The dispatch layer
+  // posts the question and decides the holding message.
+  const buildAskTeamRun = (draft: DraftResult, question: string): AgentRun =>
+    buildRun({
+      mode: input.mode,
+      smalltalk: false,
+      handoff: false,
+      askTeam: { question },
+      text: "", // customer hears nothing this turn (§16 — never fabricate the answer)
+      toolResults: draft.toolResults,
+      usage: draft.usage,
+      debug: {
+        rewrittenQuery: searchQuery,
+        smalltalk: false,
+        model: modelInfo,
+        toolCalls: draft.toolCalls,
+        toolResults: draft.toolResults,
+        retrievedChunks: retrievedChunksFrom(draft.toolResults),
+        usage: usageView(draft.usage),
+        memory: { applied: memoryApplied },
+      },
+    });
+
   // (d) buffer → §16.4 guards → regenerate once → honest handoff fallback.
   const violations: GuardViolationRecord[] = [];
   const first = await generateFactual(handle, factualSystem, messages, toolset, input.providerOptions, timeoutMs);
+  const firstAskTeam = askTeamQuestionFrom(first);
+  if (firstAskTeam !== undefined) return buildAskTeamRun(first, firstAskTeam);
   const verdict = factualBattery(first, allowedDomains);
 
   let final = first;
@@ -719,6 +782,10 @@ export async function runAgent(input: RunAgentInput): Promise<AgentRun> {
       timeoutMs,
       note,
     );
+    // The correction may steer the model to escalate the gap instead — honor an
+    // ask_team on the regeneration the same way (no reply, question surfaced).
+    const secondAskTeam = askTeamQuestionFrom(second);
+    if (secondAskTeam !== undefined) return buildAskTeamRun(second, secondAskTeam);
     const verdict2 = factualBattery(second, allowedDomains);
     if (verdict2.ok) {
       final = second;

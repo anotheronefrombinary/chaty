@@ -395,6 +395,41 @@ export function makeTools(ctx: MakeToolsContext): ToolSet {
       },
     }),
 
+    // ---- ask_team (§16 groundedness — escalate a factual GAP to a human) ---
+    // The alternative to fabricating (§16.1): the model calls this when the
+    // answer is NOT in the catalog/knowledge AND only a human teammate would
+    // know it (an unlisted policy, a one-off fact, stock/logistics it cannot
+    // see). @chaty/agent stays PURE here — no telegram, no DB. The tool records
+    // the standalone question and returns an INTERNAL acknowledgement that is
+    // NOT delivered to the customer; the run loop reads the question off this
+    // result, surfaces it on run.askTeam, and ends the turn with NO
+    // customer-facing reply (mirroring how the guard-failure path exits without
+    // the model's draft). The webhook/dispatch layer (a later phase) reads
+    // run.askTeam and calls @chaty/core postHelpQuestion to post it to the team
+    // and decide the customer holding message.
+    ask_team: tool({
+      description:
+        "Ask a human teammate a question you genuinely cannot answer from the tools. Use " +
+        "ONLY when the answer is not in the product catalog or company documents AND a " +
+        "person would know it — an unlisted policy, a one-off fact, or stock/logistics you " +
+        "cannot see. Do NOT use it for anything search_products, get_product_details, " +
+        "search_knowledge, get_business_facts, or compute_delivery can answer. Write ONE " +
+        "clear, standalone question a teammate can answer in a single line. Never invent " +
+        "the answer. The customer is shown nothing this turn — the team is notified and a " +
+        "holding message is sent for you.",
+      inputSchema: z.object({
+        question: z
+          .string()
+          .describe("A clear, standalone question for a human teammate, answerable in one line"),
+      }),
+      execute: async ({ question }) => {
+        // Pure: record intent only. The run loop reads `question` off this
+        // result, sets run.askTeam, and suppresses the reply. This ack is
+        // internal — it is NEVER delivered to the customer.
+        return { ok: true as const, ask_team: true as const, question: question.trim() };
+      },
+    }),
+
     // ---- preview_order (§11.3, phase ONE) ------------------------------
     // Two-phase, deterministic. The model NEVER sees or supplies a variant_id
     // or a price: it sends {productId, selectedOptions, qty} + contact, and the
