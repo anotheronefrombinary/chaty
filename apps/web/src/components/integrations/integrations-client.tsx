@@ -105,24 +105,8 @@ export function IntegrationsClient() {
       {/* ---- Order alerts (SPEC §11.3) ---- */}
       <IntegrationSection
         title="Order alerts"
-        intro="Get new orders where your team already works — with Confirm / Cancel / Mark-shipped built in."
+        intro="Telegram order alerts go to the Orders topic in your Telegram inbox (above). Log them to a spreadsheet too:"
       >
-        {/* Telegram — order alerts now post to the group-inbox Orders topic (SPEC §11 group-inbox) */}
-        <IntegrationRow
-          monogram="TG"
-          name="Telegram"
-          meta="Orders post to your Telegram inbox"
-          status={{ tone: "off", label: "Via inbox" }}
-        >
-          <p className="text-muted-foreground text-sm">
-            New orders post automatically to the pinned{" "}
-            <span className="text-foreground font-medium">Orders</span> topic in your Telegram inbox,
-            with the order details and a link. Set up the groups under{" "}
-            <span className="text-foreground font-medium">Telegram inbox</span> above — no separate
-            connection needed here.
-          </p>
-        </IntegrationRow>
-
         {/* Google Sheets */}
         <IntegrationRow
           monogram="GS"

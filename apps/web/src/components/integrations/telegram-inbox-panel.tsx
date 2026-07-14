@@ -194,7 +194,7 @@ export function TelegramInboxPanel() {
   return (
     <IntegrationSection
       title="Telegram inbox"
-      intro="Add your bot to a Telegram supergroup as an admin with Manage Topics on, then Detect. Each customer chat becomes a topic; groups you pick share the load."
+      intro="Add your bot to a Telegram supergroup as an admin with Manage Topics on, then Detect and pick your groups. Each customer chat becomes a topic; when you save, two standing topics — Orders (order alerts) and AI Agent Helpcenter (the agent asks your team when it's stuck) — are created in your primary group."
     >
       <div className="flex flex-col gap-2 border-b border-border px-1 py-3.5">
         <div className="flex flex-wrap items-center gap-2">

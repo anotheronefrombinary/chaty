@@ -15,6 +15,8 @@
  *   - validates the pool body (uuid[]).
  */
 import {
+  ensureHelpcenterTopic,
+  ensureOrdersTopic,
   listGroups,
   refreshGroups,
   resolveTenantTelegramBotClient,
@@ -39,6 +41,7 @@ export interface TelegramGroupDto {
   topicCount: number;
   topicCapacity: number;
   ordersTopicId: number | null;
+  helpcenterTopicId: number | null;
   /** last time live state was refreshed from Telegram (ISO), or null. */
   detectedAt: string | null;
 }
@@ -61,6 +64,7 @@ export function toTelegramGroupDto(row: TelegramGroupRow): TelegramGroupDto {
     topicCount: row.topicCount,
     topicCapacity: row.topicCapacity,
     ordersTopicId: row.ordersTopicId,
+    helpcenterTopicId: row.helpcenterTopicId,
     detectedAt: toIso(row.detectedAt),
   };
 }
@@ -118,4 +122,23 @@ export async function setTelegramGroupPool(
   groupIds: string[],
 ): Promise<void> {
   await setPool(tenantId, groupIds);
+}
+
+/**
+ * After the pool is set, EAGERLY create the two standing topics in the primary
+ * pool group — "Orders" (order alerts) and "AI Agent Helpcenter" (ask-a-human) —
+ * so the operator sees them the moment they save, instead of on the first order.
+ * Best-effort and idempotent (ensure*Topic no-op if already created / no pool /
+ * bot unreachable): a Telegram failure never fails the pool save.
+ */
+export async function provisionPoolTopics(
+  tenantId: string,
+  deps: DetectDeps = {},
+): Promise<{ orders: boolean; helpcenter: boolean }> {
+  const resolve = deps.resolveBotClient ?? resolveTenantTelegramBotClient;
+  const botClient = await resolve(tenantId).catch(() => null);
+  if (!botClient) return { orders: false, helpcenter: false };
+  const orders = await ensureOrdersTopic(tenantId, botClient).catch(() => null);
+  const helpcenter = await ensureHelpcenterTopic(tenantId, botClient).catch(() => null);
+  return { orders: orders !== null, helpcenter: helpcenter !== null };
 }

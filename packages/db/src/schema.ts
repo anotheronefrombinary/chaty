@@ -1490,6 +1490,9 @@ export const telegramGroups = pgTable(
     topicCapacity: integer("topic_capacity").notNull().default(5000),
     /** the pinned "Orders" forum topic id (message_thread_id), once created */
     ordersTopicId: integer("orders_topic_id"),
+    /** the "AI Agent Helpcenter" forum topic id — where the agent asks the team
+     *  for missing info and reads their answer (ask-a-human escalation). */
+    helpcenterTopicId: integer("helpcenter_topic_id"),
     /** last time is_forum / admin state was refreshed from Telegram */
     detectedAt: timestamp("detected_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),

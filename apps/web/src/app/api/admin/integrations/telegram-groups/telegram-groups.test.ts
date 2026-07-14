@@ -187,6 +187,7 @@ describe("GET — listTelegramGroupDtos", () => {
       topicCount: 3,
       topicCapacity: 5000,
       ordersTopicId: null,
+      helpcenterTopicId: null,
       detectedAt: null,
     });
     // No server-only columns leak through the DTO.
@@ -283,6 +284,7 @@ describe("toTelegramGroupDto — direct mapper", () => {
       topicCount: 10,
       topicCapacity: 5000,
       ordersTopicId: 77,
+      helpcenterTopicId: null,
       detectedAt: now,
       createdAt: now,
       updatedAt: now,

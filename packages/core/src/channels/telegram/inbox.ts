@@ -349,3 +349,57 @@ export async function ensureOrdersTopic(
 
   return { groupChatId: group.chatId, topicId };
 }
+
+/**
+ * Ensure the primary pool group has an "AI Agent Helpcenter" forum topic — where
+ * the agent posts a question when it's missing info and reads the team's reply
+ * (ask-a-human escalation, §11.1). Idempotent on the stored helpcenterTopicId.
+ * Null when the tenant has no pool group. Best-effort intro + pin.
+ */
+export async function ensureHelpcenterTopic(
+  tenantId: string,
+  botClient: TelegramBotClient,
+): Promise<TelegramTopicRef | null> {
+  const group = await withTenant(tenantId, async (tx) => {
+    const { and, eq } = drizzleOperators();
+    const rows = await tx
+      .select({
+        id: telegramGroups.id,
+        chatId: telegramGroups.chatId,
+        helpcenterTopicId: telegramGroups.helpcenterTopicId,
+      })
+      .from(telegramGroups)
+      .where(and(eq(telegramGroups.tenantId, tenantId), eq(telegramGroups.inPool, true)))
+      .orderBy(telegramGroups.position)
+      .limit(1);
+    return rows[0] ?? null;
+  });
+  if (!group) return null;
+
+  if (typeof group.helpcenterTopicId === "number") {
+    return { groupChatId: group.chatId, topicId: group.helpcenterTopicId };
+  }
+
+  const topic = await botClient.createForumTopic(group.chatId, "AI Agent Helpcenter");
+  if (!topic.ok || typeof topic.threadId !== "number") return null;
+  const topicId = topic.threadId;
+
+  await withTenant(tenantId, async (tx) => {
+    const { and, eq } = drizzleOperators();
+    await tx
+      .update(telegramGroups)
+      .set({ helpcenterTopicId: topicId, updatedAt: new Date() })
+      .where(and(eq(telegramGroups.id, group.id), eq(telegramGroups.tenantId, tenantId)));
+  });
+
+  const intro = await botClient.sendMessage(
+    group.chatId,
+    "🤝 When the AI agent needs a human, it will ask here. Reply to its message and it will answer the customer with what you said.",
+    { messageThreadId: topicId },
+  );
+  if (intro.ok && typeof intro.messageId === "number") {
+    await botClient.pinChatMessage(group.chatId, intro.messageId);
+  }
+
+  return { groupChatId: group.chatId, topicId };
+}

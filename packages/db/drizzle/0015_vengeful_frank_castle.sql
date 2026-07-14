@@ -1,0 +1,1 @@
+ALTER TABLE "telegram_groups" ADD COLUMN "helpcenter_topic_id" integer;
