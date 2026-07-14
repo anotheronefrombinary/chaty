@@ -216,8 +216,22 @@ export async function handleCustomerTelegramWebhook(
   // that would open a bogus conversation keyed to an operator, burn a credit,
   // and DM that operator. (Updates with no `message` — edited_message, etc. —
   // fall through to parseInbound's no_message path, unchanged.)
-  const rawMsg = (update as { message?: { chat?: { type?: string } } }).message;
+  const rawMsg = (
+    update as { message?: { chat?: { id?: number; type?: string; title?: string } } }
+  ).message;
   if (rawMsg && rawMsg.chat?.type !== "private") {
+    // LEARN the group. A bot can't enumerate its groups (no Bot API for it), and
+    // my_chat_member only fires on add (and only if the webhook subscribes to it —
+    // older connections don't). So capture the group from ANY message the bot (a
+    // group admin) receives here: it then shows under "Detect groups". Best-effort.
+    if (
+      typeof rawMsg.chat?.id === "number" &&
+      (rawMsg.chat.type === "supergroup" || rawMsg.chat.type === "group")
+    ) {
+      await captureGroup(tenant.id, String(rawMsg.chat.id), rawMsg.chat.title ?? null).catch(
+        (err: unknown) => log("group_capture_failed", { connectionId, tenantId: tenant.id, ...errorFields(err) }),
+      );
+    }
     return { status: 200, body: { ok: true, ignored: "non_private_chat" } };
   }
 

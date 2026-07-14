@@ -552,7 +552,7 @@ describe("handleCustomerTelegramWebhook", () => {
     expect(status).toBe("human");
   });
 
-  it("a supergroup message whose topic maps to nothing is ignored — never runs the agent", async () => {
+  it("a supergroup message is LEARNED (captured) but never runs the agent", async () => {
     const tenantId = await makeTenant(5);
     const connectionId = await encryptedConnection(tenantId);
     const { adapter, sends } = spyAdapter();
@@ -585,5 +585,15 @@ describe("handleCustomerTelegramWebhook", () => {
     expect(res.body).toEqual({ ok: true, ignored: "non_private_chat" });
     expect(runner.calls).toBe(0); // the agent never runs for group chatter
     expect(sends).toHaveLength(0); // and no stray DM to the sender
+
+    // …but the group is LEARNED from the message — no my_chat_member needed — so
+    // it shows under "Detect groups".
+    const group = await withTenant(tenantId, async (tx) =>
+      tx.query.telegramGroups.findFirst({
+        columns: { title: true },
+        where: (g, { and, eq }) => and(eq(g.tenantId, tenantId), eq(g.chatId, "-100555")),
+      }),
+    );
+    expect(group?.title).toBe("Chatter");
   });
 });
