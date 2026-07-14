@@ -38,7 +38,13 @@ import {
   handleOperatorReply,
   isPrivateCustomerUpdate,
   mirrorInboundToTopic,
+  pendingHelpRequestFor,
+  postHelpQuestion,
+  reserveChannelCredit,
   resolveChannelConnection,
+  resolveConversationCustomer,
+  resolveHelpReply,
+  saveChannelAssistantMessage,
   drizzleOperators,
   registerTelegramChannelAdapter,
   TELEGRAM_SECRET_HEADER,
@@ -47,8 +53,12 @@ import {
   type ChannelDispatchResult,
   type ChannelResolution,
   type DispatchInboundInput,
+  type PostedHelpQuestion,
+  type ResolvedHelpReply,
+  type TelegramBotClient,
   type TelegramBotClientFactory,
 } from "@chaty/core";
+import { rephraseTeamAnswer } from "@chaty/agent";
 import { getAppDb, webhookEvents } from "@chaty/db";
 import { makeChannelAgentRunner } from "./runner";
 // Relative value imports (vitest doesn't resolve "@/*" for runtime imports here).
@@ -76,6 +86,28 @@ export interface CustomerTelegramWebhookDeps {
     groupChatId: string,
     topicId: number,
   ) => Promise<string | null>;
+  /** Post the agent's ask_team question to the team Helpcenter (default: postHelpQuestion). */
+  postHelpQuestion?: (
+    tenantId: string,
+    conversationId: string,
+    opts: { customerQuestion: string; askText: string },
+    botClient: TelegramBotClient,
+  ) => Promise<PostedHelpQuestion | null>;
+  /** True when a help request is already pending for a conversation (default: pendingHelpRequestFor). */
+  pendingHelpRequestFor?: (tenantId: string, conversationId: string) => Promise<boolean>;
+  /** Correlate a Helpcenter reply back to its pending help request (default: resolveHelpReply). */
+  resolveHelpReply?: (
+    tenantId: string,
+    groupChatId: string,
+    questionMessageId: number,
+    answer: string,
+  ) => Promise<ResolvedHelpReply | null>;
+  /** Rephrase a team answer into an on-brand customer reply (default: rephraseTeamAnswer). */
+  rephrase?: (input: {
+    tenant: { id: string; name: string; litellmKey?: string | null; settings?: Record<string, unknown> | null };
+    question: string;
+    answer: string;
+  }) => Promise<string>;
   env?: Record<string, string | undefined>;
 }
 
@@ -209,6 +241,112 @@ export async function handleCustomerTelegramWebhook(
     log("operator_reply_failed", { connectionId, tenantId: tenant.id, ...errorFields(err) });
   }
 
+  // (B2) HELPCENTER REPLY (§11.1 / §11.4): a teammate answered the AGENT's escalated
+  // ask_team question by REPLYING to it in the "AI Agent Helpcenter" topic. Shape:
+  // a supergroup message, threaded, a reply to a specific message, not from the bot
+  // itself. Correlate it to the pending help request by the replied-to message id;
+  // on a match, rephrase the answer on-brand and deliver it to the customer as the
+  // bot. (An operator conversation-topic reply was already handled above — that
+  // resolves a bound CONVERSATION topic; this resolves a pending HELP REQUEST.) On
+  // no match it falls through to the non_private_chat drop below. Best-effort → 200.
+  const replyMsg = (
+    update as {
+      message?: {
+        chat?: { id?: number | string; type?: string };
+        message_thread_id?: number;
+        from?: { is_bot?: boolean };
+        text?: string;
+        reply_to_message?: { message_id?: number };
+      };
+    }
+  ).message;
+  if (
+    botClient &&
+    replyMsg?.chat?.type === "supergroup" &&
+    replyMsg.chat.id !== undefined &&
+    replyMsg.chat.id !== null &&
+    typeof replyMsg.message_thread_id === "number" &&
+    replyMsg.from?.is_bot !== true &&
+    typeof replyMsg.reply_to_message?.message_id === "number" &&
+    typeof replyMsg.text === "string" &&
+    replyMsg.text.trim() !== ""
+  ) {
+    const teamAnswer = replyMsg.text;
+    let resolved: ResolvedHelpReply | null = null;
+    try {
+      resolved = await (deps.resolveHelpReply ?? resolveHelpReply)(
+        tenant.id,
+        String(replyMsg.chat.id),
+        replyMsg.reply_to_message.message_id,
+        teamAnswer,
+      );
+    } catch (err) {
+      log("help_reply_resolve_failed", { connectionId, tenantId: tenant.id, ...errorFields(err) });
+    }
+    if (resolved) {
+      const conversationId = resolved.conversationId;
+      try {
+        // (1) rephrase the team's answer into an on-brand customer reply — fact-
+        // locked to that answer, in the customer's language. Fall back to the raw
+        // team answer if the model call fails, so the customer is still helped.
+        let replyText: string;
+        try {
+          replyText = await (deps.rephrase ?? rephraseTeamAnswer)({
+            tenant: {
+              id: tenant.id,
+              name: tenant.name,
+              litellmKey: tenant.litellmKey ?? null,
+              settings: tenant.settings ?? null,
+            },
+            question: resolved.question,
+            answer: teamAnswer,
+          });
+        } catch (err) {
+          log("help_reply_rephrase_failed", { connectionId, tenantId: tenant.id, ...errorFields(err) });
+          replyText = teamAnswer.trim();
+        }
+        if (replyText.trim() === "") replyText = teamAnswer.trim();
+
+        // (2) charge ONE credit for this customer reply (the ask_team turn refunded
+        // its reservation, so an answered escalation nets exactly one reply's
+        // credit). The persisted assistant message id IS the ledger ref, like a
+        // normal reply; at zero balance reserve no-ops and we still deliver the
+        // human's answer rather than drop it.
+        const replyId = crypto.randomUUID();
+        await reserveChannelCredit(tenant.id, replyId).catch(() => {});
+
+        // Deliver to the customer as the bot, then persist + mirror. Each step is
+        // individually guarded so one failure never blocks the others.
+        const customer = await resolveConversationCustomer(tenant.id, conversationId).catch(() => null);
+        if (customer) {
+          const sent = await adapter
+            .sendMessage(connection, customer.externalUserId, replyText)
+            .catch((e: unknown) => ({ ok: false as const, error: e instanceof Error ? e.message : String(e) }));
+          if (!sent.ok) {
+            log("help_reply_send_failed", { connectionId, tenantId: tenant.id, error: sent.error ?? "unknown" });
+          }
+        }
+        await saveChannelAssistantMessage(tenant.id, conversationId, { replyId, text: replyText }).catch(
+          (err: unknown) => log("help_reply_persist_failed", { connectionId, tenantId: tenant.id, ...errorFields(err) }),
+        );
+        // Echo the delivered reply into the conversation's own topic (behavior C),
+        // so the team watching that thread sees the answer land. No-op without a
+        // pool group; best-effort.
+        await mirrorInboundToTopic(
+          { tenantId: tenant.id, botClient },
+          conversationId,
+          { label: customerTopicLabel(customer?.name, conversationId), customerText: "", agentText: replyText },
+        ).catch((err: unknown) =>
+          log("help_reply_mirror_failed", { connectionId, tenantId: tenant.id, ...errorFields(err) }),
+        );
+      } catch (err) {
+        log("help_reply_relay_failed", { connectionId, tenantId: tenant.id, ...errorFields(err) });
+      }
+      return { status: 200, body: { ok: true, help: "relayed", conversationId } };
+    }
+    // no pending help request matched → fall through to the existing handling.
+  }
+
   // Only PRIVATE-chat messages are customer conversations. The bot is a
   // topic-admin of its pool supergroups, so it also receives group chatter (the
   // General / Orders topic, unbound topics, and replies not tied to a bound
@@ -273,6 +411,31 @@ export async function handleCustomerTelegramWebhook(
         log("send_failed", { connectionId, tenantId: tenant.id, error: sent.error ?? "unknown" });
       }
       results.push({ status: result.status, sent: sent.ok });
+    } else if (result.status === "ask_team") {
+      // (A) ASK → post the agent's question to the team Helpcenter. Send the
+      // customer NOTHING this turn — the dispatcher already refunded the credit.
+      // No-op when there's no bot token, no question, no pool group (postHelpQuestion
+      // → null), or a help request is already pending for this conversation. All
+      // best-effort: a failure here never blocks the webhook's 200.
+      if (botClient && result.askTeam) {
+        try {
+          const pending = await (deps.pendingHelpRequestFor ?? pendingHelpRequestFor)(
+            tenant.id,
+            result.conversationId,
+          );
+          if (!pending) {
+            await (deps.postHelpQuestion ?? postHelpQuestion)(
+              tenant.id,
+              result.conversationId,
+              { customerQuestion: inbound.text, askText: result.askTeam.question },
+              botClient,
+            );
+          }
+        } catch (err) {
+          log("help_question_failed", { connectionId, tenantId: tenant.id, ...errorFields(err) });
+        }
+      }
+      results.push({ status: result.status });
     } else {
       results.push({ status: result.status, reason: result.reason });
     }

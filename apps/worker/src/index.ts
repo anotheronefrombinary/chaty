@@ -26,6 +26,7 @@ import { ALLOWANCE_SWEEP_CRON } from "./jobs/allowance.js";
 import { ANALYSIS_SWEEP_CRON, setAnalysisEnqueuer } from "./jobs/analysis.js";
 import { EXPIRY_SWEEP_CRON } from "./jobs/expiry.js";
 import { FAQ_SUGGESTION_CRON } from "./jobs/faq-suggestion.js";
+import { HELPCENTER_HOLDING_CRON } from "./jobs/helpcenter-holding.js";
 import { INGEST_RECRAWL_CRON, setIngestEnqueuer } from "./jobs/ingest.js";
 import { TENANT_DAILY_CRON } from "./jobs/reconciliation.js";
 import { queueRegistry } from "./jobs/registry.js";
@@ -38,6 +39,7 @@ import {
   type AnalysisPayload,
   type ExpiryPayload,
   type FaqSuggestionPayload,
+  type HelpcenterHoldingPayload,
   type IngestPayload,
   type RetentionPayload,
   type RollupPayload,
@@ -240,6 +242,18 @@ async function main(): Promise<void> {
     { tz: "UTC" },
   );
 
+  // Ask-a-human holding-message sweep (SPEC §11.1/§11.4) every ~60s: the handler
+  // calls runHelpcenterHoldingSweep() directly (self-contained cross-tenant discovery
+  // + per-tenant work, like retention/allowance) — for each still-pending help request
+  // past the holding delay, sends the customer ONE "checking with my team" nudge via
+  // the tenant's own bot and stamps holding_sent_at so it fires at most once.
+  await boss.schedule(
+    QUEUES.helpcenterHolding,
+    HELPCENTER_HOLDING_CRON,
+    { trigger: "sweep" } satisfies HelpcenterHoldingPayload,
+    { tz: "UTC" },
+  );
+
   log.info("chaty worker up", {
     queues: queueRegistry.map((q) => ({
       name: q.name,
@@ -255,6 +269,7 @@ async function main(): Promise<void> {
       { queue: QUEUES.tenantDaily, cron: TENANT_DAILY_CRON, tz: "UTC" },
       { queue: QUEUES.expiry, cron: EXPIRY_SWEEP_CRON, tz: "UTC" },
       { queue: QUEUES.faqSuggestion, cron: FAQ_SUGGESTION_CRON, tz: "UTC" },
+      { queue: QUEUES.helpcenterHolding, cron: HELPCENTER_HOLDING_CRON, tz: "UTC" },
     ],
     pgbossSchemaVersion: await boss.schemaVersion(),
     node: process.version,

@@ -596,4 +596,169 @@ describe("handleCustomerTelegramWebhook", () => {
     );
     expect(group?.title).toBe("Chatter");
   });
+
+  it("ask_team turn → posts the question to the Helpcenter, sends the customer NOTHING, charges no credit", async () => {
+    const tenantId = await makeTenant(5);
+    const connectionId = await encryptedConnection(tenantId);
+    const { adapter, sends } = spyAdapter();
+    // A runner that escalated instead of replying (the real runner maps run.askTeam
+    // through the same way): empty text + askTeam set. Real dispatch → refund path.
+    const askRunner: ChannelAgentRunner = async () => ({
+      text: "",
+      handoff: false,
+      usage: { inputTokens: 3, outputTokens: 0 },
+      toolCalls: [],
+      askTeam: { question: "Do you ship to Mars?" },
+    });
+    const posted: Array<{ tenantId: string; conversationId: string; opts: { customerQuestion: string; askText: string } }> = [];
+    const updateId = ++seq;
+    track(connectionId, updateId);
+
+    const res = await handleCustomerTelegramWebhook(
+      connectionId,
+      JSON.stringify(textUpdate(updateId, 777, "can you ask the team if you ship to Mars?")),
+      SECRET,
+      {
+        adapter,
+        runAgent: askRunner,
+        pendingHelpRequestFor: async () => false,
+        postHelpQuestion: async (tid, cid, opts) => {
+          posted.push({ tenantId: tid, conversationId: cid, opts });
+          return { requestId: "req-1", groupChatId: "-100999", topicId: 7, messageId: 9001 };
+        },
+      },
+    );
+
+    expect(res.status).toBe(200);
+    // The agent's question was posted to the team, carrying the customer's message + the ask.
+    expect(posted).toHaveLength(1);
+    expect(posted[0]!.tenantId).toBe(tenantId);
+    expect(posted[0]!.opts).toEqual({
+      customerQuestion: "can you ask the team if you ship to Mars?",
+      askText: "Do you ship to Mars?",
+    });
+    // The customer heard NOTHING this turn, and no credit was spent (reserve→refund).
+    expect(sends).toHaveLength(0);
+    expect(await balanceOf(tenantId)).toBe(5);
+    // The inbound was persisted; no (empty) assistant message was written.
+    const convo = await withTenant(tenantId, async (tx) =>
+      tx.query.conversations.findFirst({ columns: { id: true }, where: (c, { eq }) => eq(c.tenantId, tenantId) }),
+    );
+    expect(posted[0]!.conversationId).toBe(convo!.id);
+    expect(await messageCount(tenantId, convo!.id, "user")).toBe(1);
+    expect(await messageCount(tenantId, convo!.id, "assistant")).toBe(0);
+  });
+
+  it("Helpcenter reply → resolves the pending request → rephrases → sends to the customer + charges 1 credit", async () => {
+    const tenantId = await makeTenant(5);
+    const connectionId = await encryptedConnection(tenantId);
+    const { adapter, sends } = spyAdapter();
+    const runner = fakeRunner("Hi! How can I help?");
+
+    // (1) a private customer DM first, so the conversation + end_user exist (and it
+    // charges the DM's own reply: 5 → 4).
+    const dm = ++seq;
+    track(connectionId, dm);
+    await handleCustomerTelegramWebhook(
+      connectionId,
+      JSON.stringify(textUpdate(dm, 777, "do you ship to Batumi?")),
+      SECRET,
+      { adapter, runAgent: runner },
+    );
+    const convo = await withTenant(tenantId, async (tx) =>
+      tx.query.conversations.findFirst({ columns: { id: true }, where: (c, { eq }) => eq(c.tenantId, tenantId) }),
+    );
+    const conversationId = convo!.id;
+    expect(await balanceOf(tenantId)).toBe(4);
+
+    // (2) a teammate replies to the agent's question inside the Helpcenter topic. A
+    // FAKE resolveHelpReply maps (group, replied-to msg id) → this pending request;
+    // a FAKE rephrase asserts it receives the raw team answer as the ONLY fact.
+    const replyUpdate = ++seq;
+    track(connectionId, replyUpdate);
+    const rephraseCalls: Array<{ question: string; answer: string }> = [];
+    const res = await handleCustomerTelegramWebhook(
+      connectionId,
+      JSON.stringify({
+        update_id: replyUpdate,
+        message: {
+          message_id: replyUpdate * 10,
+          from: { id: 55, is_bot: false, first_name: "Teammate" },
+          chat: { id: -100999, type: "supergroup", title: "Support" },
+          message_thread_id: 700,
+          reply_to_message: { message_id: 9001 },
+          text: "Yes, 2-3 business days to Batumi.",
+        },
+      }),
+      SECRET,
+      {
+        adapter,
+        runAgent: runner,
+        resolveHelpReply: async () => ({ requestId: "req-1", conversationId, question: "Do we ship to Batumi?" }),
+        rephrase: async ({ question, answer }) => {
+          rephraseCalls.push({ question, answer });
+          return "Absolutely — we ship to Batumi in 2-3 business days!";
+        },
+      },
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ ok: true, help: "relayed", conversationId });
+    // The rephrase call saw the agent's question + the raw team answer (the only fact).
+    expect(rephraseCalls).toEqual([
+      { question: "Do we ship to Batumi?", answer: "Yes, 2-3 business days to Batumi." },
+    ]);
+    // The rephrased reply was delivered to the customer (chat 777) as the bot.
+    expect(sends).toContainEqual({
+      token: BOT_TOKEN,
+      chatId: "777",
+      text: "Absolutely — we ship to Batumi in 2-3 business days!",
+    });
+    // The agent never ran for the reply (not a customer turn).
+    expect(runner.calls).toBe(1);
+    // One credit charged for the delivered reply (4 → 3), and it is persisted.
+    expect(await balanceOf(tenantId)).toBe(3);
+    const assistantMsgs = await withTenant(tenantId, async (tx) =>
+      tx.query.messages.findMany({
+        columns: { content: true },
+        where: (m, { and, eq }) => and(eq(m.conversationId, conversationId), eq(m.role, "assistant")),
+      }),
+    );
+    expect(assistantMsgs.map((m) => m.content)).toContain(
+      "Absolutely — we ship to Batumi in 2-3 business days!",
+    );
+  });
+
+  it("a threaded supergroup reply with NO matching pending request falls through (dropped, nothing sent)", async () => {
+    const tenantId = await makeTenant(5);
+    const connectionId = await encryptedConnection(tenantId);
+    const { adapter, sends } = spyAdapter();
+    const runner = fakeRunner();
+    const updateId = ++seq;
+    track(connectionId, updateId);
+
+    const res = await handleCustomerTelegramWebhook(
+      connectionId,
+      JSON.stringify({
+        update_id: updateId,
+        message: {
+          message_id: updateId * 10,
+          from: { id: 55, is_bot: false, first_name: "Teammate" },
+          chat: { id: -100888, type: "supergroup", title: "Support" },
+          message_thread_id: 700,
+          reply_to_message: { message_id: 424242 },
+          text: "unrelated topic reply",
+        },
+      }),
+      SECRET,
+      { adapter, runAgent: runner, resolveHelpReply: async () => null },
+    );
+
+    // No pending help request matched → falls through to the non_private_chat drop.
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ ok: true, ignored: "non_private_chat" });
+    expect(runner.calls).toBe(0);
+    expect(sends).toHaveLength(0);
+    expect(await balanceOf(tenantId)).toBe(5);
+  });
 });

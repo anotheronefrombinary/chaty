@@ -28,6 +28,7 @@ export const QUEUES = {
   faqSuggestion: "faq_suggestion",
   expiry: "expiry",
   tenantDaily: "tenant_daily",
+  helpcenterHolding: "helpcenter_holding",
 } as const;
 
 export type QueueName = (typeof QUEUES)[keyof typeof QUEUES];
@@ -215,3 +216,20 @@ export const tenantDailyPayloadSchema = z.strictObject({
   trigger: z.enum(["nightly", "manual"]).default("nightly"),
 });
 export type TenantDailyPayload = z.output<typeof tenantDailyPayloadSchema>;
+
+/**
+ * helpcenter_holding — SPEC §11.1/§11.4 delayed ask-a-human "holding" nudge. A
+ * single scheduled marker (~every 60s); the handler runs runHelpcenterHoldingSweep()
+ * (jobs/helpcenter-holding.ts). It discovers telegram_help_requests still pending
+ * past the holding delay whose holding message hasn't fired (ids only — the §3
+ * rollup-style cross-tenant BYPASSRLS read) and, per its tenant inside withTenant,
+ * sends ONE "checking with my team" holding message to the customer via the tenant's
+ * own bot, then stamps holding_sent_at so it fires at most once. Best-effort per
+ * request; a request answered before the delay is excluded (status <> 'pending').
+ * `trigger` distinguishes the scheduled run from an ad-hoc manual one; scheduled
+ * jobs may arrive with an empty payload, hence the default.
+ */
+export const helpcenterHoldingPayloadSchema = z.strictObject({
+  trigger: z.enum(["sweep", "manual"]).default("sweep"),
+});
+export type HelpcenterHoldingPayload = z.output<typeof helpcenterHoldingPayloadSchema>;

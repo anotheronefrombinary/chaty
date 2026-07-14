@@ -247,6 +247,56 @@ describe("dispatchInbound — model failure refunds the reservation", () => {
   });
 });
 
+describe("dispatchInbound — ask_team escalation (§16)", () => {
+  it("refunds the credit, persists no assistant message, returns ask_team + the question", async () => {
+    const tenantId = await makeTenant(5);
+    // An agent turn that escalated instead of replying: empty text + askTeam set.
+    const askRunner: ChannelAgentRunner = async () => ({
+      text: "",
+      handoff: false,
+      usage: { inputTokens: 4, outputTokens: 0 },
+      toolCalls: [],
+      askTeam: { question: "Do corporate orders get gift wrapping?" },
+    });
+    const res = await dispatchInbound({
+      tenant: tenantView(tenantId),
+      connection: connectionView(tenantId),
+      inbound,
+      runAgent: askRunner,
+    });
+
+    expect(res.status).toBe("ask_team");
+    if (res.status !== "ask_team") throw new Error("unreachable");
+    expect(res.askTeam?.question).toBe("Do corporate orders get gift wrapping?");
+    // Reserved -1 then refunded +1 → balance unchanged (an escalation costs no credit).
+    expect(await balanceOf(tenantId)).toBe(5);
+    // The inbound is persisted (never lost); the (empty) assistant reply is NOT.
+    expect(await messageCount(tenantId, res.conversationId, "user")).toBe(1);
+    expect(await messageCount(tenantId, res.conversationId, "assistant")).toBe(0);
+  });
+
+  it("an empty draft (no askTeam) is also treated as no-reply: refunded, nothing persisted", async () => {
+    const tenantId = await makeTenant(5);
+    const emptyRunner: ChannelAgentRunner = async () => ({
+      text: "   ",
+      handoff: false,
+      usage: { inputTokens: 1, outputTokens: 0 },
+      toolCalls: [],
+    });
+    const res = await dispatchInbound({
+      tenant: tenantView(tenantId),
+      connection: connectionView(tenantId),
+      inbound,
+      runAgent: emptyRunner,
+    });
+    expect(res.status).toBe("ask_team");
+    if (res.status !== "ask_team") throw new Error("unreachable");
+    expect(res.askTeam).toBeUndefined(); // no question to post
+    expect(await balanceOf(tenantId)).toBe(5); // refunded
+    expect(await messageCount(tenantId, res.conversationId, "assistant")).toBe(0);
+  });
+});
+
 describe("dispatchInbound — two-phase order threading (§11.3)", () => {
   it("threads a previewed order across turns: 'yes' → PLACED (server-priced) → replay rejected", async () => {
     const tenantId = await makeTenant(5);

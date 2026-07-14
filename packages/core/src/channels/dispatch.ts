@@ -121,6 +121,22 @@ export async function dispatchInbound(
     throw err;
   }
 
+  // §16 ask_team: the agent escalated a genuine knowledge gap to a human instead
+  // of answering — its buffered text is empty and the turn produced NO customer
+  // reply (the SAME way the guard-failure path suppresses a draft). A credit buys
+  // a reply (§4/§5.3), so refund the reservation and return WITHOUT persisting an
+  // (empty) assistant message; the webhook posts the question to the team and
+  // decides the customer holding message. The empty-text guard is belt-and-
+  // suspenders: an empty draft is never charged nor sent even without askTeam.
+  if (run.askTeam || run.text.trim() === "") {
+    await refundChannelCredit(tenant.id, replyId).catch(() => {});
+    return {
+      status: "ask_team",
+      conversationId: convo.id,
+      ...(run.askTeam ? { askTeam: run.askTeam } : {}),
+    };
+  }
+
   // Reply landed and was vetted (§16.4) → persist BEFORE the adapter sends, so
   // the charge stands even if the outbound send fails. Best-effort persist.
   await saveChannelAssistantMessage(tenant.id, convo.id, {

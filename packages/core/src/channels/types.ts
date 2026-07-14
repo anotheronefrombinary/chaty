@@ -198,6 +198,14 @@ export interface ChannelAgentResult {
   text: string;
   /** True when the reply is the honest handoff fallback (guard failure). */
   handoff: boolean;
+  /**
+   * §16 ask_team: set when the agent escalated a genuine knowledge gap to a human
+   * this turn instead of replying. `text` is then empty — the SAME suppression as
+   * the guard-failure path. The dispatcher refunds the reservation (no reply was
+   * produced) and surfaces this so the webhook posts the question to the team
+   * Helpcenter. Absent on every normal turn.
+   */
+  askTeam?: { question: string };
   usage: { inputTokens?: number | undefined; outputTokens?: number | undefined };
   /** Optional tool-call trace persisted alongside the assistant message. */
   toolCalls?: unknown;
@@ -238,4 +246,17 @@ export type ChannelDispatchResult =
       status: "skipped";
       conversationId: string;
       reason: "agent_paused" | "no_credits";
+    }
+  | {
+      /**
+       * §16 ask_team escalation: the agent asked a human instead of replying, so
+       * there is NO customer text this turn. The reserved credit was refunded and
+       * NO (empty) assistant message was persisted. `askTeam` carries the
+       * standalone question the webhook posts to the team Helpcenter (absent only
+       * for a degenerate empty draft, which is likewise uncharged and sends
+       * nothing).
+       */
+      status: "ask_team";
+      conversationId: string;
+      askTeam?: { question: string };
     };

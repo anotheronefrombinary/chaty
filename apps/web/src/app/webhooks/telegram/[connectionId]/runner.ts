@@ -84,6 +84,10 @@ export function makeChannelAgentRunner(
     // following turn's confirmation.
     const nextPending = extractPendingOrder(run);
     if (nextPending) result.pendingOrder = nextPending;
+    // §16 ask_team: surface the escalation so the dispatcher refunds the credit
+    // (no reply this turn) and the webhook posts the question to the team. The
+    // run's buffered text is already "" for this case, so no reply is sent.
+    if (run.askTeam) result.askTeam = run.askTeam;
     return result;
   };
 }

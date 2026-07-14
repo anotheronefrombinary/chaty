@@ -12,3 +12,4 @@ export * from "./prompt/index";
 export * from "./tools/index";
 export * from "./guards/index";
 export * from "./run";
+export * from "./rephrase";
