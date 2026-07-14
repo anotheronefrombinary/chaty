@@ -275,6 +275,19 @@ httpDescribe("platform console HTTP matrix (real app on :3100, chaty_test)", () 
       const probe = await api(jarAdmin, "GET", "/api/platform/admins");
       expect(probe.status, JSON.stringify(probe.body)).toBe(200);
     });
+
+    it("GET /api/admin/profile reports platformAdmin only for the caller's own status", async () => {
+      // Drives the dashboard's Admin panel menu item. The flag is strictly
+      // self-scoped: true for the promoted admin, false for a tenant owner —
+      // and grants no access by itself (the 404 sweep below stays authoritative).
+      const admin = await api(jarAdmin, "GET", "/api/admin/profile");
+      expect(admin.status, JSON.stringify(admin.body)).toBe(200);
+      expect((admin.body as { platformAdmin?: unknown }).platformAdmin).toBe(true);
+
+      const normal = await api(jarA, "GET", "/api/admin/profile");
+      expect(normal.status, JSON.stringify(normal.body)).toBe(200);
+      expect((normal.body as { platformAdmin?: unknown }).platformAdmin).toBe(false);
+    });
   });
 
   // ---------------------------------------------------------------------------

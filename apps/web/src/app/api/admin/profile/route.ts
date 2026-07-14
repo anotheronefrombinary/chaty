@@ -11,6 +11,7 @@
  * `{ name }` is handed to better-auth (email/emailVerified/role are unreachable).
  */
 import { headers } from "next/headers";
+import { isPlatformAdmin } from "@chaty/db";
 import { NextResponse } from "next/server";
 import { guardResponse, requireSession } from "@/lib/guard";
 import { auth } from "@/lib/auth";
@@ -52,7 +53,13 @@ function toUserProfile(user: {
 export async function GET(): Promise<Response> {
   try {
     const { user } = await requireSession();
-    return NextResponse.json({ user: toUserProfile(user) });
+    // Only ever tells the caller about THEMSELVES (session-derived id) — the
+    // dashboard uses it to show the Admin panel link. Membership of OTHER
+    // users stays invisible (the /platform surface itself 404s non-admins).
+    return NextResponse.json({
+      user: toUserProfile(user),
+      platformAdmin: await isPlatformAdmin(user.id),
+    });
   } catch (error) {
     return guardResponse(error);
   }
@@ -104,7 +111,12 @@ export async function PATCH(request: Request): Promise<Response> {
         { status: 401 },
       );
     }
-    return NextResponse.json({ user: toUserProfile(session.user) });
+    // Same envelope as GET so a PATCH overwriting the ["profile"] cache never
+    // flips the Admin panel link off for an admin.
+    return NextResponse.json({
+      user: toUserProfile(session.user),
+      platformAdmin: await isPlatformAdmin(session.user.id),
+    });
   } catch (error) {
     return guardResponse(error);
   }

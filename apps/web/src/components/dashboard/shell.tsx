@@ -17,6 +17,7 @@ import {
   Package,
   Plug,
   Settings,
+  ShieldCheck,
   ShoppingCart,
 } from "lucide-react";
 
@@ -36,6 +37,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { ApiError, setAssertedWorkspace } from "@/lib/api";
 import { signOut, useSession } from "@/lib/auth-client";
+import { getProfile } from "@/components/settings/api";
 import { getTenant } from "@/lib/tenant";
 import { cn } from "@/lib/utils";
 import { onWorkspaceChange } from "@/lib/workspaces";
@@ -145,6 +147,19 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
       !(error instanceof ApiError && error.status < 500) && failureCount < 2,
   });
 
+  // Own identity — shares the ["profile"] cache with Settings' profile card.
+  // platformAdmin drives the Admin panel item in the account menu; the flag is
+  // only ever about the CALLER (the /platform surface itself 404s non-admins).
+  const profileQuery = useQuery({
+    queryKey: ["profile"],
+    queryFn: getProfile,
+    enabled: !!session,
+    staleTime: 5 * 60_000,
+    retry: (failureCount, error) =>
+      !(error instanceof ApiError && error.status < 500) && failureCount < 2,
+  });
+  const isPlatformAdmin = profileQuery.data?.platformAdmin === true;
+
   // Stale-tab belts (v1.2 multi-workspace): (1) record which workspace this
   // tab believes is active — apiFetch echoes it as X-Chaty-Workspace and the
   // server 409s if another tab switched underneath us; (2) when another tab
@@ -239,6 +254,12 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
                 <Settings aria-hidden />
                 Settings
               </DropdownMenuItem>
+              {isPlatformAdmin ? (
+                <DropdownMenuItem onSelect={() => router.push("/platform")}>
+                  <ShieldCheck aria-hidden />
+                  Admin panel
+                </DropdownMenuItem>
+              ) : null}
               <DropdownMenuItem onSelect={() => void handleSignOut()}>
                 <LogOut aria-hidden />
                 Sign out

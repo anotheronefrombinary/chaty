@@ -26,12 +26,18 @@ export interface UserProfile {
   createdAt: string | null;
 }
 
-export function getProfile(): Promise<{ user: UserProfile }> {
-  return apiFetch<{ user: UserProfile }>("/api/admin/profile");
+export interface ProfileEnvelope {
+  user: UserProfile;
+  /** Whether the CALLER is a platform admin — drives the Admin panel link. */
+  platformAdmin: boolean;
 }
 
-export function saveProfile(name: string): Promise<{ user: UserProfile }> {
-  return apiFetch<{ user: UserProfile }>("/api/admin/profile", {
+export function getProfile(): Promise<ProfileEnvelope> {
+  return apiFetch<ProfileEnvelope>("/api/admin/profile");
+}
+
+export function saveProfile(name: string): Promise<ProfileEnvelope> {
+  return apiFetch<ProfileEnvelope>("/api/admin/profile", {
     method: "PATCH",
     body: JSON.stringify({ name }),
   });
