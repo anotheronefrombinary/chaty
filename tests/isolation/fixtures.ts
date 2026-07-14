@@ -363,6 +363,17 @@ export const TABLE_FIXTURES: Record<string, TableFixture> = {
       topic_id: 42,
     }),
   },
+  telegram_help_requests: {
+    pk: ["id"],
+    row: (t) => ({
+      tenant_id: t.tenantId,
+      conversation_id: t.conversationId,
+      question: "does this ship to the moon?",
+      group_chat_id: `-100${nonce()}`,
+      topic_id: 7,
+      question_message_id: 100,
+    }),
+  },
   // ---- hardening (§14.7/observability grounding-trace store) ----
   // §14.7 per-reply grounding trace — tenant-owned, RLS-isolated like every
   // other tenant_id table. message_id references the setup-seeded ASSISTANT

@@ -1535,3 +1535,46 @@ export const telegramConversationTopics = pgTable(
     tenantIsolation(),
   ],
 );
+
+/**
+ * Ask-a-human escalation (SPEC §11.1 group-inbox / §11.4). When the agent lacks
+ * an answer it posts a question into the group's "AI Agent Helpcenter" topic and
+ * records it here; a teammate REPLIES to that message, the reply is correlated
+ * back via (group_chat_id, question_message_id), and the agent rephrases the
+ * answer to the customer. A delayed worker sends one holding message if the team
+ * hasn't answered in time.
+ */
+export const telegramHelpRequests = pgTable(
+  "telegram_help_requests",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    conversationId: uuid("conversation_id")
+      .notNull()
+      .references(() => conversations.id, { onDelete: "cascade" }),
+    /** the question the agent posted to the Helpcenter topic */
+    question: text("question").notNull(),
+    /** the group + Helpcenter topic the question went to */
+    groupChatId: text("group_chat_id").notNull(),
+    topicId: integer("topic_id").notNull(),
+    /** message_id of the agent's question in Helpcenter — the team replies to it */
+    questionMessageId: integer("question_message_id").notNull(),
+    /** pending | answered | cancelled */
+    status: text("status").notNull().default("pending"),
+    /** the team's answer, once given */
+    answer: text("answer"),
+    /** when the delayed "checking with my team" holding message was sent (once) */
+    holdingSentAt: timestamp("holding_sent_at", { withTimezone: true }),
+    answeredAt: timestamp("answered_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    // reply correlation: (tenant, group, the question message) → this request
+    uniqueIndex("tg_help_req_msg_idx").on(t.tenantId, t.groupChatId, t.questionMessageId),
+    // find the pending request for a conversation
+    index("tg_help_req_conv_idx").on(t.tenantId, t.conversationId, t.status),
+    tenantIsolation(),
+  ],
+);
