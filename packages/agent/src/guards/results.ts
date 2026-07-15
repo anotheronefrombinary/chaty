@@ -21,7 +21,7 @@
  * unknown tools fall back to a generic deep walk. Purely structural — it reads
  * data, never executes anything.
  */
-import { canonicalMoney } from "./money";
+import { canonicalMoney, extractDiscountPercents } from "./money";
 import { hostOf, normalizeUrl } from "./urls";
 
 /** One tool call's structured JSON output, as returned by our tools. */
@@ -58,6 +58,19 @@ export interface ParsedToolResults {
   valueBlob: string;
   /** True when any variant/exact row carries a non-null compare_at_price (a genuine markdown). */
   hasCompareAtPrice: boolean;
+  /**
+   * v1.3 §4/§16.4: canonical percent VALUES harvested from structured promo
+   * evidence (get_active_promotions / details.promotions summaries, adjustment
+   * names). A discount rate uttered in a draft must appear here.
+   */
+  promoPercents: Set<string>;
+  /**
+   * v1.3: true when ANY active-promotion signal is present — a promotions row, an
+   * onSale variant, a quantity tier, a non-empty adjustments list, or a
+   * bxgy_eligible/free_shipping preview flag. Structurally backs the discount
+   * category (compare_at is no longer synthesized by sync, §3).
+   */
+  hasActivePromotion: boolean;
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -79,6 +92,25 @@ export function parseToolResults(results: readonly ToolResultForGuard[]): Parsed
   const hosts = new Set<string>();
   const values: string[] = [];
   let hasCompareAtPrice = false;
+  const promoPercents = new Set<string>();
+  let hasActivePromotion = false;
+
+  /** Harvest discount-context percents from a promo summary/name string. */
+  const harvestPercents = (raw: unknown): void => {
+    if (typeof raw !== "string") return;
+    for (const hit of extractDiscountPercents(raw)) promoPercents.add(hit.value);
+  };
+  /** get_active_promotions / details.promotions row: value segment + percents + flag. */
+  const pushPromoRow = (promo: unknown): void => {
+    if (!isRecord(promo)) return;
+    hasActivePromotion = true;
+    const summary = asString(promo["summary"]);
+    const name = asString(promo["name"]);
+    const segment = [summary, name].filter((s) => s !== undefined).join(". ");
+    if (segment !== "") values.push(segment);
+    harvestPercents(summary);
+    harvestPercents(name);
+  };
 
   const addAmount = (raw: unknown, row?: PricedRow): void => {
     if (typeof raw !== "string" && typeof raw !== "number") return;
@@ -142,6 +174,7 @@ export function parseToolResults(results: readonly ToolResultForGuard[]): Parsed
           addAmount(variant["compareAtPrice"], row);
           hasCompareAtPrice = true;
         }
+        if (variant["onSale"] === true) hasActivePromotion = true;
         addUrl(variant["image"]);
       }
     }
@@ -180,8 +213,66 @@ export function parseToolResults(results: readonly ToolResultForGuard[]): Parsed
       }
       case "get_product_details": {
         if (isRecord(out)) {
-          if (out["exact"] !== undefined) pushExactVariant(out["exact"]);
-          else addValue(JSON.stringify(out["candidates"] ?? ""));
+          if (out["exact"] !== undefined) {
+            pushExactVariant(out["exact"]);
+            const exact = out["exact"];
+            if (isRecord(exact)) {
+              if (exact["onSale"] === true) hasActivePromotion = true;
+              const tiers = exact["tiers"];
+              if (Array.isArray(tiers) && tiers.length > 0) {
+                hasActivePromotion = true;
+                for (const t of tiers) if (isRecord(t)) addAmount(t["unitPrice"]);
+              }
+            }
+            const promotions = out["promotions"];
+            if (Array.isArray(promotions)) for (const p of promotions) pushPromoRow(p);
+          } else {
+            addValue(JSON.stringify(out["candidates"] ?? ""));
+          }
+        }
+        break;
+      }
+      case "get_active_promotions": {
+        const promotions = isRecord(out) ? out["promotions"] : out;
+        if (Array.isArray(promotions)) for (const p of promotions) pushPromoRow(p);
+        break;
+      }
+      case "preview_order":
+      case "create_order": {
+        if (isRecord(out) && out["ok"] === true) {
+          const lines = out["lines"];
+          if (Array.isArray(lines)) {
+            for (const line of lines) {
+              if (!isRecord(line)) continue;
+              const row: PricedRow = { amounts: new Set(), labels: [] };
+              addLabel(line["name"], row);
+              addAmount(line["unitPrice"], row);
+              addAmount(line["lineTotal"], row);
+              rows.push(row);
+            }
+          }
+          addAmount(out["total"]);
+          const adjustments = out["adjustments"];
+          if (Array.isArray(adjustments)) {
+            for (const a of adjustments) {
+              if (!isRecord(a)) continue;
+              hasActivePromotion = true;
+              addAmount(a["amount"]); // "0.00" (free_shipping) included
+              addValue(a["name"]);
+              harvestPercents(a["name"]);
+            }
+          }
+          const evidence = out["evidence"];
+          if (Array.isArray(evidence)) {
+            for (const e of evidence) if (typeof e === "string") values.push(e);
+          }
+          const flags = out["flags"];
+          if (
+            Array.isArray(flags) &&
+            (flags.includes("bxgy_eligible") || flags.includes("free_shipping"))
+          ) {
+            hasActivePromotion = true;
+          }
         }
         break;
       }
@@ -245,5 +336,7 @@ export function parseToolResults(results: readonly ToolResultForGuard[]): Parsed
     valueSegments: values,
     valueBlob: values.join("  ").toLowerCase(),
     hasCompareAtPrice,
+    promoPercents,
+    hasActivePromotion,
   };
 }

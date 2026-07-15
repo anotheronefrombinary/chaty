@@ -223,6 +223,76 @@ export function extractMoneyAmounts(text: string, opts?: ExtractMoneyOptions): M
   return hits;
 }
 
+// ---------------------------------------------------------------------------
+// v1.3 §4/§16.4 — discount-percent + coupon-code extraction
+// ---------------------------------------------------------------------------
+
+/**
+ * A percent token: "10%", "12.5%", "10 percent". `percent\b` (not `%\b`) so the
+ * word form excludes "percentage" while the `%` symbol form — which is followed
+ * by a non-word char — still matches (a `\b` after `%` never fires).
+ */
+const PERCENT_TOKEN_RE = /(\d+(?:\.\d+)?)\s?(?:%|percent\b)/gi;
+/** A discount cue word — a percent only counts as a discount RATE near one of these. */
+const DISCOUNT_CUE_RE =
+  /\b(?:off|discount(?:s|ed)?|save|savings|sale|promo(?:tion)?s?)\b/i;
+/** How far (chars) either side of a percent token a discount cue is read as its context. */
+const DISCOUNT_CUE_WINDOW = 24;
+
+/** A percent found in DISCOUNT context, with its canonical value and start index. */
+export interface DiscountPercentHit {
+  /** Canonical percent string ("10", "12.5" — trailing zeros stripped). */
+  value: string;
+  /** Index of the numeric token's first character in the source text. */
+  index: number;
+}
+
+/**
+ * Extract every percent uttered in a DISCOUNT context ("10% off", "save 20%",
+ * "12.5 percent discount"). A percent only counts when a discount cue word
+ * (`off|discount|save|sale|promo|…`) sits within DISCOUNT_CUE_WINDOW chars either
+ * side — so "battery lasts 80% longer" is ignored. `value` is canonicalized via
+ * canonicalMoney so "10.0%" and "10%" compare equal to a stored "10".
+ */
+export function extractDiscountPercents(text: string): DiscountPercentHit[] {
+  const hits: DiscountPercentHit[] = [];
+  for (const match of text.matchAll(PERCENT_TOKEN_RE)) {
+    const raw = match[1];
+    if (raw === undefined) continue;
+    const index = match.index ?? 0;
+    const end = index + match[0].length;
+    const window = text.slice(
+      Math.max(0, index - DISCOUNT_CUE_WINDOW),
+      end + DISCOUNT_CUE_WINDOW,
+    );
+    if (!DISCOUNT_CUE_RE.test(window)) continue;
+    const value = canonicalMoney(raw);
+    if (value !== null) hits.push({ value, index });
+  }
+  return hits;
+}
+
+/**
+ * Coupon CODE candidates uttered in the draft (SPEC §4): an uppercased token that
+ * follows a code cue word (`code|coupon|promo code|voucher`) with ≤3 separators
+ * between. Pure-numeric captures are EXCLUDED (those are quantities/prices covered
+ * by the price guards). Code VALUES are never in tool results, so any candidate
+ * can only be legitimate if it ECHOES a customer message (see couponCodeIntegrity).
+ */
+const COUPON_CODE_RE =
+  /\b(?:code|coupon|promo\s?code|voucher)\b[\s:"'“”`]{0,3}([A-Za-z0-9][A-Za-z0-9_-]{2,31})/gi;
+
+export function extractCouponCodeCandidates(text: string): string[] {
+  const out: string[] = [];
+  for (const match of text.matchAll(COUPON_CODE_RE)) {
+    const cap = match[1];
+    if (cap === undefined) continue;
+    if (/^\d+$/.test(cap)) continue; // pure-numeric → a quantity/price, not a code
+    out.push(cap.toUpperCase());
+  }
+  return out;
+}
+
 /**
  * The spelled-out backstop (SPEC §16.4): until the §16.5 verifier ships, a draft
  * that pairs a number-word with a currency term within a short window is a

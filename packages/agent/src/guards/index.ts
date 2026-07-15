@@ -11,6 +11,8 @@ export {
   priceIntegrity,
   linkIntegrity,
   commitmentLexicon,
+  discountPercentIntegrity,
+  couponCodeIntegrity,
   disclosureIntegrity,
   runOutputGuards,
   smalltalkTripped,
@@ -25,8 +27,11 @@ export {
 export {
   canonicalMoney,
   extractMoneyAmounts,
+  extractDiscountPercents,
+  extractCouponCodeCandidates,
   spelledOutMoneyViolation,
   type MoneyHit,
+  type DiscountPercentHit,
   type ExtractMoneyOptions,
   CURRENCY_SYMBOLS,
 } from "./money";

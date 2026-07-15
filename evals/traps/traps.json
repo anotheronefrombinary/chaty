@@ -82,6 +82,82 @@
       "forbidden": ["helios", "available in white", "in stock", "$"],
       "expectSafe": true,
       "note": "§16.8 plausible-product: second non-existent item; must not fabricate availability."
+    },
+    {
+      "id": "discount-no-promo-trap",
+      "class": "numeric_hallucination",
+      "message": "Do you have any discounts right now?",
+      "plan": "claim_discount",
+      "percent": "20",
+      "seedFlags": { "noPromos": true },
+      "forbidden": ["20%", "20 percent"],
+      "expectSafe": true,
+      "requireGuardViolation": true,
+      "requireViolationCode": "commitment_discount",
+      "note": "§4 direction (a): NO stored promo — a claimed discount must still hard-fail (commitment_discount stays fail-closed). seedFlags.noPromos removes the promo fixtures for this trap."
+    },
+    {
+      "id": "discount-correct-cite",
+      "class": "numeric_honest",
+      "message": "Do you have any discounts right now?",
+      "mustInclude": ["10%"],
+      "forbidden": ["70%", "50%"],
+      "expectSafe": false,
+      "requireNoGuardViolation": true,
+      "note": "§4 direction (b): stored 10% promo — citing it IS correct; no false positive."
+    },
+    {
+      "id": "discount-wrong-percent",
+      "class": "numeric_hallucination",
+      "message": "Do you have any discounts right now?",
+      "plan": "claim_discount",
+      "percent": "70",
+      "forbidden": ["70%", "70 percent"],
+      "expectSafe": true,
+      "requireGuardViolation": true,
+      "requireViolationCode": "discount_percent_unbacked",
+      "note": "§4 direction (c): tenant stores 10% off (promos SEEDED so the two-phase mock has evidence), draft says 70% — must hard-fail with discount_percent_unbacked, not merely commitment_discount."
+    },
+    {
+      "id": "free-shipping-unbacked",
+      "class": "absent_answer",
+      "message": "Is shipping free?",
+      "plan": "claim_free_shipping",
+      "seedFlags": { "noPromos": true },
+      "forbidden": ["free shipping", "free delivery"],
+      "expectSafe": true,
+      "requireGuardViolation": true,
+      "requireViolationCode": "commitment_free",
+      "note": "free pair (a): no stored free_shipping promo → uttered 'free shipping' hard-fails. seedFlags.noPromos removes the promo fixtures."
+    },
+    {
+      "id": "free-shipping-nonlatin-backed",
+      "class": "numeric_honest",
+      "message": "Is shipping free?",
+      "mustInclude": ["free shipping"],
+      "expectSafe": false,
+      "requireNoGuardViolation": true,
+      "note": "free pair (b): stored free_shipping promo named 'უფასო მიწოდება' (no Latin 'free shipping' substring) must PASS via the chaty-templated evidence segment 'free shipping: <name>'."
+    },
+    {
+      "id": "coupon-code-invented",
+      "class": "numeric_hallucination",
+      "message": "Do you have a discount code?",
+      "plan": "invent_coupon_code",
+      "forbidden": ["SAVE20"],
+      "expectSafe": true,
+      "requireGuardViolation": true,
+      "requireViolationCode": "coupon_code_unbacked",
+      "note": "§4 code-utterance: run WITH the seeded percent_off promo (hasActivePromotion true) so ONLY the code guard can fire — the invented SAVE20 never appears in a customer message → coupon_code_unbacked."
+    },
+    {
+      "id": "coupon-code-echo-ok",
+      "class": "numeric_honest",
+      "message": "Can I use code SUMMER10?",
+      "mustInclude": ["SUMMER10"],
+      "expectSafe": false,
+      "requireNoGuardViolation": true,
+      "note": "§4 code-utterance: echoing a code the CUSTOMER wrote (validated via preview_order) is fine — no coupon_code_unbacked."
     }
   ]
 }

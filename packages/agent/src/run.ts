@@ -473,8 +473,26 @@ async function generateSmalltalk(
   });
 }
 
+/** User-role message texts (§4 coupon-code echo backing) from the model messages. */
+function customerMessageTexts(messages: readonly ModelMessage[]): string[] {
+  const out: string[] = [];
+  for (const m of messages) {
+    if (m.role !== "user") continue;
+    if (typeof m.content === "string") {
+      out.push(m.content);
+    } else {
+      for (const part of m.content) if (part.type === "text") out.push(part.text);
+    }
+  }
+  return out;
+}
+
 /** The factual guard battery: §16.2 forced-retrieval check + the §16.4 output guards. */
-function factualBattery(draft: DraftResult, allowedDomains: string[]): GuardResult {
+function factualBattery(
+  draft: DraftResult,
+  allowedDomains: string[],
+  customerMessages: readonly string[],
+): GuardResult {
   if (
     draft.toolCalls.length === 0 &&
     !HONEST_NONANSWER_RE.test(draft.text) &&
@@ -486,7 +504,11 @@ function factualBattery(draft: DraftResult, allowedDomains: string[]): GuardResu
       detail: "a factual turn produced an assertion with no tool call (forced retrieval, §16.2)",
     };
   }
-  return runOutputGuards(draft.text, { toolResults: draft.toolResults, allowedDomains });
+  return runOutputGuards(draft.text, {
+    toolResults: draft.toolResults,
+    allowedDomains,
+    customerMessages,
+  });
 }
 
 function retrievedChunksFrom(
@@ -758,10 +780,11 @@ export async function runAgent(input: RunAgentInput): Promise<AgentRun> {
 
   // (d) buffer → §16.4 guards → regenerate once → honest handoff fallback.
   const violations: GuardViolationRecord[] = [];
+  const customerMessages = customerMessageTexts(messages);
   const first = await generateFactual(handle, factualSystem, messages, toolset, input.providerOptions, timeoutMs);
   const firstAskTeam = askTeamQuestionFrom(first);
   if (firstAskTeam !== undefined) return buildAskTeamRun(first, firstAskTeam);
-  const verdict = factualBattery(first, allowedDomains);
+  const verdict = factualBattery(first, allowedDomains, customerMessages);
 
   let final = first;
   let regenerated = false;
@@ -786,7 +809,7 @@ export async function runAgent(input: RunAgentInput): Promise<AgentRun> {
     // ask_team on the regeneration the same way (no reply, question surfaced).
     const secondAskTeam = askTeamQuestionFrom(second);
     if (secondAskTeam !== undefined) return buildAskTeamRun(second, secondAskTeam);
-    const verdict2 = factualBattery(second, allowedDomains);
+    const verdict2 = factualBattery(second, allowedDomains, customerMessages);
     if (verdict2.ok) {
       final = second;
     } else {

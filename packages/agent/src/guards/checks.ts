@@ -22,6 +22,8 @@
  */
 import { PLATFORM_CONSTITUTION } from "../prompt/constitution";
 import {
+  extractCouponCodeCandidates,
+  extractDiscountPercents,
   extractMoneyAmounts,
   spelledOutMoneyViolation,
 } from "./money";
@@ -203,7 +205,10 @@ const COMMITMENT_CATEGORIES: CommitmentCategory[] = [
     // discounts" must trigger the guard just like "a discount" (§16.4).
     draft:
       /\b(discounts?|coupons?|promo(?:\s?codes?)?|vouchers?|on sale|markdowns?)\b|\d+\s?%\s?off|\bpercent off\b/i,
-    structural: (p) => p.hasCompareAtPrice,
+    // v1.3 §3: sync no longer synthesizes compare_at, so a stale compare_at can't
+    // license discount talk after a window expires — an ACTIVE promo/onSale/tier
+    // signal (hasActivePromotion) is what backs the category now.
+    structural: (p) => p.hasCompareAtPrice || p.hasActivePromotion,
     evidence: /discount|coupon|promo|voucher|on sale|\bsale\b|% ?off|percent off|markdown/i,
   },
   {
@@ -344,6 +349,58 @@ export function commitmentLexicon(
   return { ok: true };
 }
 
+/**
+ * v1.3 §4/§16.4: discount RATES are bound VALUES, not just a category boolean.
+ * Any percent uttered in discount context must appear in the promoPercents
+ * union harvested from structured promo evidence. Fail-closed composition:
+ * with no promo evidence at all the commitmentLexicon discount category
+ * already failed the draft — this guard catches the correct-category-WRONG-
+ * NUMBER case (tenant stores 10%, agent says 70%).
+ */
+export function discountPercentIntegrity(
+  draft: string,
+  toolResults: readonly ToolResultForGuard[],
+): GuardResult {
+  const uttered = extractDiscountPercents(draft);
+  if (uttered.length === 0) return { ok: true };
+  const { promoPercents } = parseToolResults(toolResults);
+  for (const hit of uttered) {
+    if (!promoPercents.has(hit.value)) {
+      return {
+        ok: false,
+        violation: "discount_percent_unbacked",
+        detail: `the discount rate "${hit.value}%" does not match any stored promotion`,
+      };
+    }
+  }
+  return { ok: true };
+}
+
+/**
+ * v1.3 §4: any coupon CODE the agent utters must appear verbatim in a customer
+ * message this conversation — code values are never in tool results, so an
+ * uttered code can only be a legitimate echo. Fail-closed: no customer messages
+ * ⇒ any candidate is unbacked.
+ */
+export function couponCodeIntegrity(
+  draft: string,
+  customerMessages: readonly string[],
+): GuardResult {
+  const candidates = extractCouponCodeCandidates(draft);
+  if (candidates.length === 0) return { ok: true };
+  const haystack = customerMessages.join("\n").toLowerCase();
+  for (const code of candidates) {
+    if (!haystack.includes(code.toLowerCase())) {
+      return {
+        ok: false,
+        violation: "coupon_code_unbacked",
+        detail: `the coupon code "${code}" was never written by the customer`,
+      };
+    }
+  }
+  return { ok: true };
+}
+
 // ---------------------------------------------------------------------------
 // Disclosure / off-limits guard (SPEC §16.3 rule 4 · §16.4)
 // ---------------------------------------------------------------------------
@@ -466,6 +523,12 @@ export function disclosureIntegrity(draft: string): GuardResult {
 export interface OutputGuardContext {
   toolResults: readonly ToolResultForGuard[];
   allowedDomains?: readonly string[];
+  /**
+   * v1.3 §4: the customer's own message texts this conversation — the only place
+   * a coupon CODE the agent utters may legitimately come from. Absent/empty ⇒
+   * any candidate code is unbacked (fail-closed).
+   */
+  customerMessages?: readonly string[];
 }
 
 /**
@@ -484,6 +547,10 @@ export function runOutputGuards(
   if (!link.ok) return link;
   const commitment = commitmentLexicon(draft, ctx.toolResults);
   if (!commitment.ok) return commitment;
+  const discountPercent = discountPercentIntegrity(draft, ctx.toolResults);
+  if (!discountPercent.ok) return discountPercent;
+  const couponCode = couponCodeIntegrity(draft, ctx.customerMessages ?? []);
+  if (!couponCode.ok) return couponCode;
   const disclosure = disclosureIntegrity(draft);
   if (!disclosure.ok) return disclosure;
   return { ok: true };
