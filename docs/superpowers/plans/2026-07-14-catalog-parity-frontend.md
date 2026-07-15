@@ -28,7 +28,7 @@
 - zod is v4 (`z.strictObject`, `z.uuid()`, `z.url()`, `{ error: … }` messages) — not v3 idioms.
 - Component tests are colocated pure-logic tests: `src/**/*.test.ts` next to the module (the vitest include pattern; `.test.tsx` files are NOT picked up — do not write DOM tests).
 - **Baselines:** before Task 1, run the web suite once with the prefix above and record the passing count (post-Plan-A it is ≥ 208; the exact number depends on Plan A). Every later run must be ≥ that baseline plus the tests this plan has added so far. Full-suite gates (`pnpm test:isolation`, build) run in Task 10.
-- Money is `numeric(12,2)` strings end-to-end. The UI never does float arithmetic on prices: display selection (min/max) compares integer cents via the `moneyCents` helper (Task 1); all money math (effective prices, adjustments, totals) is server-side and merely displayed.
+- Money is `numeric(12,2)` strings end-to-end. The UI never does float arithmetic on prices AND never selects or derives a displayed price range client-side: the list/detail min–max is the SERVER-computed per-product `priceRange` (Plan A canonical §6, §2/§7 effective-now) and per-variant `effectivePrice`/`onSale`, rendered verbatim (Plan A owns all money math — effective prices, adjustments, totals — the UI only displays). The `moneyCents` integer-cents parser (Task 1) is retained as a utility for non-money integer comparisons only.
 - DESIGN.md is the brand contract, enforced in every component: **flat** (1px `border-border` + surface step, zero box-shadows), **one filled accent action per view** (`Button variant="brand"` — everything else `default`/`outline`/`ghost`), `tabular-nums`/mono for every meaningful number, warm neutrals, `focus-visible:ring-2 focus-visible:ring-ring` on every interactive element, loading skeletons (`Skeleton`), empty states with guidance, `prefers-reduced-motion` already globally guarded, mobile-responsive (tables get `overflow-x-auto`, toolbars wrap).
 - Subagents commit per task on the current branch (the orchestrator reviews between tasks); commit messages end with `Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>`.
 - **Deploy is NOT part of this plan.** Build + restart happen after review, by the user/orchestrator.
@@ -43,7 +43,8 @@
 | `GET/POST /api/admin/promotions`, `PATCH/DELETE /api/admin/promotions/[id]` | promotions manager |
 | `GET /api/admin/products` (+ filters `status, categoryId, brandId, tagId, stock, source` and sort params), `GET/PATCH/DELETE /api/admin/products/[id]`, `POST /api/admin/products` | list + editor (GET-by-id already exists on disk — verified in `apps/web/src/app/api/admin/products/[id]/route.ts`) |
 | `POST /api/admin/products/images` (multipart `file`; 503 `uploads_not_configured` when the `UPLOADS_S3_*` gate is off; returns `{ url }`) | Media card |
-| `GET/PUT/DELETE /api/admin/translations`, `POST /api/admin/translate/preview` | Translations card |
+| `GET /api/admin/uploads/config` → `{ productImages: boolean }` (side-effect-free gate probe; no rate-limit consumption) | Media card (editor-mount probe) |
+| `GET/PUT/DELETE /api/admin/translations` (GET → `{ translations }`; PUT body `{ locale, field, text }`; DELETE `?…&locale=&field=`), `POST /api/admin/translate/preview` | Translations card |
 | `PATCH /api/admin/tenant` (settings gains `locales`) | Translations card locale editor |
 
 **Contract-reconciliation rule (applies to every task):** the spec fixes routes and semantics but not every envelope key. Each task's first implementation step names the shipped Plan A files to read (route + core schema) and requires aligning the lib module's field names to them — components never touch wire shapes directly. Payload types for products come from `@chaty/core/products` (`CreateProductInput`/`UpdateProductInput` — Plan A extended these zod schemas, so `typecheck` fails loudly on any drift in `form-model.ts`). Where this plan had to assume a key name, the assumption is marked `// RECONCILE:` in the code and listed in the task's Step 1.
@@ -234,6 +235,7 @@ function product(variants: AdminVariant[]): AdminProduct {
     externalButtonText: null,
     ratingAvg: null,
     ratingCount: null,
+    priceRange: null,
     updatedAt: "2026-07-14T00:00:00.000Z",
     variants,
   };
@@ -252,11 +254,12 @@ describe("moneyCents", () => {
 });
 
 describe("displayPriceRange", () => {
-  it("prefers server-computed effectivePrice and flags onSale", () => {
+  it("renders the server-computed priceRange and folds onSale over active variants", () => {
     const p = product([
       variant({ id: "v1", price: "20.00", effectivePrice: "15.00", onSale: true }),
       variant({ id: "v2", price: "30.00", effectivePrice: "30.00" }),
     ]);
+    p.priceRange = { min: "15.00", max: "30.00" };
     expect(displayPriceRange(p)).toEqual({
       min: "15.00",
       max: "30.00",
@@ -264,11 +267,12 @@ describe("displayPriceRange", () => {
     });
   });
 
-  it("falls back to base price when effectivePrice is absent, skips inactive variants", () => {
+  it("ignores an inactive variant's sale flag when folding onSale", () => {
     const p = product([
-      variant({ id: "v1", price: "20.00" }),
-      variant({ id: "v2", price: "5.00", active: false }),
+      variant({ id: "v1", price: "20.00", effectivePrice: "20.00" }),
+      variant({ id: "v2", price: "5.00", effectivePrice: "5.00", active: false, onSale: true }),
     ]);
+    p.priceRange = { min: "20.00", max: "20.00" };
     expect(displayPriceRange(p)).toEqual({
       min: "20.00",
       max: "20.00",
@@ -276,8 +280,10 @@ describe("displayPriceRange", () => {
     });
   });
 
-  it("returns nulls for a product with no active variants", () => {
-    expect(displayPriceRange(product([]))).toEqual({
+  it("renders nulls when the server returns no range (no priced active variants)", () => {
+    const p = product([]);
+    p.priceRange = null;
+    expect(displayPriceRange(p)).toEqual({
       min: null,
       max: null,
       onSale: false,
@@ -618,13 +624,14 @@ export interface ProductTagLink {
 }
 
 export interface ProductRelation {
-  relatedProductId: string;
-  /** Serialized by the route for display (name of the target). RECONCILE. */
-  relatedProductName?: string;
   relation: RelationType;
-  position: number;
-  qty: number | null;
+  relatedProductId: string;
+  /** Target product name — serialized by the admin product GET (Plan A canonical §6). */
+  relatedProductName: string;
   source: string;
+  position: number;
+  /** null except bundle_item (Plan A canonical §6). */
+  qty: number | null;
 }
 
 export interface AdminVariant {
@@ -646,7 +653,7 @@ export interface AdminVariant {
   /** null = inherit the tenant allow_backorders setting (SPEC v1.3 §1). */
   backorderPolicy: BackorderPolicy | null;
   tiers: PriceTier[];
-  /** Server-computed effectiveUnitPrice(now, qty 1) — §2: lists render effective-now. RECONCILE. */
+  /** Server-computed effective-now unit price (effectiveUnitPrice at qty 1) — Plan A canonical §6; render, never recompute. */
   effectivePrice: string | null;
   onSale: boolean;
   currency: string;
@@ -679,9 +686,11 @@ export interface AdminProduct {
   status: ProductStatus;
   source: string;
   externalId: string | null;
-  /** Filter-only per SPEC §4 — never display; derive shown prices from variants. */
+  /** Filter-only per SPEC §4 — never display; the shown range is `priceRange` below. */
   priceMin: string | null;
   priceMax: string | null;
+  /** Server-computed effective-now range (Plan A canonical §6, §2/§7) — rendered verbatim; the UI never derives a money range. null when the product has no priced active variants. */
+  priceRange: { min: string; max: string } | null;
   currency: string;
   slug: string | null;
   metaTitle: string | null;
@@ -765,29 +774,24 @@ export function moneyCents(value: string): number | null {
 }
 
 /**
- * Displayed price range across ACTIVE variants. Prefers the server-computed
- * effective-now price (§2 — admin lists must never render the stored
- * price_min/max bounds); falls back to the base price when the field is
- * absent. Selection compares integer cents; original strings are displayed.
+ * Displayed price range for the list/detail row. Plan A canonical §6 (§2/§7):
+ * the effective-now range is SERVER-computed (per-product `priceRange`, derived
+ * from effective prices) and rendered verbatim — the UI never selects or derives
+ * a money range client-side, and never falls back to the stored price_min/max.
+ * `onSale` folds the server per-variant `onSale` flags over ACTIVE variants
+ * (a boolean OR — not money math).
  */
 export function displayPriceRange(product: AdminProduct): {
   min: string | null;
   max: string | null;
   onSale: boolean;
 } {
-  let min: string | null = null;
-  let max: string | null = null;
-  let onSale = false;
-  for (const variant of product.variants) {
-    if (!variant.active) continue;
-    const shown = variant.effectivePrice ?? variant.price;
-    const cents = moneyCents(shown);
-    if (cents === null) continue;
-    if (variant.onSale) onSale = true;
-    if (min === null || cents < moneyCents(min)!) min = shown;
-    if (max === null || cents > moneyCents(max)!) max = shown;
-  }
-  return { min, max, onSale };
+  const onSale = product.variants.some((v) => v.active && v.onSale);
+  return {
+    min: product.priceRange?.min ?? null,
+    max: product.priceRange?.max ?? null,
+    onSale,
+  };
 }
 
 /** Aggregate stock across active variants (plain integer math — not money). */
@@ -1994,7 +1998,7 @@ export function ProductsClient() {
 }
 ```
 
-Note: `ProductFormDialog` and `DeactivateDialog` are no longer imported anywhere after this rewrite; the files stay on disk (still typechecked) until Task 10 deletes them. `variantPriceRange` was deleted from `lib/products.ts` in Step 6 — confirm nothing else imports it: `grep -rn "variantPriceRange" apps/web/src` must return nothing.
+Note: after this rewrite `DeactivateDialog` is no longer imported anywhere; `ProductFormDialog` is STILL imported by onboarding's `apps/web/src/components/onboarding/step-products.tsx` (this task does not touch onboarding). Both dialog files stay on disk (still typechecked) until Task 10, which first rewires `step-products.tsx` to `/products/new` (Task 10 Step 4b) and then deletes them. `variantPriceRange` was deleted from `lib/products.ts` in Step 6 — confirm nothing else imports it: `grep -rn "variantPriceRange" apps/web/src` must return nothing.
 
 - [ ] **Step 15: Typecheck + web suite**
 
@@ -2022,7 +2026,7 @@ Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>"
 ### Task 2: Full-page editor skeleton — form model, Essentials + Organization cards
 
 **Files:**
-- Create: `apps/web/src/lib/format.ts` additions (datetime-local ⇄ ISO helpers)
+- Modify: `apps/web/src/lib/format.ts` (APPEND `localInputFromIso`/`isoFromLocalInput`; the file already exists — keep every existing export, `formatPriceRange`/`formatPrice`/`formatRelativeTime`/`CURRENCIES`/`Currency` are load-bearing across orders/billing/conversations/products)
 - Create: `apps/web/src/lib/format.test.ts`
 - Create: `apps/web/src/components/products/editor/variants-model.ts` (pure option/matrix helpers, lifted from the old dialog)
 - Create: `apps/web/src/components/products/editor/variants-model.test.ts`
@@ -2041,7 +2045,7 @@ Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>"
 **Interfaces:**
 - Consumes: Task 1's `lib/products.ts`/`lib/catalog.ts`/`lib/catalog-tree.ts`; `CreateProductInput`/`UpdateProductInput` (type-only, from `@chaty/core/products` — post-Plan-A these include every §6 field); `FormField` (`@/components/form-field`); existing GET `/api/admin/products/[id]` (verified on disk).
 - Produces (Tasks 3-6 register fields on THIS form and mount cards into THIS frame):
-  - `form-model.ts`: `productEditorSchema`, `ProductEditorValues` (complete — every card's fields exist from this task on), `EditorImageRow { url: string; alt: string; variantKey: string | null }`, `EditorTierRow { minQty: string; unitPrice: string }`, `EditorVariantRow`, `EditorAttributeRow { key: string; value: string }`, `newProductValues()`, `valuesFromProduct(p: AdminProduct)`, `buildCreatePayload(v): CreateProductInput`, `buildPatchPayload(v, opts: PatchBuildOptions): UpdateProductInput`, `PatchBuildOptions { applyShippingToAllVariants: boolean; applyBackorderToAllVariants: boolean }`, `PRICE_RE`, `INT_RE`.
+  - `form-model.ts`: `productEditorSchema`, `ProductEditorValues` (complete — every card's fields exist from this task on), `EditorImageRow { url: string; alt: string; variantKey: string | null }`, `EditorTierRow { minQty: string; unitPrice: string }`, `EditorVariantRow`, `EditorAttributeRow { key: string; value: string }`, `newProductValues()`, `valuesFromProduct(p: AdminProduct)`, `buildCreatePayload(v): CreateProductInput`, `buildPatchPayload(v, opts: PatchBuildOptions): UpdateProductInput`, `PatchBuildOptions { applyShippingToAllVariants: boolean; applyBackorderToAllVariants: boolean }`, `PRICE_RE`, `INT_RE`. **Plan A canonical §6 PATCH shape:** `buildPatchPayload` emits `categoryIds[]` (index 0 = primary category), `tagIds[]`, ordered `images[]` (array order = position, server rewrites), and per-variant `tiers[]` — NOT `categories:[{id,isPrimary}]`/`tags`.
   - `product-editor.tsx`: `<ProductEditor productId={string | null} />` — `null` = create mode; exposes an internal `EditorCardProps { form: UseFormReturn<ProductEditorValues>; product: AdminProduct | null }` type imported by every card.
   - `lib/products.ts`: `getProductById(id: string): Promise<AdminProduct>`.
   - `lib/format.ts`: `localInputFromIso(iso: string | null): string`, `isoFromLocalInput(local: string): string | null`.
@@ -2049,7 +2053,7 @@ Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>"
 
 - [ ] **Step 1: Reconcile against shipped code**
 
-Read `packages/core/src/products/service.ts` — the extended `createProductInputSchema` / `updateProductInputSchema` (exact key names for `categories`, `brandId`, `tags`, `images`, `relations`, per-variant `tiers`, and the new scalar columns). This plan assumes: `categories: Array<{ id: string; isPrimary: boolean }>`, `tags: string[]` (tag ids), `images: Array<{ url: string; alt?: string | null; position: number; variantId?: string | null }>`, `variants[n].tiers: Array<{ minQty: number; unitPrice: string }>` (`// RECONCILE` marks). Because `buildCreatePayload`/`buildPatchPayload` return the CORE types, `pnpm --filter @chaty/web typecheck` fails on any mismatch — align `form-model.ts` mappers, nothing else.
+Read `packages/core/src/products/service.ts` — the extended `createProductInputSchema` / `updateProductInputSchema` (exact key names for `categoryIds`, `brandId`, `tagIds`, `images`, `relations`, per-variant `tiers`, and the new scalar columns). Plan A canonical §6 shapes: `categoryIds: string[]` (**index 0 = primary category** — NOT `categories:[{id,isPrimary}]`), `tagIds: string[]` (tag ids — NOT `tags`), `images: Array<{ url: string; alt?: string | null; position: number; variantId?: string | null }>` (ordered; server rewrites positions), `variants[n].tiers: Array<{ minQty: number; unitPrice: string }>`. Because `buildCreatePayload`/`buildPatchPayload` return the CORE types, `pnpm --filter @chaty/web typecheck` fails on any mismatch — align `form-model.ts` mappers, nothing else.
 
 - [ ] **Step 2: Write the failing tests**
 
@@ -2272,11 +2276,9 @@ describe("valuesFromProduct → buildPatchPayload round-trip (simple product)", 
     });
     expect(patch.status).toBe("active");
     expect(patch.brandId).toBe("brand-1");
-    expect(patch.categories).toEqual([
-      { id: "cat-1", isPrimary: true },
-      { id: "cat-2", isPrimary: false },
-    ]);
-    expect(patch.tags).toEqual(["tag-1"]);
+    // categoryIds[0] is the primary (cat-1); the rest follow in their existing order.
+    expect(patch.categoryIds).toEqual(["cat-1", "cat-2"]);
+    expect(patch.tagIds).toEqual(["tag-1"]);
     // Gallery rows (variantId null, positions 0..n) + the simple variant's image row.
     expect(patch.images).toEqual([
       { url: "https://x/1.jpg", alt: "front", position: 0, variantId: null },
@@ -2314,7 +2316,7 @@ describe("create payload (basics only — POST contract is the pre-v1.3 shape)",
     expect(create.variants).toEqual([
       { price: "9.99", sku: null, stockQty: null },
     ]);
-    expect("categories" in create).toBe(false);
+    expect("categoryIds" in create).toBe(false);
   });
 });
 ```
@@ -2922,12 +2924,14 @@ export function buildPatchPayload(
     description: values.description,
     status: values.status,
     brandId: emptyToNull(values.brandId),
-    categories: values.categoryIds.map((id) => ({
-      id,
-      isPrimary:
-        id === (values.primaryCategoryId || values.categoryIds[0] || ""),
-    })),
-    tags: values.tagIds,
+    // Plan A canonical §6: categoryIds[] with index 0 = primary (NOT categories:[{id,isPrimary}]).
+    categoryIds: ((): string[] => {
+      const primary = values.primaryCategoryId || values.categoryIds[0] || "";
+      return primary === ""
+        ? values.categoryIds
+        : [primary, ...values.categoryIds.filter((id) => id !== primary)];
+    })(),
+    tagIds: values.tagIds,
     images: [...galleryImages, ...variantImages],
     url: emptyToNull(values.url),
     slug: emptyToNull(values.slug),
@@ -3893,18 +3897,19 @@ Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>"
 
 **Files:**
 - Modify: `apps/web/src/lib/catalog.ts` (add `probeUploadsGate`, `uploadProductImage`)
+- Modify: `apps/web/src/lib/api.ts` (skip the JSON `Content-Type` for `FormData` bodies so the multipart upload flows through `apiFetch` and carries the `X-Chaty-Workspace` assert header)
 - Create: `apps/web/src/components/products/editor/media-model.ts` (pure reorder helpers)
 - Create: `apps/web/src/components/products/editor/media-model.test.ts`
 - Create: `apps/web/src/components/products/editor/card-media.tsx`
 - Modify: `apps/web/src/components/products/editor/product-editor.tsx` (mount the card)
 
 **Interfaces:**
-- Consumes: `EditorCardProps` (Task 2), form field `images: EditorImageRow[]`; Plan A's `POST /api/admin/products/images` (multipart `file` → `{ url }`, 503 `uploads_not_configured` when the S3 gate is off — gate is checked FIRST, before file validation, same as `/v1/upload`'s step 0).
+- Consumes: `EditorCardProps` (Task 2), form field `images: EditorImageRow[]`; Plan A's `POST /api/admin/products/images` (multipart `file` → `{ url }`, 503 `uploads_not_configured` when the S3 gate is off) and `GET /api/admin/uploads/config` → `{ productImages: boolean }` (Plan A canonical §6 — side-effect-free gate probe, no rate-limit consumption); existing `apiFetch`/`setAssertedWorkspace` (`@/lib/api`).
 - Produces: `probeUploadsGate(): Promise<boolean>`, `uploadProductImage(file: File): Promise<{ url: string }>`, `moveItem<T>(list: T[], from: number, to: number): T[]`, `<CardMedia />` mounted in the editor.
 
 - [ ] **Step 1: Reconcile**
 
-Read Plan A's `apps/web/src/app/api/admin/products/images/route.ts`: confirm the multipart field name (`file`), the success shape (`{ url }`), and that the gate check precedes body validation (the probe below depends on it; if the shipped route validates the file first, replace the probe with: attempt-based detection — start `enabled`, flip to disabled with the hint when a real upload 503s `uploads_not_configured`).
+Read Plan A's `apps/web/src/app/api/admin/products/images/route.ts` (confirm multipart field `file`, success `{ url }`, 503 `uploads_not_configured` when the gate is off) and `apps/web/src/app/api/admin/uploads/config/route.ts` (Plan A canonical §6: `GET` → `{ productImages: boolean }`, side-effect-free, no rate-limit consumption — this is the editor-mount gate probe, NOT an empty POST). Also read `apps/web/src/lib/api.ts` `apiFetch`: it forces `Content-Type: application/json` on any body, which breaks `FormData` — Step 4 fixes that so the upload flows through `apiFetch` and carries the `X-Chaty-Workspace` stale-tab assert header like every other admin write (and gets apiFetch's `workspace_changed` reload for free).
 
 - [ ] **Step 2: Failing test for the pure move helper**
 
@@ -3948,45 +3953,55 @@ export function moveItem<T>(list: T[], from: number, to: number): T[] {
 
 Run the test again → Expected: PASS.
 
-- [ ] **Step 4: Add the upload client to `apps/web/src/lib/catalog.ts`**
+- [ ] **Step 4: `apiFetch` FormData fix (`lib/api.ts`) + upload client (`lib/catalog.ts`)**
+
+First, in `apps/web/src/lib/api.ts`, change `apiFetch`'s header block so a `FormData` body does NOT get a JSON `Content-Type` (the browser must write the multipart boundary itself); the `X-Chaty-Workspace` assert header and the `workspace_changed` reload are untouched:
 
 ```ts
+    headers: {
+      ...(init?.body && !(init.body instanceof FormData)
+        ? { "Content-Type": "application/json" }
+        : {}),
+      ...(assertedWorkspaceId
+        ? { "X-Chaty-Workspace": assertedWorkspaceId }
+        : {}),
+      ...init?.headers,
+    },
+```
+
+Then add the upload client + gate probe to `apps/web/src/lib/catalog.ts`:
+
+```ts
+import { apiFetch } from "@/lib/api"; // merge into the existing import from "@/lib/api"
+
 /**
  * §6 catalog image upload — POST /api/admin/products/images (multipart).
- * Raw fetch (apiFetch would set a JSON Content-Type; FormData must set its
- * own boundary). Returns the durable canonical object URL.
+ * Routed through `apiFetch` so the `X-Chaty-Workspace` stale-tab assert header
+ * rides along like every other admin write (and a `workspace_changed` 409
+ * triggers apiFetch's reload). `apiFetch` skips the JSON Content-Type for
+ * FormData (Step 4 above), so the browser sets the multipart boundary itself.
  */
-import { readApiError } from "@/lib/api"; // merge into the existing import from "@/lib/api"
-
 export async function uploadProductImage(file: File): Promise<{ url: string }> {
   const body = new FormData();
   body.append("file", file);
-  const response = await fetch("/api/admin/products/images", {
+  return apiFetch<{ url: string }>("/api/admin/products/images", {
     method: "POST",
     body,
   });
-  if (!response.ok) throw await readApiError(response);
-  return (await response.json()) as { url: string };
 }
 
 /**
- * Uploads-gate probe: the route checks the UPLOADS_S3_* gate BEFORE reading
- * the body (step 0, same as /v1/upload), so an empty POST answers
- * 503 uploads_not_configured when off and 400 (missing/invalid file) when on.
- * Deterministic, no extra endpoint. Fail-open to "enabled" on network errors —
- * a real upload attempt still surfaces the 503 hint.
+ * Uploads-gate probe — Plan A canonical §6: GET /api/admin/uploads/config →
+ * { productImages }. Side-effect-free (no rate-limit consumption, unlike a
+ * POST), so it is safe on every editor mount. Fail-open to "enabled" on a
+ * network error — a real upload attempt still surfaces the 503 hint.
  */
 export async function probeUploadsGate(): Promise<boolean> {
   try {
-    const response = await fetch("/api/admin/products/images", {
-      method: "POST",
-      body: new FormData(),
-    });
-    if (response.status !== 503) return true;
-    const body = (await response.json().catch(() => null)) as {
-      error?: string;
-    } | null;
-    return body?.error !== "uploads_not_configured";
+    const { productImages } = await apiFetch<{ productImages: boolean }>(
+      "/api/admin/uploads/config",
+    );
+    return productImages;
   } catch {
     return true;
   }
@@ -4230,7 +4245,7 @@ In `product-editor.tsx`, add `import { CardMedia } from "./card-media";` and rep
 Run: typecheck + full web suite (Global Constraints prefix). Expected: clean; +2 media-model tests.
 
 ```bash
-git add apps/web/src/lib/catalog.ts apps/web/src/components/products/editor
+git add apps/web/src/lib/catalog.ts apps/web/src/lib/api.ts apps/web/src/components/products/editor
 git commit -m "feat(web): Media card — gallery reorder, alt text, URL add, S3-gated upload
 
 Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>"
@@ -5205,7 +5220,7 @@ Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>"
 
 - [ ] **Step 1: Reconcile + failing tests**
 
-Read Plan A's `apps/web/src/app/api/admin/translations/route.ts` (assumed: GET query `entityType`+`entityId` → `{ items: TranslationRow[] }`; PUT body `{ entityType, entityId, locale, field, text }`; DELETE body `{ entityType, entityId, locale, field }`) and the relations key names in the PATCH schema (assumed `relations: Array<{ relatedProductId, relation, position, qty? }>` replacing MANUAL rows only — synced rows are sync-owned, §3 run-tagged).
+Read Plan A's `apps/web/src/app/api/admin/translations/route.ts` — Plan A canonical §6: GET query `entityType`+`entityId` → `{ translations: TranslationRow[] }` (NOT `{ items }`); PUT `?entityType=&entityId=` with body `{ locale, field, text }` → the upserted manual row `{ locale, field, text, source, updatedAt }`; DELETE `?entityType=&entityId=&locale=&field=` (query params, no body) → `{ ok }`. Relations are written via the products PATCH `relations: Array<{ relatedProductId, relation, position, qty? }>`, replacing MANUAL rows only (synced rows are sync-owned, §3 run-tagged).
 
 Create `apps/web/src/lib/translations.test.ts`:
 
@@ -5267,9 +5282,11 @@ Run (prefix): `pnpm --filter @chaty/web test -- translations` → Expected: FAIL
 ```ts
 /**
  * Client contract for §6 translations + the tenant `locales` setting (§5).
- *   GET    /api/admin/translations?entityType=&entityId=  → { items }
- *   PUT    /api/admin/translations   (manual override; source='manual')
- *   DELETE /api/admin/translations   (revert to machine — regenerated by the
+ *   GET    /api/admin/translations?entityType=&entityId=  → { translations }
+ *   PUT    /api/admin/translations?entityType=&entityId=  body { locale, field, text }
+ *                                     (manual override; source='manual')
+ *   DELETE /api/admin/translations?entityType=&entityId=&locale=&field=
+ *                                     (revert to machine — regenerated by the
  *                                     catalog-translate job on the next run)
  */
 import { apiFetch } from "@/lib/api";
@@ -5291,9 +5308,11 @@ export interface TranslationRow {
 export function listTranslations(
   entityType: TranslationEntityType,
   entityId: string,
-): Promise<{ items: TranslationRow[] }> {
+): Promise<{ translations: TranslationRow[] }> {
   const qs = new URLSearchParams({ entityType, entityId });
-  return apiFetch<{ items: TranslationRow[] }>(`/api/admin/translations?${qs}`);
+  return apiFetch<{ translations: TranslationRow[] }>(
+    `/api/admin/translations?${qs}`,
+  );
 }
 
 export interface TranslationKeyInput {
@@ -5306,18 +5325,33 @@ export interface TranslationKeyInput {
 export function putTranslation(
   input: TranslationKeyInput & { text: string },
 ): Promise<TranslationRow> {
-  return apiFetch<TranslationRow>("/api/admin/translations", {
+  // Plan A canonical §6: entity in the query, body is exactly { locale, field, text }.
+  const qs = new URLSearchParams({
+    entityType: input.entityType,
+    entityId: input.entityId,
+  });
+  return apiFetch<TranslationRow>(`/api/admin/translations?${qs}`, {
     method: "PUT",
-    body: JSON.stringify(input),
+    body: JSON.stringify({
+      locale: input.locale,
+      field: input.field,
+      text: input.text,
+    }),
   });
 }
 
 export function deleteTranslation(
   input: TranslationKeyInput,
 ): Promise<{ ok: boolean }> {
-  return apiFetch<{ ok: boolean }>("/api/admin/translations", {
+  // Plan A canonical §6: DELETE identifies the row entirely by query params (no body).
+  const qs = new URLSearchParams({
+    entityType: input.entityType,
+    entityId: input.entityId,
+    locale: input.locale,
+    field: input.field,
+  });
+  return apiFetch<{ ok: boolean }>(`/api/admin/translations?${qs}`, {
     method: "DELETE",
-    body: JSON.stringify(input),
   });
 }
 
@@ -5438,8 +5472,9 @@ export function CardRelated({ product }: EditorCardProps) {
     );
   }
 
-  const manual = product.relations.filter((r) => r.source === "manual");
-  const synced = product.relations.filter((r) => r.source !== "manual");
+  const relations = product.relations ?? []; // defense-in-depth: missing key → empty render, never a TypeError
+  const manual = relations.filter((r) => r.source === "manual");
+  const synced = relations.filter((r) => r.source !== "manual");
   const current = manual.filter((r) => r.relation === tab);
   const currentIds = new Set(current.map((r) => r.relatedProductId));
 
@@ -5979,7 +6014,7 @@ export function CardTranslations({ product }: EditorCardProps) {
     );
   }
 
-  const grouped = groupTranslations(translationsQuery.data?.items ?? [], locales);
+  const grouped = groupTranslations(translationsQuery.data?.translations ?? [], locales);
 
   return (
     <Card>
@@ -6816,7 +6851,7 @@ Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>"
 
 - [ ] **Step 1: Reconcile + failing tests**
 
-Read Plan A's `apps/web/src/app/api/admin/promotions/route.ts` + the promotions zod schemas in core (§1/§2): row fields assumed camelCase (`appliesTo`, `startsAt`, `endsAt`), `config`/`applies_to` INNER keys snake_case exactly as §2 writes them (`buy_qty`, `get_percent`, `min_subtotal`…). Adjust `lib/promotions.ts` only.
+Read Plan A's `apps/web/src/app/api/admin/promotions/route.ts` + the promotions zod schemas in core: row fields are camelCase (`appliesTo`, `startsAt`, `endsAt`) AND — Plan A canonical §6 — the `config` INNER keys are **camelCase** too (`buyQty`, `buyScope`, `getQty`, `getScope`, `getPercent`, `minSubtotal`), matching Plan A's `z.strictObject` config schemas and the pricing engine. The scope object is `{ scope, ids? }`. These camelCase keys appear in `lib/promotions.ts` (`BxgyConfig`/`PromotionConfig`/`promoSummary`) AND `promotion-dialog.tsx` (`draftFrom`/`buildInput`) AND `lib/promotions.test.ts` — keep all three consistent.
 
 Create `apps/web/src/lib/promotions.test.ts`:
 
@@ -6837,16 +6872,16 @@ describe("promoSummary", () => {
     );
     expect(
       promoSummary("bxgy", {
-        buy_qty: 2,
-        buy_scope: { scope: "all" },
-        get_qty: 1,
-        get_scope: { scope: "all" },
-        get_percent: 100,
+        buyQty: 2,
+        buyScope: { scope: "all" },
+        getQty: 1,
+        getScope: { scope: "all" },
+        getPercent: 100,
       }),
     ).toBe("Buy 2, get 1 at 100% off");
     expect(promoSummary("cart_percent", { percent: 10 })).toBe("10% off the cart");
     expect(
-      promoSummary("cart_percent", { percent: 10, min_subtotal: "100.00", currency: "GEL" }),
+      promoSummary("cart_percent", { percent: 10, minSubtotal: "100.00", currency: "GEL" }),
     ).toBe("10% off the cart over 100.00 GEL");
     expect(
       promoSummary("cart_amount", { amount: "15.00", currency: "GEL" }),
@@ -6927,19 +6962,19 @@ export type PromotionAppliesTo =
   | { scope: "brands"; ids: string[] };
 
 export interface BxgyConfig {
-  buy_qty: number;
-  buy_scope: PromotionAppliesTo;
-  get_qty: number;
-  get_scope: PromotionAppliesTo;
-  get_percent: number;
+  buyQty: number;
+  buyScope: PromotionAppliesTo;
+  getQty: number;
+  getScope: PromotionAppliesTo;
+  getPercent: number;
 }
 
 export type PromotionConfig =
   | { percent: number } // percent_off
   | { amount: string; currency: string } // amount_off
   | BxgyConfig
-  | { percent: number; min_subtotal?: string; currency?: string } // cart_percent
-  | { amount: string; currency: string; min_subtotal?: string } // cart_amount
+  | { percent: number; minSubtotal?: string; currency?: string } // cart_percent
+  | { amount: string; currency: string; minSubtotal?: string } // cart_amount
   | Record<string, never>; // free_shipping
 
 export interface Promotion {
@@ -7004,18 +7039,18 @@ export function promoSummary(type: PromotionType, config: PromotionConfig): stri
     }
     case "bxgy": {
       const c = config as BxgyConfig;
-      return `Buy ${c.buy_qty}, get ${c.get_qty} at ${c.get_percent}% off`;
+      return `Buy ${c.buyQty}, get ${c.getQty} at ${c.getPercent}% off`;
     }
     case "cart_percent": {
-      const c = config as { percent: number; min_subtotal?: string; currency?: string };
-      return c.min_subtotal
-        ? `${c.percent}% off the cart over ${c.min_subtotal} ${c.currency ?? ""}`.trim()
+      const c = config as { percent: number; minSubtotal?: string; currency?: string };
+      return c.minSubtotal
+        ? `${c.percent}% off the cart over ${c.minSubtotal} ${c.currency ?? ""}`.trim()
         : `${c.percent}% off the cart`;
     }
     case "cart_amount": {
-      const c = config as { amount: string; currency: string; min_subtotal?: string };
-      return c.min_subtotal
-        ? `${c.amount} ${c.currency} off the cart over ${c.min_subtotal} ${c.currency}`
+      const c = config as { amount: string; currency: string; minSubtotal?: string };
+      return c.minSubtotal
+        ? `${c.amount} ${c.currency} off the cart over ${c.minSubtotal} ${c.currency}`
         : `${c.amount} ${c.currency} off the cart`;
     }
     case "free_shipping":
@@ -7045,7 +7080,7 @@ Run the test again → Expected: PASS.
 
 - [ ] **Step 3: Create `apps/web/src/components/promotions/scope-picker.tsx`**
 
-Shared by `applies_to`, `buy_scope`, and `get_scope`:
+Shared by `appliesTo`, `buyScope`, and `getScope`:
 
 ```tsx
 "use client";
@@ -7299,12 +7334,12 @@ function draftFrom(promotion: Promotion | null): DraftState {
     appliesTo: promotion?.appliesTo ?? { scope: "all" },
     percent: cfg["percent"] != null ? String(cfg["percent"]) : "",
     amount: typeof cfg["amount"] === "string" ? cfg["amount"] : "",
-    minSubtotal: typeof cfg["min_subtotal"] === "string" ? cfg["min_subtotal"] : "",
-    buyQty: cfg["buy_qty"] != null ? String(cfg["buy_qty"]) : "2",
-    getQty: cfg["get_qty"] != null ? String(cfg["get_qty"]) : "1",
-    getPercent: cfg["get_percent"] != null ? String(cfg["get_percent"]) : "100",
-    buyScope: (cfg["buy_scope"] as PromotionAppliesTo) ?? { scope: "all" },
-    getScope: (cfg["get_scope"] as PromotionAppliesTo) ?? { scope: "all" },
+    minSubtotal: typeof cfg["minSubtotal"] === "string" ? cfg["minSubtotal"] : "",
+    buyQty: cfg["buyQty"] != null ? String(cfg["buyQty"]) : "2",
+    getQty: cfg["getQty"] != null ? String(cfg["getQty"]) : "1",
+    getPercent: cfg["getPercent"] != null ? String(cfg["getPercent"]) : "100",
+    buyScope: (cfg["buyScope"] as PromotionAppliesTo) ?? { scope: "all" },
+    getScope: (cfg["getScope"] as PromotionAppliesTo) ?? { scope: "all" },
   };
 }
 
@@ -7337,11 +7372,11 @@ function buildInput(draft: DraftState, currency: string): PromotionInput | strin
       if (!(getQty >= 1)) return "Get quantity must be ≥ 1";
       if (!(getPercent >= 1 && getPercent <= 100)) return "Get % must be 1–100";
       config = {
-        buy_qty: buyQty,
-        buy_scope: draft.buyScope,
-        get_qty: getQty,
-        get_scope: draft.getScope,
-        get_percent: getPercent,
+        buyQty,
+        buyScope: draft.buyScope,
+        getQty,
+        getScope: draft.getScope,
+        getPercent,
       } satisfies BxgyConfig;
       break;
     }
@@ -7353,7 +7388,7 @@ function buildInput(draft: DraftState, currency: string): PromotionInput | strin
       config =
         draft.minSubtotal === ""
           ? { percent: p }
-          : { percent: p, min_subtotal: draft.minSubtotal, currency };
+          : { percent: p, minSubtotal: draft.minSubtotal, currency };
       break;
     }
     case "cart_amount": {
@@ -7363,7 +7398,7 @@ function buildInput(draft: DraftState, currency: string): PromotionInput | strin
       config = {
         amount: draft.amount,
         currency,
-        ...(draft.minSubtotal === "" ? {} : { min_subtotal: draft.minSubtotal }),
+        ...(draft.minSubtotal === "" ? {} : { minSubtotal: draft.minSubtotal }),
       };
       break;
     }
@@ -7994,6 +8029,7 @@ Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>"
 - Modify: `apps/web/src/components/products/csv-import-dialog.tsx` (copy: unit contract)
 - Create: `apps/web/src/components/products/editor/synced-banner.tsx`
 - Modify: `apps/web/src/components/products/editor/product-editor.tsx` (mount banner)
+- Modify: `apps/web/src/components/onboarding/step-products.tsx` (drop the retired `ProductFormDialog`; "Add manually" links to `/products/new`)
 - Delete: `apps/web/src/components/products/product-form-dialog.tsx`
 - Delete: `apps/web/src/components/products/deactivate-dialog.tsx`
 
@@ -8197,13 +8233,23 @@ export function SyncedBanner({ source }: { source: string }) {
 
 In `product-editor.tsx`: `import { SyncedBanner } from "./synced-banner";` and replace the Task 10 comment with `{product && <SyncedBanner source={product.source} />}`.
 
+- [ ] **Step 4b: Rewire onboarding's product step off the retired dialog**
+
+`apps/web/src/components/onboarding/step-products.tsx` still imports `ProductFormDialog` (line 8) and renders it (line 74) — Task 1 did NOT touch onboarding, so this is the last remaining importer and it must be rewired BEFORE the dialog can be deleted. Edit the file:
+- delete `import { ProductFormDialog } from "@/components/products/product-form-dialog";` and the now-unused `const [formOpen, setFormOpen] = React.useState(false);`;
+- delete the `<ProductFormDialog open={formOpen} onOpenChange={setFormOpen} product={null} />` render;
+- repoint the "Add manually" button to the full-page editor: add `import { useRouter } from "next/navigation";` and `import type { Route } from "next";`, `const router = useRouter();`, and set the button's `onClick={() => router.push("/products/new" as Route)}` (the same idiom the products-list empty state uses at Task 1 Steps — Task 2 created `/products/new`, so it exists by Task 10);
+- leave the `CsvImportDialog` usage and the product-count query untouched.
+
+Verify: `grep -n "ProductFormDialog" apps/web/src/components/onboarding/step-products.tsx` returns nothing, and `pnpm --filter @chaty/web typecheck` stays clean.
+
 - [ ] **Step 5: Delete the retired dialogs**
 
 ```bash
 git rm apps/web/src/components/products/product-form-dialog.tsx apps/web/src/components/products/deactivate-dialog.tsx
 grep -rn "ProductFormDialog\|DeactivateDialog\|product-form-dialog\|deactivate-dialog" /var/chaty/apps/web/src || echo CLEAN
 ```
-Expected: `CLEAN` (Task 1 removed the last imports).
+Expected: `CLEAN` (Step 4b rewired onboarding's `step-products.tsx` — the last `ProductFormDialog` importer — to `/products/new`; Task 1 removed the products-list importers).
 
 - [ ] **Step 6: Nav decision — verify, don't expand the rail**
 
@@ -8228,7 +8274,7 @@ Expected: typecheck clean; isolation fully green (this plan added no routes, so 
 - [ ] **Step 8: Commit**
 
 ```bash
-git add apps/web/src/lib/products.ts apps/web/src/lib/products-view.test.ts apps/web/src/components/products
+git add apps/web/src/lib/products.ts apps/web/src/lib/products-view.test.ts apps/web/src/components/products apps/web/src/components/onboarding/step-products.tsx
 git commit -m "feat(web): v1.3 CSV columns with explicit-unit headers, synced-product banner, retire dialog editor
 
 Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>"
@@ -8253,9 +8299,9 @@ Smoke script for the orchestrator (desktop + ~375px viewport): list filters/sort
 
 ## Spec ambiguities resolved while planning (carried into the tasks)
 
-1. **Envelope keys not pinned by §6** (categories `{tree}`, brands/tags/promotions/translations `{items}`, `productCount` on tree nodes, `relatedProductName`, per-variant `effectivePrice`/`onSale` on admin list rows): assumed per repo convention, marked `// RECONCILE`, and every task's Step 1 aligns the ONE lib module against the shipped Plan A code; payload shapes are typechecked against `@chaty/core` types so drift fails the gate loudly.
+1. **Envelope keys** — pinned by Plan A canonical §6: categories `{tree}`, brands/tags/promotions `{items}`, **translations `{translations}`** (PUT body `{locale,field,text}`; DELETE query `?…&locale=&field=`), per-product `priceRange` + per-variant `effectivePrice`/`onSale` on admin rows (rendered verbatim — the UI never derives a money range), `relatedProductName` on the product GET relations, and promotion `config` keys camelCase. `productCount` on tree nodes stays a repo-convention assumption (marked `// RECONCILE`), aligned in each task's Step 1; payload shapes are typechecked against `@chaty/core` types so drift fails the gate loudly.
 2. **POST vs PATCH surface**: §6 extends only PATCH with the v1.3 fields → create mode saves via a create-then-patch composite; a PATCH failure after a successful POST lands the merchant on the editor with their basics saved (never silent loss).
-3. **Uploads gate discovery**: no gate-report endpoint exists in §6 → a fileless POST probe distinguishes 503 `uploads_not_configured` (gate off) from 400 (gate on), because the route checks the gate first, "exactly like /v1/upload" (step 0). Fallback documented if the shipped route validates the body first.
+3. **Uploads gate discovery**: Plan A canonical §6 adds `GET /api/admin/uploads/config` → `{ productImages }` — a side-effect-free probe (no rate-limit consumption, unlike an empty POST) fired on editor mount. The upload itself routes through `apiFetch` (which now skips the JSON Content-Type for `FormData`) so the `X-Chaty-Workspace` assert header attaches like every other admin write.
 4. **Variable-product card-level fields** (backorder select, weight/dims live on VARIANTS in §1, but §7 puts them in Inventory/Shipping cards): for variable products they apply to every variant, and ONLY when the merchant actually edited them (react-hook-form dirtyFields → `PatchBuildOptions`), so synced per-variant values are never silently flattened by an unrelated save.
 5. **Variant images**: schema-wise a variant image is a `product_images` row with `variant_id` → the matrix image picker chooses among gallery URLs and the payload emits `{url, variantId, position: 0}` rows; unsaved (id-less) variant rows can't carry one yet, shown as "save first".
 6. **Per-variant sale windows and tiers** aren't in §7's matrix column list but are per-variant in §1 → they live in a per-row expander under the matrix (columns stay exactly price/sale/SKU/barcode/stock/image).
