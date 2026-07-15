@@ -106,7 +106,10 @@ describe("order confirmation token: replay-proof + tenant-bound (SPEC §11.3 / a
     });
     expect(preview.ok, JSON.stringify(preview)).toBe(true);
     if (!preview.ok) return; // narrow for TS
-    expect(preview.total).toBe("10.00");
+    // setup.ts seeds a store-wide auto-apply 10% percent_off promo per tenant
+    // (scope 'all', no code), so the §2 engine discounts this 10.00 line to 9.00
+    // in preview AND confirm — the token's payload hash binds that same total.
+    expect(preview.total).toBe("9.00");
     expect(preview.currency).toBe(TENANT_A.currency);
     token = preview.confirmationToken;
     expect(token.split(".")).toHaveLength(2); // base64url(payload).base64url(sig)
@@ -134,7 +137,8 @@ describe("order confirmation token: replay-proof + tenant-bound (SPEC §11.3 / a
     expect(first.ok, JSON.stringify(first)).toBe(true);
     if (first.ok) {
       expect(first.status).toBe("new");
-      expect(first.total).toBe("10.00");
+      expect(first.total).toBe("9.00"); // store-wide seed promo, see preview probe
+
       expect(first.orderId).toMatch(/^[0-9a-f-]{36}$/);
     }
   });
