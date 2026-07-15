@@ -20,6 +20,8 @@ const CORE_ERROR_STATUS: Record<CoreError["code"], number> = {
   conflict: 409,
   not_found: 404,
   config: 422,
+  /** v1.3: tree-integrity rejections (cycle / depth > 6) — spec §1 mandates 422 */
+  unprocessable: 422,
 };
 
 export async function withRouteErrors(

@@ -3,7 +3,7 @@
  * statuses (validation → 400, conflict → 409, not_found → 404, config → 422)
  * without string-matching messages.
  */
-export type CoreErrorCode = "validation" | "conflict" | "not_found" | "config";
+export type CoreErrorCode = "validation" | "conflict" | "not_found" | "config" | "unprocessable";
 
 export class CoreError extends Error {
   readonly code: CoreErrorCode;

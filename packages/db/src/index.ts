@@ -274,6 +274,38 @@ export async function claimProvisioning(tx: TenantTx, userId: string): Promise<v
   await tx.execute(sql`select set_config('app.user_id', ${parsed.data}, true)`);
 }
 
+/**
+ * v1.3 §1 category-tree guard. Call FIRST inside EVERY withTenant transaction
+ * that structurally mutates a tenant's category tree — create-with-parent,
+ * PATCH reparent, deleteCategory's child-reparent, and the §3 sync
+ * category-tree upsert alike. Takes pg_advisory_xact_lock on the per-tenant
+ * key 'chaty:cattree:<tenantId>' so tree mutations serialize per tenant: the
+ * post-lock ancestor re-read sees every committed reparent, making the depth-6
+ * cap and no-cycle invariant race-proof. Same READ COMMITTED precondition as
+ * claimProvisioning (per-statement snapshots are what make the post-lock
+ * re-read see the winner) — asserted fail-loud.
+ */
+export async function claimCategoryTree(tx: TenantTx, tenantId: string): Promise<void> {
+  const parsed = tenantIdSchema.safeParse(tenantId);
+  if (!parsed.success) {
+    throw new Error(
+      `claimCategoryTree: tenantId must be a UUID, received ${JSON.stringify(tenantId)}`,
+    );
+  }
+  const iso = await tx.execute(
+    sql`select current_setting('transaction_isolation') as level`,
+  );
+  const level = (iso.rows[0] as { level: string }).level;
+  if (level !== "read committed") {
+    throw new Error(
+      `claimCategoryTree requires READ COMMITTED (the post-lock ancestor re-read must see rows committed while blocked on the advisory lock); transaction_isolation=${level}`,
+    );
+  }
+  await tx.execute(
+    sql`select pg_advisory_xact_lock(hashtextextended(${"chaty:cattree:" + parsed.data}, 0))`,
+  );
+}
+
 // ---------------------------------------------------------------------------
 // §14.1 durable rate limiter — rate_counters (UNLOGGED, non-tenant, no RLS).
 // These run on the RLS-bound app pool but touch a table with NO RLS and NO

@@ -20,6 +20,7 @@ const CORE_ERROR_STATUS: Record<CoreError["code"], number> = {
   conflict: 409,
   not_found: 404,
   config: 422,
+  unprocessable: 422,
 };
 
 export async function withRouteErrors(

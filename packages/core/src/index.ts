@@ -63,3 +63,8 @@ export * from "./subscriptions/index";
 // Backs the admin end-users routes (apps/web) + the retention worker job. Rides
 // the root barrel (exports map frozen — same pattern as ./subscriptions).
 export * from "./pii/index";
+// Catalog taxonomy (v1.3 §1): the category-tree service (advisory-lock
+// integrity, slug suffixing, delete semantics) + the shared resolveCategoryFilter
+// / expandCategoryDescendantsTx helpers Tasks 5/6 reuse. Rides the root barrel
+// (exports map frozen — same pattern as ./orders, ./plans).
+export * from "./taxonomy/index";
