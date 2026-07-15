@@ -15,6 +15,7 @@
 import { categories, claimCategoryTree, withTenant, type TenantTx } from "@chaty/db";
 import { CoreError } from "../products/errors";
 import { drizzleOperators } from "../products/operators";
+import { stripIdFromPromotionsTx } from "./promotions-strip";
 import { categoryCreateSchema, categoryPatchSchema } from "./schemas";
 import { slugifyCatalogName } from "./slug";
 
@@ -184,35 +185,14 @@ async function assertTreeInvariantTx(
 /**
  * Strip `categoryId` from every promotions.applies_to (scope=categories) list;
  * a promotion whose id-list empties is deactivated. Returns the count emptied.
+ * Thin wrapper over the shared `stripIdFromPromotionsTx` (also used by brands).
  */
 async function stripCategoryFromPromotionsTx(
   tx: TenantTx,
   tenantId: string,
   categoryId: string,
 ): Promise<number> {
-  const { sql } = drizzleOperators(tx);
-  const res = await tx.execute(sql`
-    with hit as (
-      select id,
-             (applies_to - 'ids') ||
-               jsonb_build_object('ids',
-                 coalesce((select jsonb_agg(x) from jsonb_array_elements_text(applies_to->'ids') x
-                            where x <> ${categoryId}), '[]'::jsonb)) as next
-        from promotions
-       where tenant_id = ${tenantId}
-         and applies_to->>'scope' = 'categories'
-         and applies_to->'ids' ? ${categoryId}
-    )
-    update promotions p
-       set applies_to = hit.next,
-           active = case when hit.next->'ids' = '[]'::jsonb then false else p.active end,
-           updated_at = now()
-      from hit
-     where p.id = hit.id
-       and p.tenant_id = ${tenantId}
-   returning (hit.next->'ids' = '[]'::jsonb) as emptied
-  `);
-  return (res.rows as Array<{ emptied: boolean }>).filter((r) => r.emptied).length;
+  return stripIdFromPromotionsTx(tx, tenantId, "categories", categoryId);
 }
 
 /**
