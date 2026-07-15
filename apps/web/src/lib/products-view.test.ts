@@ -203,3 +203,45 @@ describe("buildProductListQuery", () => {
     expect([...qs.keys()].sort()).toEqual(["page", "pageSize"]);
   });
 });
+
+import { CSV_FIELDS, guessCsvField } from "./products";
+
+describe("v1.3 CSV mapping", () => {
+  it("exposes the new explicit-unit columns", () => {
+    const keys = CSV_FIELDS.map((f) => f.key);
+    for (const key of [
+      "tags",
+      "barcode",
+      "weight_g",
+      "length_mm",
+      "width_mm",
+      "height_mm",
+      "sale_price",
+      "sale_starts_at",
+      "sale_ends_at",
+      "status",
+      "min_order_qty",
+      "max_order_qty",
+      "qty_step",
+    ]) {
+      expect(keys).toContain(key);
+    }
+  });
+
+  it("guesses only unit-explicit headers for weight/dims — a bare 'weight' must NOT map (no conversion exists)", () => {
+    expect(guessCsvField("weight_g")).toBe("weight_g");
+    expect(guessCsvField("Weight (g)")).toBe("weight_g");
+    expect(guessCsvField("length_mm")).toBe("length_mm");
+    expect(guessCsvField("weight")).toBeNull();
+    expect(guessCsvField("length")).toBeNull();
+  });
+
+  it("guesses the other new columns", () => {
+    expect(guessCsvField("Tags")).toBe("tags");
+    expect(guessCsvField("GTIN")).toBe("barcode");
+    expect(guessCsvField("global_unique_id")).toBe("barcode");
+    expect(guessCsvField("Sale Price")).toBe("sale_price");
+    expect(guessCsvField("date_on_sale_from")).toBe("sale_starts_at");
+    expect(guessCsvField("Status")).toBe("status");
+  });
+});

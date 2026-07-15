@@ -408,12 +408,35 @@ export const CSV_FIELDS = [
   { key: "sku", label: "SKU", required: false },
   { key: "description", label: "Description", required: false },
   { key: "brand", label: "Brand", required: false },
-  { key: "category", label: "Category", required: false },
+  { key: "category", label: "Category path (Parent > Child)", required: false },
+  { key: "tags", label: "Tags (; separated)", required: false },
   { key: "stock_qty", label: "Stock quantity", required: false },
   { key: "image_url", label: "Image URL", required: false },
+  { key: "barcode", label: "Barcode / GTIN", required: false },
+  // Explicit-unit contract (§6): integer grams / millimeters, NO conversion —
+  // a non-integer or negative value is a per-row import error.
+  { key: "weight_g", label: "Weight (g, integer)", required: false },
+  { key: "length_mm", label: "Length (mm, integer)", required: false },
+  { key: "width_mm", label: "Width (mm, integer)", required: false },
+  { key: "height_mm", label: "Height (mm, integer)", required: false },
+  { key: "sale_price", label: "Sale price", required: false },
+  { key: "sale_starts_at", label: "Sale starts (ISO 8601)", required: false },
+  { key: "sale_ends_at", label: "Sale ends (ISO 8601)", required: false },
+  { key: "status", label: "Status (draft/active/archived)", required: false },
+  { key: "min_order_qty", label: "Min order qty", required: false },
+  { key: "max_order_qty", label: "Max order qty", required: false },
+  { key: "qty_step", label: "Qty step", required: false },
 ] as const;
 
 export type CsvField = (typeof CSV_FIELDS)[number]["key"];
+
+// Compile-time belt: every CSV_FIELDS key must exist on the core mapping
+// schema — a typo here fails typecheck, not an import at 2am.
+type _CsvKeysKnown = Exclude<CsvField, keyof ProductCsvMapping> extends never
+  ? true
+  : ["CSV_FIELDS key missing from core productCsvMappingSchema", Exclude<CsvField, keyof ProductCsvMapping>];
+const _csvKeysKnown: _CsvKeysKnown = true;
+void _csvKeysKnown;
 
 const HEADER_GUESSES: Record<string, CsvField> = {
   name: "name",
@@ -433,6 +456,9 @@ const HEADER_GUESSES: Record<string, CsvField> = {
   manufacturer: "brand",
   category: "category",
   categories: "category",
+  categorypath: "category",
+  tags: "tags",
+  tag: "tags",
   stock: "stock_qty",
   qty: "stock_qty",
   quantity: "stock_qty",
@@ -442,6 +468,28 @@ const HEADER_GUESSES: Record<string, CsvField> = {
   imageurl: "image_url",
   img: "image_url",
   picture: "image_url",
+  barcode: "barcode",
+  gtin: "barcode",
+  ean: "barcode",
+  upc: "barcode",
+  globaluniqueid: "barcode",
+  // Unit-explicit ONLY — a bare "weight"/"length" header is deliberately NOT
+  // guessed: chaty does no unit conversion, so mapping an unknown-unit column
+  // silently would corrupt data. The merchant must map it consciously.
+  weightg: "weight_g",
+  lengthmm: "length_mm",
+  widthmm: "width_mm",
+  heightmm: "height_mm",
+  saleprice: "sale_price",
+  specialprice: "sale_price",
+  salestartsat: "sale_starts_at",
+  dateonsalefrom: "sale_starts_at",
+  saleendsat: "sale_ends_at",
+  dateonsaleto: "sale_ends_at",
+  status: "status",
+  minorderqty: "min_order_qty",
+  maxorderqty: "max_order_qty",
+  qtystep: "qty_step",
 };
 
 /** Best-effort field guess for a CSV header ("Product Name" → "name"). */

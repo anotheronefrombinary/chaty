@@ -1,18 +1,19 @@
 "use client";
 
 import * as React from "react";
+import { useRouter } from "next/navigation";
+import type { Route } from "next";
 import { useQuery } from "@tanstack/react-query";
 import { FileSpreadsheet, Package, Plus } from "lucide-react";
 
 import { CsvImportDialog } from "@/components/products/csv-import-dialog";
-import { ProductFormDialog } from "@/components/products/product-form-dialog";
 import { Button } from "@/components/ui/button";
 import { listProducts } from "@/lib/products";
 import { StepCard, StepFooter, type StepProps } from "./step-shared";
 
 export function StepProducts({ onContinue, onBack }: StepProps) {
+  const router = useRouter();
   const [csvOpen, setCsvOpen] = React.useState(false);
-  const [formOpen, setFormOpen] = React.useState(false);
 
   const countQuery = useQuery({
     queryKey: ["products", { page: 1, pageSize: 1 }],
@@ -40,7 +41,7 @@ export function StepProducts({ onContinue, onBack }: StepProps) {
         </button>
         <button
           type="button"
-          onClick={() => setFormOpen(true)}
+          onClick={() => router.push("/products/new" as Route)}
           className="flex flex-col items-start gap-1.5 rounded-lg border border-border p-4 text-left transition-colors hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring"
         >
           <Plus className="size-5 text-primary" aria-hidden />
@@ -71,7 +72,6 @@ export function StepProducts({ onContinue, onBack }: StepProps) {
       />
 
       <CsvImportDialog open={csvOpen} onOpenChange={setCsvOpen} />
-      <ProductFormDialog open={formOpen} onOpenChange={setFormOpen} product={null} />
     </StepCard>
   );
 }

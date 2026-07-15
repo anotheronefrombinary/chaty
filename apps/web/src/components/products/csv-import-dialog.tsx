@@ -269,7 +269,9 @@ export function CsvImportDialog({ open, onOpenChange }: CsvImportDialogProps) {
               <span className="max-w-sm text-xs text-muted-foreground">
                 First row must be column headers. Rows import as simple
                 products in your workspace currency; re-imports update
-                existing products by SKU instead of duplicating them.
+                existing products by SKU. Weight and dimensions are integer
+                grams / millimeters — no unit conversion. Category takes a
+                path like “Shoes &gt; Boots”; tags are ;-separated.
               </span>
               <input
                 id="csv-file"

@@ -31,6 +31,7 @@ import { CardSeo } from "./card-seo";
 import { CardShipping } from "./card-shipping";
 import { CardTranslations } from "./card-translations";
 import { CardVariants } from "./card-variants";
+import { SyncedBanner } from "./synced-banner";
 import {
   buildCreatePayload,
   buildPatchPayload,
@@ -203,7 +204,7 @@ export function ProductEditor({ productId }: { productId: string | null }) {
         </Button>
       </div>
 
-      {/* Task 10 mounts <SyncedBanner source={product.source} /> here. */}
+      {product && <SyncedBanner source={product.source} />}
 
       <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
         <div className="flex min-w-0 flex-col gap-5">
