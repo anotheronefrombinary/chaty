@@ -44,6 +44,18 @@ export function translateDbError(error: unknown, context: string): never {
         }`,
       );
     }
+    // Belt (§8): a foreign-key violation should 404, never 500. In-tenant id
+    // resolution is the primary gate (FK checks BYPASS RLS); this catches any
+    // missed path so a bad nested id maps to not_found instead of a raw 500.
+    if (code === "23503") {
+      const constraint = (cursor as Error & { constraint?: unknown }).constraint;
+      throw new CoreError(
+        "not_found",
+        `${context}: referenced row does not exist${
+          typeof constraint === "string" ? ` (${constraint})` : ""
+        }`,
+      );
+    }
     cursor = cursor.cause;
   }
   throw error;

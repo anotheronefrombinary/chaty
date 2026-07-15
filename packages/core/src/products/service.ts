@@ -36,6 +36,8 @@ import {
   toStringRecord,
 } from "./normalize";
 import { drizzleOperators, type Operators, type SqlExpr } from "./operators";
+import { effectiveUnitPrice, priceBounds, type EffectiveTier } from "../pricing";
+import { resolveCategoryFilter } from "../taxonomy/categories";
 import {
   createProductInputSchema,
   listProductsQuerySchema,
@@ -46,8 +48,63 @@ import {
 export type ProductRecord = typeof products.$inferSelect;
 export type ProductVariantRecord = typeof productVariants.$inferSelect;
 
+export type RelationType =
+  | "upsell"
+  | "cross_sell"
+  | "related"
+  | "grouped_child"
+  | "bundle_item";
+
+export interface CategoryLink {
+  categoryId: string;
+  name: string;
+  slug: string;
+  isPrimary: boolean;
+}
+export interface ProductImageView {
+  id: string;
+  url: string;
+  alt: string | null;
+  variantId: string | null;
+  position: number;
+}
+export interface ProductRelationView {
+  relatedProductId: string;
+  relatedProductName: string;
+  relation: RelationType;
+  position: number;
+  qty: number | null;
+  source: string;
+}
+export interface VariantTier {
+  minQty: number;
+  unitPrice: string;
+  currency: string;
+}
+/**
+ * A stored variant enriched at read time with its qty tiers and — computed via
+ * the §2 pricing engine — the effective-now unit price and sale flag.
+ * `effectivePrice`/`onSale` are the canonical field names Plan B resolves to;
+ * a null engine result serializes as `effectivePrice: null, onSale: false`.
+ */
+export interface VariantWithExtras extends ProductVariantRecord {
+  tiers: VariantTier[];
+  effectivePrice: string | null;
+  onSale: boolean;
+}
+
+/**
+ * `images`/`relations` carry CONTENT only on the DETAIL payload
+ * (fetchProductWithVariants); listProducts leaves them EMPTY (the LIST payload
+ * excludes them, same as today — except the existing imageUrl denorm).
+ * `categoryLinks`/`tagIds` are populated on both.
+ */
 export interface ProductWithVariants extends ProductRecord {
-  variants: ProductVariantRecord[];
+  variants: VariantWithExtras[];
+  categoryLinks: CategoryLink[];
+  tagIds: string[];
+  images: ProductImageView[];
+  relations: ProductRelationView[];
 }
 
 export interface ProductListResult {
@@ -62,6 +119,29 @@ const uuidSchema = z.uuid();
 /** Non-UUID ids can never exist — treat as not found (404), never a 500. */
 function isUuid(value: string): boolean {
   return uuidSchema.safeParse(value).success;
+}
+
+/**
+ * Parse write-path input, translating a zod failure into a typed
+ * CoreError("validation") so callers get the same error class the service
+ * raises for its own semantic checks (the products test asserts `code`).
+ */
+function parseWriteInput<T>(
+  schema: { parse: (raw: unknown) => T },
+  raw: unknown,
+  context: string,
+): T {
+  try {
+    return schema.parse(raw);
+  } catch (error) {
+    if (error instanceof z.ZodError) {
+      const detail = error.issues
+        .map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`)
+        .join("; ");
+      throw new CoreError("validation", `${context}: ${detail}`);
+    }
+    throw error;
+  }
 }
 
 /**
@@ -117,6 +197,15 @@ interface VariantWriteRecord {
   optionValues: Record<string, string>;
   price: string;
   compareAtPrice: string | null;
+  salePrice: string | null;
+  saleStartsAt: Date | null;
+  saleEndsAt: Date | null;
+  barcode: string | null;
+  weightG: number | null;
+  lengthMm: number | null;
+  widthMm: number | null;
+  heightMm: number | null;
+  backorderPolicy: string | null;
   currency: string;
   stockStatus: string;
   stockQty: number | null;
@@ -131,7 +220,7 @@ interface VariantWriteRecord {
  * reject ambiguous duplicates before they hit the database.
  */
 function buildVariantRecord(
-  productType: "simple" | "variable",
+  productType: "simple" | "variable" | "external",
   variant: VariantInput,
   index: number,
   currency: string,
@@ -139,7 +228,7 @@ function buildVariantRecord(
   seenExternalIds: Set<string>,
 ): { record: VariantWriteRecord; signature: string } {
   const optionValues =
-    productType === "simple" ? {} : normalizeOptionValues(variant.optionValues);
+    productType !== "variable" ? {} : normalizeOptionValues(variant.optionValues);
   if (productType === "variable" && Object.keys(optionValues).length === 0) {
     throw new CoreError(
       "validation",
@@ -174,6 +263,15 @@ function buildVariantRecord(
       optionValues,
       price: variant.price,
       compareAtPrice: variant.compareAtPrice ?? null,
+      salePrice: variant.salePrice ?? null,
+      saleStartsAt: variant.saleStartsAt ?? null,
+      saleEndsAt: variant.saleEndsAt ?? null,
+      barcode: variant.barcode ?? null,
+      weightG: variant.weightG ?? null,
+      lengthMm: variant.lengthMm ?? null,
+      widthMm: variant.widthMm ?? null,
+      heightMm: variant.heightMm ?? null,
+      backorderPolicy: variant.backorderPolicy ?? null,
       currency,
       stockStatus,
       stockQty,
@@ -184,10 +282,321 @@ function buildVariantRecord(
   };
 }
 
+/** §1: the products service is the ONLY writer of BOTH columns, in one statement. */
+function resolveStatusPatch(patch: {
+  status?: "draft" | "active" | "archived" | undefined;
+  active?: boolean | undefined;
+}): { status: string; active: boolean } | null {
+  if (patch.status !== undefined) {
+    return { status: patch.status, active: patch.status === "active" };
+  }
+  if (patch.active !== undefined) {
+    // Backcompat: active=true → active; active=false → archived (§1 (a)).
+    return patch.active
+      ? { status: "active", active: true }
+      : { status: "archived", active: false };
+  }
+  return null;
+}
+
+/** Sync-only store-currency stamp; validated /^[A-Z]{3}$/, bypasses getTenantCurrency. */
+function assertCurrencyOverride(value: string): string {
+  if (!/^[A-Z]{3}$/.test(value)) {
+    throw new CoreError(
+      "validation",
+      `currencyOverride must be an ISO-4217 uppercase code, got ${JSON.stringify(value)}`,
+    );
+  }
+  return value;
+}
+
+/** True when the error (or a wrapped cause) is a Postgres 23505 unique violation. */
+function isUniqueViolation(error: unknown): boolean {
+  let cursor: unknown = error;
+  for (let depth = 0; depth < 5 && cursor instanceof Error; depth++) {
+    if ((cursor as { code?: unknown }).code === "23505") return true;
+    cursor = cursor.cause;
+  }
+  return false;
+}
+
 /**
- * SPEC §3: price_min/price_max are denormalized from ACTIVE variants on every
- * variant write. NULL when no active variant remains (the §4 EXISTS guard
- * keeps such products away from customers; a periodic check flags them).
+ * Resolve the effective currency for a write: sync-only override (validated)
+ * or the tenant default. §11.2 — nothing silently becomes USD.
+ */
+async function resolveWriteCurrency(
+  tx: TenantTx,
+  tenantId: string,
+  opts: ProductWriteOptions,
+): Promise<string> {
+  return opts.currencyOverride !== undefined
+    ? assertCurrencyOverride(opts.currencyOverride)
+    : getTenantCurrency(tx, tenantId);
+}
+
+/**
+ * §8: in-tenant id resolution BEFORE any nested write. Postgres FK checks
+ * BYPASS RLS, so a cross-tenant id would pass 23503 and silently write a
+ * dangling link — the in-tx SELECT (RLS + belt predicate) is the only gate.
+ */
+async function assertIdsInTenant(
+  tx: TenantTx,
+  ops: Operators,
+  tenantId: string,
+  table: "categories" | "product_tag_defs" | "products",
+  ids: readonly string[],
+  field: string,
+): Promise<void> {
+  if (ids.length === 0) return;
+  const { sql } = ops;
+  const res = await tx.execute(
+    sql`select id::text as id from ${sql.raw(table)} where tenant_id = ${tenantId} and id in ${ids}`,
+  );
+  const found = new Set((res.rows as Array<{ id: string }>).map((r) => r.id));
+  for (const id of ids) {
+    if (!found.has(id)) {
+      throw new CoreError("not_found", `unknown ${field} ${id}`);
+    }
+  }
+}
+
+/**
+ * §1/§8: clear-then-set the primary category flag (the partial unique
+ * product_categories_one_primary forbids set-before-clear). Wrapped in a
+ * SAVEPOINT so a concurrent writer's 23505 rolls back cleanly and retries ONCE.
+ */
+async function setPrimaryCategoryTx(
+  tx: TenantTx,
+  ops: Operators,
+  tenantId: string,
+  productId: string,
+  primaryId: string,
+): Promise<void> {
+  const { sql } = ops;
+  const run = (t: TenantTx): Promise<unknown> =>
+    t.transaction(async (sp) => {
+      await sp.execute(sql`
+        update product_categories set is_primary = false
+         where tenant_id = ${tenantId} and product_id = ${productId} and is_primary`);
+      await sp.execute(sql`
+        update product_categories set is_primary = true
+         where tenant_id = ${tenantId} and product_id = ${productId}
+           and category_id = ${primaryId}`);
+    });
+  try {
+    await run(tx);
+  } catch (error) {
+    if (!isUniqueViolation(error)) throw error;
+    await run(tx);
+  }
+}
+
+/**
+ * §1: replace the product↔category link set. index 0 = primary. Refreshes the
+ * products.category denorm to the primary's name (NULL when the set is empty).
+ */
+async function syncCategoryLinksTx(
+  tx: TenantTx,
+  ops: Operators,
+  tenantId: string,
+  productId: string,
+  categoryIds: readonly string[],
+): Promise<void> {
+  const { sql } = ops;
+  await assertIdsInTenant(tx, ops, tenantId, "categories", categoryIds, "categoryId");
+  if (categoryIds.length === 0) {
+    await tx.execute(sql`
+      delete from product_categories
+       where tenant_id = ${tenantId} and product_id = ${productId}`);
+  } else {
+    await tx.execute(sql`
+      delete from product_categories
+       where tenant_id = ${tenantId} and product_id = ${productId}
+         and category_id not in ${categoryIds}`);
+    for (const categoryId of categoryIds) {
+      await tx.execute(sql`
+        insert into product_categories (tenant_id, product_id, category_id, is_primary)
+        values (${tenantId}, ${productId}, ${categoryId}, false)
+        on conflict (product_id, category_id) do nothing`);
+    }
+    await setPrimaryCategoryTx(tx, ops, tenantId, productId, categoryIds[0]!);
+  }
+  await tx.execute(sql`
+    update products p set
+      category = (
+        select c.name from product_categories pc
+          join categories c on c.id = pc.category_id and c.tenant_id = ${tenantId}
+         where pc.tenant_id = ${tenantId} and pc.product_id = ${productId} and pc.is_primary
+         limit 1),
+      updated_at = now()
+    where p.id = ${productId} and p.tenant_id = ${tenantId}`);
+}
+
+/** §1: replace the product's tag links (naive delete-then-insert). */
+async function syncTagLinksTx(
+  tx: TenantTx,
+  ops: Operators,
+  tenantId: string,
+  productId: string,
+  tagIds: readonly string[],
+): Promise<void> {
+  const { sql } = ops;
+  await assertIdsInTenant(tx, ops, tenantId, "product_tag_defs", tagIds, "tagId");
+  await tx.execute(sql`
+    delete from product_tag_links
+     where tenant_id = ${tenantId} and product_id = ${productId}`);
+  for (const tagId of tagIds) {
+    await tx.execute(sql`
+      insert into product_tag_links (tenant_id, product_id, tag_id)
+      values (${tenantId}, ${productId}, ${tagId})`);
+  }
+}
+
+/**
+ * §1: replace the product's image gallery — position = array index. Then
+ * refresh denorms: products.image_url = first variant-less url; each referenced
+ * variant's image_url = its lowest-position image url.
+ */
+async function syncImagesTx(
+  tx: TenantTx,
+  ops: Operators,
+  tenantId: string,
+  productId: string,
+  images: ReadonlyArray<{
+    url: string;
+    alt?: string | null | undefined;
+    variantId?: string | null | undefined;
+  }>,
+): Promise<void> {
+  const { sql } = ops;
+  const variantIds = images
+    .map((img) => img.variantId ?? null)
+    .filter((v): v is string => v !== null);
+  if (variantIds.length > 0) {
+    // Each non-null variantId must exist AND belong to this product.
+    const res = await tx.execute(sql`
+      select id::text as id from product_variants
+       where tenant_id = ${tenantId} and product_id = ${productId}
+         and id in ${variantIds}`);
+    const found = new Set((res.rows as Array<{ id: string }>).map((r) => r.id));
+    for (const vid of variantIds) {
+      if (!found.has(vid)) {
+        throw new CoreError("not_found", `unknown image variantId ${vid}`);
+      }
+    }
+  }
+  await tx.execute(sql`
+    delete from product_images
+     where tenant_id = ${tenantId} and product_id = ${productId}`);
+  for (const [index, img] of images.entries()) {
+    await tx.execute(sql`
+      insert into product_images (tenant_id, product_id, variant_id, url, alt, position)
+      values (${tenantId}, ${productId}, ${img.variantId ?? null}, ${img.url},
+              ${img.alt ?? null}, ${index})`);
+  }
+  await tx.execute(sql`
+    update products p set image_url = (
+      select url from product_images
+       where tenant_id = ${tenantId} and product_id = ${productId} and variant_id is null
+       order by position asc limit 1)
+    where p.id = ${productId} and p.tenant_id = ${tenantId}`);
+  for (const variantId of new Set(variantIds)) {
+    await tx.execute(sql`
+      update product_variants v set image_url = (
+        select url from product_images
+         where tenant_id = ${tenantId} and product_id = ${productId} and variant_id = ${variantId}
+         order by position asc limit 1)
+      where v.id = ${variantId} and v.tenant_id = ${tenantId}`);
+  }
+}
+
+/**
+ * §1/§3: replace the product's MANUAL relations (synced rows untouched). Dedupe
+ * on (relatedProductId, relation); self-references are a validation error.
+ */
+async function syncRelationsTx(
+  tx: TenantTx,
+  ops: Operators,
+  tenantId: string,
+  productId: string,
+  relations: ReadonlyArray<{
+    relatedProductId: string;
+    relation: RelationType;
+    position?: number | undefined;
+    qty?: number | null | undefined;
+  }>,
+): Promise<void> {
+  const { sql } = ops;
+  const relatedIds = relations.map((r) => r.relatedProductId);
+  await assertIdsInTenant(tx, ops, tenantId, "products", relatedIds, "relatedProductId");
+  const deduped = new Map<string, (typeof relations)[number]>();
+  for (const rel of relations) {
+    if (rel.relatedProductId === productId) {
+      throw new CoreError("validation", "a product cannot relate to itself");
+    }
+    deduped.set(`${rel.relatedProductId}:${rel.relation}`, rel);
+  }
+  await tx.execute(sql`
+    delete from product_relations
+     where tenant_id = ${tenantId} and product_id = ${productId} and source = 'manual'`);
+  let position = 0;
+  for (const rel of deduped.values()) {
+    await tx.execute(sql`
+      insert into product_relations
+        (tenant_id, product_id, related_product_id, relation, position, qty, source)
+      values (${tenantId}, ${productId}, ${rel.relatedProductId}, ${rel.relation},
+              ${rel.position ?? position}, ${rel.qty ?? null}, 'manual')`);
+    position++;
+  }
+}
+
+/**
+ * §1: replace a variant's qty tiers — currency STAMPED from the variant (there
+ * is no tier currency input). Absent `tiers` leaves them untouched; [] clears.
+ */
+async function syncTiersTx(
+  tx: TenantTx,
+  ops: Operators,
+  tenantId: string,
+  variantId: string,
+  variantCurrency: string,
+  tiers: ReadonlyArray<{ minQty: number; unitPrice: string }>,
+): Promise<void> {
+  const { sql } = ops;
+  await tx.execute(sql`
+    delete from price_tiers
+     where tenant_id = ${tenantId} and variant_id = ${variantId}`);
+  for (const tier of tiers) {
+    await tx.execute(sql`
+      insert into price_tiers (tenant_id, variant_id, min_qty, unit_price, currency)
+      values (${tenantId}, ${variantId}, ${tier.minQty}, ${tier.unitPrice}, ${variantCurrency})`);
+  }
+}
+
+/**
+ * §1: resolve a brand id to its name for the products.brand denorm. Returns
+ * null when brandId is null (clears the denorm); unknown id → not_found.
+ */
+async function resolveBrandDenormTx(
+  tx: TenantTx,
+  ops: Operators,
+  tenantId: string,
+  brandId: string | null,
+): Promise<string | null> {
+  if (brandId === null) return null;
+  const { sql } = ops;
+  const res = await tx.execute(sql`
+    select name from brands where tenant_id = ${tenantId} and id = ${brandId} limit 1`);
+  const row = res.rows[0] as { name: string } | undefined;
+  if (!row) throw new CoreError("not_found", `unknown brandId ${brandId}`);
+  return row.name;
+}
+
+/**
+ * SPEC §3 / v1.3 §2: price_min/price_max are LOWEST/HIGHEST-POSSIBLE bounds
+ * (priceBounds) over ACTIVE variants — sale prices count IGNORING the window,
+ * tiers count, base prices set the max. Recomputed on every variant/tier/sale
+ * write. NULL when no active variant remains.
  */
 async function recomputePriceRange(
   tx: TenantTx,
@@ -196,23 +605,174 @@ async function recomputePriceRange(
   productId: string,
 ): Promise<void> {
   const { sql } = ops;
+  const vres = await tx.execute(sql`
+    select id::text as id, price, sale_price, sale_starts_at, sale_ends_at, currency
+      from product_variants
+     where product_id = ${productId} and tenant_id = ${tenantId} and active`);
+  const vrows = vres.rows as Array<{
+    id: string;
+    price: string;
+    sale_price: string | null;
+    sale_starts_at: Date | string | null;
+    sale_ends_at: Date | string | null;
+    currency: string;
+  }>;
+  const tiersByVariant = new Map<string, EffectiveTier[]>();
+  const ids = vrows.map((r) => r.id);
+  if (ids.length > 0) {
+    const tres = await tx.execute(sql`
+      select variant_id::text as variant_id, min_qty, unit_price, currency
+        from price_tiers
+       where tenant_id = ${tenantId} and variant_id in ${ids}`);
+    for (const t of tres.rows as Array<{
+      variant_id: string;
+      min_qty: number;
+      unit_price: string;
+      currency: string;
+    }>) {
+      const list = tiersByVariant.get(t.variant_id) ?? [];
+      list.push({ minQty: t.min_qty, unitPrice: t.unit_price, currency: t.currency });
+      tiersByVariant.set(t.variant_id, list);
+    }
+  }
+  const variants = vrows.map((r) => ({
+    price: r.price,
+    salePrice: r.sale_price,
+    saleStartsAt: r.sale_starts_at === null ? null : new Date(r.sale_starts_at),
+    saleEndsAt: r.sale_ends_at === null ? null : new Date(r.sale_ends_at),
+    currency: r.currency,
+    active: true,
+  }));
+  const tiersArr = vrows.map((r) => tiersByVariant.get(r.id) ?? []);
+  const { priceMin, priceMax } = priceBounds(variants, tiersArr);
   await tx.execute(sql`
-    update ${products} set
-      price_min = agg.min_price,
-      price_max = agg.max_price
-    from (
-      select min(${productVariants.price}) as min_price,
-             max(${productVariants.price}) as max_price
-        from ${productVariants}
-       where ${productVariants.productId} = ${productId}
-         and ${productVariants.tenantId} = ${tenantId}
-         and ${productVariants.active}
-    ) as agg
-    where ${products.id} = ${productId}
-      and ${products.tenantId} = ${tenantId}
-  `);
+    update products set price_min = ${priceMin}, price_max = ${priceMax}
+     where id = ${productId} and tenant_id = ${tenantId}`);
 }
 
+/** Batch-load qty tiers (stamped currency) for a set of variant ids. */
+async function loadVariantTiers(
+  tx: TenantTx,
+  ops: Operators,
+  tenantId: string,
+  variantIds: readonly string[],
+): Promise<Map<string, VariantTier[]>> {
+  const map = new Map<string, VariantTier[]>();
+  if (variantIds.length === 0) return map;
+  const { sql } = ops;
+  const res = await tx.execute(sql`
+    select variant_id::text as variant_id, min_qty, unit_price, currency
+      from price_tiers
+     where tenant_id = ${tenantId} and variant_id in ${variantIds}
+     order by min_qty asc`);
+  for (const t of res.rows as Array<{
+    variant_id: string;
+    min_qty: number;
+    unit_price: string;
+    currency: string;
+  }>) {
+    const list = map.get(t.variant_id) ?? [];
+    list.push({ minQty: t.min_qty, unitPrice: t.unit_price, currency: t.currency });
+    map.set(t.variant_id, list);
+  }
+  return map;
+}
+
+/**
+ * Enrich a stored variant with its tiers + the §2 effective-now price/sale flag.
+ * A single `now` is passed per response for determinism; a null engine result
+ * (unparseable money) serializes as effectivePrice: null, onSale: false + a log.
+ */
+function enrichVariant(
+  tenantId: string,
+  v: ProductVariantRecord,
+  tiers: VariantTier[],
+  now: Date,
+): VariantWithExtras {
+  const eff = effectiveUnitPrice(
+    {
+      price: v.price,
+      salePrice: v.salePrice,
+      saleStartsAt: v.saleStartsAt,
+      saleEndsAt: v.saleEndsAt,
+      currency: v.currency,
+    },
+    tiers,
+    1,
+    now,
+  );
+  if (eff === null) {
+    console.warn(
+      `[products] effectiveUnitPrice returned null for variant ${v.id} (tenant ${tenantId})`,
+    );
+    return { ...v, tiers, effectivePrice: null, onSale: false };
+  }
+  return { ...v, tiers, effectivePrice: eff.money, onSale: eff.onSale };
+}
+
+/** Batch-load category links (primary first) keyed by product id. */
+async function loadCategoryLinks(
+  tx: TenantTx,
+  ops: Operators,
+  tenantId: string,
+  productIds: readonly string[],
+): Promise<Map<string, CategoryLink[]>> {
+  const map = new Map<string, CategoryLink[]>();
+  if (productIds.length === 0) return map;
+  const { sql } = ops;
+  const res = await tx.execute(sql`
+    select pc.product_id::text as product_id, pc.category_id::text as category_id,
+           c.name, c.slug, pc.is_primary
+      from product_categories pc
+      join categories c on c.id = pc.category_id and c.tenant_id = ${tenantId}
+     where pc.tenant_id = ${tenantId} and pc.product_id in ${productIds}
+     order by pc.is_primary desc, c.position asc, c.name asc`);
+  for (const r of res.rows as Array<{
+    product_id: string;
+    category_id: string;
+    name: string;
+    slug: string;
+    is_primary: boolean;
+  }>) {
+    const list = map.get(r.product_id) ?? [];
+    list.push({
+      categoryId: r.category_id,
+      name: r.name,
+      slug: r.slug,
+      isPrimary: r.is_primary,
+    });
+    map.set(r.product_id, list);
+  }
+  return map;
+}
+
+/** Batch-load tag ids keyed by product id. */
+async function loadTagIds(
+  tx: TenantTx,
+  ops: Operators,
+  tenantId: string,
+  productIds: readonly string[],
+): Promise<Map<string, string[]>> {
+  const map = new Map<string, string[]>();
+  if (productIds.length === 0) return map;
+  const { sql } = ops;
+  const res = await tx.execute(sql`
+    select product_id::text as product_id, tag_id::text as tag_id
+      from product_tag_links
+     where tenant_id = ${tenantId} and product_id in ${productIds}
+     order by tag_id asc`);
+  for (const r of res.rows as Array<{ product_id: string; tag_id: string }>) {
+    const list = map.get(r.product_id) ?? [];
+    list.push(r.tag_id);
+    map.set(r.product_id, list);
+  }
+  return map;
+}
+
+/**
+ * Detail read: product + variants (enriched) + categoryLinks + tagIds + images
+ * + relations. `images`/`relations` are DETAIL-ONLY — listProducts omits them.
+ */
 async function fetchProductWithVariants(
   tx: TenantTx,
   ops: Operators,
@@ -227,7 +787,7 @@ async function fetchProductWithVariants(
     .limit(1);
   const product = productRows[0];
   if (!product) return null;
-  const variants = await tx
+  const variantRows = await tx
     .select()
     .from(productVariants)
     .where(
@@ -237,7 +797,69 @@ async function fetchProductWithVariants(
       ),
     )
     .orderBy(sql`${productVariants.updatedAt} asc, ${productVariants.id} asc`);
-  return { ...product, variants };
+
+  const now = new Date();
+  const tiersByVariant = await loadVariantTiers(
+    tx,
+    ops,
+    tenantId,
+    variantRows.map((v) => v.id),
+  );
+  const variants = variantRows.map((v) =>
+    enrichVariant(tenantId, v, tiersByVariant.get(v.id) ?? [], now),
+  );
+  const categoryLinks =
+    (await loadCategoryLinks(tx, ops, tenantId, [productId])).get(productId) ?? [];
+  const tagIds = (await loadTagIds(tx, ops, tenantId, [productId])).get(productId) ?? [];
+
+  const imgRes = await tx.execute(sql`
+    select id::text as id, url, alt, variant_id::text as variant_id, position
+      from product_images
+     where tenant_id = ${tenantId} and product_id = ${productId}
+     order by position asc, id asc`);
+  const images: ProductImageView[] = (
+    imgRes.rows as Array<{
+      id: string;
+      url: string;
+      alt: string | null;
+      variant_id: string | null;
+      position: number;
+    }>
+  ).map((r) => ({
+    id: r.id,
+    url: r.url,
+    alt: r.alt,
+    variantId: r.variant_id,
+    position: r.position,
+  }));
+
+  const relRes = await tx.execute(sql`
+    select pr.related_product_id::text as related_product_id,
+           p.name as related_product_name, pr.relation, pr.position, pr.qty, pr.source
+      from product_relations pr
+      left join products p
+        on p.id = pr.related_product_id and p.tenant_id = ${tenantId}
+     where pr.tenant_id = ${tenantId} and pr.product_id = ${productId}
+     order by pr.relation asc, pr.position asc`);
+  const relations: ProductRelationView[] = (
+    relRes.rows as Array<{
+      related_product_id: string;
+      related_product_name: string | null;
+      relation: string;
+      position: number;
+      qty: number | null;
+      source: string;
+    }>
+  ).map((r) => ({
+    relatedProductId: r.related_product_id,
+    relatedProductName: r.related_product_name ?? "",
+    relation: r.relation as RelationType,
+    position: r.position,
+    qty: r.qty,
+    source: r.source,
+  }));
+
+  return { ...product, variants, categoryLinks, tagIds, images, relations };
 }
 
 /**
@@ -251,6 +873,11 @@ export interface ProductWriteOptions {
    * ONCE at the end of the batch, so an n-product run does one facet scan, not n.
    */
   refreshToolDesc?: boolean;
+  /**
+   * SYNC-ONLY store-currency stamp (validated /^[A-Z]{3}$/) — bypasses
+   * getTenantCurrency so an adapter can stamp the store's currency directly.
+   */
+  currencyOverride?: string;
 }
 
 /**
@@ -266,23 +893,36 @@ export async function createProduct(
   rawInput: unknown,
   opts: ProductWriteOptions = {},
 ): Promise<ProductWithVariants> {
-  const input = createProductInputSchema.parse(rawInput);
+  const input = parseWriteInput(createProductInputSchema, rawInput, "createProduct");
   const created = await withTenant(tenantId, async (tx) => {
     const ops = drizzleOperators(tx);
-    const currency = await getTenantCurrency(tx, tenantId);
+    const currency = await resolveWriteCurrency(tx, tenantId, opts);
     const seenSignatures = new Set<string>();
     const seenExternalIds = new Set<string>();
-    const variantRecords = input.variants.map(
-      (variant, index) =>
-        buildVariantRecord(
-          input.productType,
-          variant,
-          index,
-          currency,
-          seenSignatures,
-          seenExternalIds,
-        ).record,
+    const built = input.variants.map((variant, index) =>
+      buildVariantRecord(
+        input.productType,
+        variant,
+        index,
+        currency,
+        seenSignatures,
+        seenExternalIds,
+      ),
     );
+
+    // §1: the products service is the ONLY writer of BOTH status and active.
+    const statusPatch = resolveStatusPatch({
+      status: input.status,
+      active: input.active,
+    }) ?? { status: "active", active: true };
+
+    // brandId (when given) drives the products.brand denorm; unknown id → 404.
+    let brandDenorm = input.brand ?? null;
+    let brandIdValue: string | null = null;
+    if (input.brandId !== undefined) {
+      brandIdValue = input.brandId;
+      brandDenorm = await resolveBrandDenormTx(tx, ops, tenantId, input.brandId);
+    }
 
     let inserted: ProductRecord[];
     try {
@@ -292,14 +932,32 @@ export async function createProduct(
           tenantId,
           name: input.name,
           description: input.description ?? null,
-          brand: input.brand ?? null,
+          brand: brandDenorm,
+          brandId: brandIdValue,
           category: input.category ?? null,
           productType: input.productType,
+          status: statusPatch.status,
+          active: statusPatch.active,
           options: normalizeOptions(input.options),
           attributes: normalizeAttributes(input.attributes ?? {}),
           imageUrl: input.imageUrl ?? null,
           url: input.url ?? null,
-          active: input.active,
+          minOrderQty: input.minOrderQty,
+          maxOrderQty: input.maxOrderQty,
+          qtyStep: input.qtyStep,
+          soldIndividually: input.soldIndividually,
+          requiresShipping: input.requiresShipping,
+          virtual: input.virtual,
+          externalUrl: input.externalUrl,
+          externalButtonText: input.externalButtonText,
+          slug: input.slug,
+          metaTitle: input.metaTitle,
+          metaDescription: input.metaDescription,
+          ratingAvg:
+            typeof input.ratingAvg === "number"
+              ? String(input.ratingAvg)
+              : input.ratingAvg,
+          ratingCount: input.ratingCount,
           source: input.source,
           externalId: input.externalId ?? null,
           currency,
@@ -313,16 +971,48 @@ export async function createProduct(
       throw new CoreError("validation", "createProduct: insert returned no row");
     }
 
+    let insertedVariants: ProductVariantRecord[];
     try {
-      await tx.insert(productVariants).values(
-        variantRecords.map((record) => ({
-          ...record,
-          productId: product.id,
-          tenantId,
-        })),
-      );
+      insertedVariants = await tx
+        .insert(productVariants)
+        .values(
+          built.map(({ record }) => ({
+            ...record,
+            productId: product.id,
+            tenantId,
+          })),
+        )
+        .returning();
     } catch (error) {
       translateDbError(error, "createProduct variants");
+    }
+
+    // Map inserted rows back to inputs (by option signature) to write tiers.
+    const bySignature = new Map(
+      insertedVariants.map((v) => [
+        canonicalOptionSignature(toStringRecord(v.optionValues)),
+        v,
+      ]),
+    );
+    for (const [index, variant] of input.variants.entries()) {
+      if (variant.tiers === undefined) continue;
+      const row = bySignature.get(built[index]!.signature);
+      if (row) {
+        await syncTiersTx(tx, ops, tenantId, row.id, row.currency, variant.tiers);
+      }
+    }
+
+    if (input.categoryIds !== undefined) {
+      await syncCategoryLinksTx(tx, ops, tenantId, product.id, input.categoryIds);
+    }
+    if (input.tagIds !== undefined) {
+      await syncTagLinksTx(tx, ops, tenantId, product.id, input.tagIds);
+    }
+    if (input.images !== undefined) {
+      await syncImagesTx(tx, ops, tenantId, product.id, input.images);
+    }
+    if (input.relations !== undefined) {
+      await syncRelationsTx(tx, ops, tenantId, product.id, input.relations);
     }
 
     await recomputePriceRange(tx, ops, tenantId, product.id);
@@ -391,6 +1081,14 @@ async function replaceVariants(
   const claimed = new Set<string>();
   const updates: { id: string; record: VariantWriteRecord }[] = [];
   const inserts: VariantWriteRecord[] = [];
+  /** Tier writes, resolved to a variant id after inserts return. */
+  const tierPlan: Array<{
+    signature: string;
+    externalId: string | null;
+    tiers: ReadonlyArray<{ minQty: number; unitPrice: string }>;
+    currency: string;
+    targetId?: string;
+  }> = [];
 
   for (const [index, input] of inputs.entries()) {
     if (productType === "simple") {
@@ -435,8 +1133,25 @@ async function replaceVariants(
       }
       claimed.add(target.id);
       updates.push({ id: target.id, record });
+      if (input.tiers !== undefined) {
+        tierPlan.push({
+          signature,
+          externalId: record.externalId,
+          tiers: input.tiers,
+          currency: record.currency,
+          targetId: target.id,
+        });
+      }
     } else {
       inserts.push(record);
+      if (input.tiers !== undefined) {
+        tierPlan.push({
+          signature,
+          externalId: record.externalId,
+          tiers: input.tiers,
+          currency: record.currency,
+        });
+      }
     }
   }
 
@@ -453,13 +1168,36 @@ async function replaceVariants(
         );
     }
     if (inserts.length > 0) {
-      await tx.insert(productVariants).values(
-        inserts.map((record) => ({
-          ...record,
-          productId: product.id,
-          tenantId: product.tenantId,
-        })),
+      const insertedRows = await tx
+        .insert(productVariants)
+        .values(
+          inserts.map((record) => ({
+            ...record,
+            productId: product.id,
+            tenantId: product.tenantId,
+          })),
+        )
+        .returning();
+      // Resolve tier writes for the just-inserted rows (external_id, else signature).
+      const insertedByExternal = new Map(
+        insertedRows
+          .filter((v) => v.externalId !== null)
+          .map((v) => [v.externalId as string, v]),
       );
+      const insertedBySignature = new Map(
+        insertedRows.map((v) => [
+          canonicalOptionSignature(toStringRecord(v.optionValues)),
+          v,
+        ]),
+      );
+      for (const plan of tierPlan) {
+        if (plan.targetId !== undefined) continue;
+        const row =
+          plan.externalId !== null
+            ? insertedByExternal.get(plan.externalId)
+            : insertedBySignature.get(plan.signature);
+        if (row) plan.targetId = row.id;
+      }
     }
     const toDelete = existing
       .filter((v) => !claimed.has(v.id))
@@ -473,6 +1211,11 @@ async function replaceVariants(
             eq(productVariants.tenantId, product.tenantId),
           ),
         );
+    }
+    // §1: tiers stamped with the variant's currency — the service owns it.
+    for (const plan of tierPlan) {
+      if (plan.targetId === undefined) continue;
+      await syncTiersTx(tx, ops, product.tenantId, plan.targetId, plan.currency, plan.tiers);
     }
   } catch (error) {
     translateDbError(error, "replaceVariants");
@@ -493,7 +1236,7 @@ export async function updateProduct(
   opts: ProductWriteOptions = {},
 ): Promise<ProductWithVariants | null> {
   if (!isUuid(productId)) return null;
-  const patch = updateProductInputSchema.parse(rawPatch);
+  const patch = parseWriteInput(updateProductInputSchema, rawPatch, "updateProduct");
   const updated = await withTenant(tenantId, async (tx) => {
     const ops = drizzleOperators(tx);
     const { and, eq } = ops;
@@ -520,10 +1263,40 @@ export async function updateProduct(
     if (patch.options !== undefined) {
       set["options"] = normalizeOptions(patch.options);
     }
-    if (patch.active !== undefined) set["active"] = patch.active;
+    // §1: status/active dual-write — folded into the single UPDATE.
+    const statusPatch = resolveStatusPatch({
+      status: patch.status,
+      active: patch.active,
+    });
+    if (statusPatch !== null) {
+      set["status"] = statusPatch.status;
+      set["active"] = statusPatch.active;
+    }
+    // brandId (when present) drives the products.brand denorm; unknown id → 404.
+    if (has("brandId")) {
+      const bid = patch.brandId ?? null;
+      set["brandId"] = bid;
+      set["brand"] = await resolveBrandDenormTx(tx, ops, tenantId, bid);
+    }
+    if (has("minOrderQty")) set["minOrderQty"] = patch.minOrderQty ?? null;
+    if (has("maxOrderQty")) set["maxOrderQty"] = patch.maxOrderQty ?? null;
+    if (has("qtyStep")) set["qtyStep"] = patch.qtyStep ?? null;
+    if (patch.soldIndividually !== undefined) set["soldIndividually"] = patch.soldIndividually;
+    if (patch.requiresShipping !== undefined) set["requiresShipping"] = patch.requiresShipping;
+    if (patch.virtual !== undefined) set["virtual"] = patch.virtual;
+    if (has("externalUrl")) set["externalUrl"] = patch.externalUrl ?? null;
+    if (has("externalButtonText")) set["externalButtonText"] = patch.externalButtonText ?? null;
+    if (has("slug")) set["slug"] = patch.slug ?? null;
+    if (has("metaTitle")) set["metaTitle"] = patch.metaTitle ?? null;
+    if (has("metaDescription")) set["metaDescription"] = patch.metaDescription ?? null;
+    if (has("ratingAvg")) {
+      set["ratingAvg"] =
+        typeof patch.ratingAvg === "number" ? String(patch.ratingAvg) : null;
+    }
+    if (has("ratingCount")) set["ratingCount"] = patch.ratingCount ?? null;
 
     if (patch.variants !== undefined) {
-      const currency = await getTenantCurrency(tx, tenantId);
+      const currency = await resolveWriteCurrency(tx, tenantId, opts);
       set["currency"] = currency;
       await replaceVariants(tx, ops, existing, patch.variants, currency);
     }
@@ -535,6 +1308,22 @@ export async function updateProduct(
         .where(and(eq(products.id, productId), eq(products.tenantId, tenantId)));
     } catch (error) {
       translateDbError(error, "updateProduct");
+    }
+
+    // Nested writers — each resolves ids in-tenant first (§8), each maintains
+    // its denorm. Images run AFTER any variant replacement so variantId refs
+    // resolve against the new variant set.
+    if (patch.categoryIds !== undefined) {
+      await syncCategoryLinksTx(tx, ops, tenantId, productId, patch.categoryIds);
+    }
+    if (patch.tagIds !== undefined) {
+      await syncTagLinksTx(tx, ops, tenantId, productId, patch.tagIds);
+    }
+    if (patch.images !== undefined) {
+      await syncImagesTx(tx, ops, tenantId, productId, patch.images);
+    }
+    if (patch.relations !== undefined) {
+      await syncRelationsTx(tx, ops, tenantId, productId, patch.relations);
     }
 
     await recomputePriceRange(tx, ops, tenantId, productId);
@@ -553,9 +1342,10 @@ export async function updateProduct(
 }
 
 /**
- * Soft-delete: active=false. Products are NEVER hard-deleted through the API
- * (§6) — history, analytics, and re-imports depend on the row surviving.
- * Variants are left untouched so reactivation restores the exact state.
+ * v1.3 §1 ARCHIVE path: status='archived' + active=false in one UPDATE.
+ * Products are NEVER hard-deleted through the API (§6) — history, analytics,
+ * and re-imports depend on the row surviving. Variants (and nested links) are
+ * left untouched so reactivation restores the exact state.
  */
 export async function deactivateProduct(
   tenantId: string,
@@ -566,9 +1356,10 @@ export async function deactivateProduct(
   const deactivated = await withTenant(tenantId, async (tx) => {
     const ops = drizzleOperators(tx);
     const { and, eq } = ops;
+    // §1: ARCHIVE path — status/active dual-write in one UPDATE.
     const updated = await tx
       .update(products)
-      .set({ active: false, updatedAt: new Date() })
+      .set({ status: "archived", active: false, updatedAt: new Date() })
       .where(and(eq(products.id, productId), eq(products.tenantId, tenantId)))
       .returning({ id: products.id });
     if (updated.length === 0) return null;
@@ -624,6 +1415,11 @@ export async function listProducts(
   rawQuery: unknown = {},
 ): Promise<ProductListResult> {
   const query = listProductsQuerySchema.parse(rawQuery);
+  // §1/§4: free-text category filter flows through the category TREE. Resolve
+  // here (resolveCategoryFilter opens its OWN withTenant) so the same code path
+  // serves the §6 admin route and the §4 agent tool — both call listProducts.
+  const resolvedCategoryIds =
+    query.category !== undefined ? await resolveCategoryFilter(tenantId, query.category) : [];
   return withTenant(tenantId, async (tx) => {
     const ops = drizzleOperators(tx);
     const { and, eq, inArray, sql } = ops;
@@ -631,6 +1427,9 @@ export async function listProducts(
     const clauses: SqlExpr[] = [eq(products.tenantId, tenantId)];
     if (query.active !== undefined) {
       clauses.push(eq(products.active, query.active));
+    }
+    if (query.status !== undefined) {
+      clauses.push(eq(products.status, query.status));
     }
     const tsq = query.search === undefined ? null : orPrefixTsquery(query.search);
     if (query.search !== undefined) {
@@ -642,8 +1441,18 @@ export async function listProducts(
         } or word_similarity(${products.name}, ${query.search}) > 0.3)`,
       );
     }
-    if (query.inStockOnly === true) {
+    // stock: in_stock (the inStockOnly alias maps here) vs out_of_stock.
+    const wantInStock = query.stock === "in_stock" || query.inStockOnly === true;
+    if (wantInStock) {
       clauses.push(sql`exists (
+        select 1 from product_variants v
+         where v.product_id = ${products.id}
+           and v.tenant_id = ${tenantId}
+           and v.active
+           and v.stock_status = 'in_stock')`);
+    }
+    if (query.stock === "out_of_stock") {
+      clauses.push(sql`not exists (
         select 1 from product_variants v
          where v.product_id = ${products.id}
            and v.tenant_id = ${tenantId}
@@ -654,7 +1463,38 @@ export async function listProducts(
     // over the FILTERED set — filtering the top-N-by-relevance in JS drops
     // matches ranked past the fetch window.
     if (query.category !== undefined) {
-      clauses.push(sql`${products.category} ilike ${query.category}`);
+      // EXISTS-on-links across the resolved subtree, else the legacy ilike belt.
+      if (resolvedCategoryIds.length > 0) {
+        clauses.push(sql`exists (
+          select 1 from product_categories pc
+           where pc.product_id = ${products.id}
+             and pc.tenant_id = ${tenantId}
+             and pc.category_id in ${resolvedCategoryIds})`);
+      } else {
+        clauses.push(sql`${products.category} ilike ${query.category}`);
+      }
+    }
+    if (query.categoryIds !== undefined && query.categoryIds.length > 0) {
+      // callers pass DESCENDANT-EXPANDED ids from resolveCategoryFilter — ANY
+      // link counts, primary NOT required.
+      clauses.push(sql`exists (
+        select 1 from product_categories pc
+         where pc.product_id = ${products.id}
+           and pc.tenant_id = ${tenantId}
+           and pc.category_id in ${query.categoryIds})`);
+    }
+    if (query.brandId !== undefined) {
+      clauses.push(eq(products.brandId, query.brandId));
+    }
+    if (query.tagId !== undefined) {
+      clauses.push(sql`exists (
+        select 1 from product_tag_links tl
+         where tl.product_id = ${products.id}
+           and tl.tenant_id = ${tenantId}
+           and tl.tag_id = ${query.tagId})`);
+    }
+    if (query.source !== undefined) {
+      clauses.push(eq(products.source, query.source));
     }
     if (query.filters !== undefined && Object.keys(query.filters).length > 0) {
       clauses.push(sql`${products.attributes} @> ${JSON.stringify(query.filters)}::jsonb`);
@@ -666,13 +1506,23 @@ export async function listProducts(
 
     // Blended relevance rank for search (ts_rank NULL-safe when tsq is null:
     // to_tsquery('simple', NULL) → NULL → coalesce 0, riding word_similarity
-    // alone); recency order otherwise. Stable tiebreak either way.
-    const order =
-      query.search !== undefined
-        ? sql`coalesce(ts_rank(${products.search}, to_tsquery('simple', ${tsq})), 0)
+    // alone). When `search` is set the relevance order stays FIRST and
+    // sort/dir are IGNORED. Otherwise `sort`/`dir` drive the order (dir
+    // default: updated→desc, others→asc). Stable tiebreak either way.
+    const dir = query.dir ?? (query.sort === "updated" ? "desc" : "asc");
+    const dirSql = dir === "asc" ? sql`asc` : sql`desc`;
+    let order: SqlExpr;
+    if (query.search !== undefined) {
+      order = sql`coalesce(ts_rank(${products.search}, to_tsquery('simple', ${tsq})), 0)
                + word_similarity(${products.name}, ${query.search}) desc,
-              ${products.updatedAt} desc, ${products.id} asc`
-        : sql`${products.updatedAt} desc, ${products.id} asc`;
+              ${products.updatedAt} desc, ${products.id} asc`;
+    } else if (query.sort === "name") {
+      order = sql`lower(${products.name}) ${dirSql}, ${products.id} asc`;
+    } else if (query.sort === "price") {
+      order = sql`${products.priceMin} ${dirSql} nulls last, ${products.id} asc`;
+    } else {
+      order = sql`${products.updatedAt} ${dirSql}, ${products.id} asc`;
+    }
 
     const countRows = await tx
       .select({ total: sql<number>`count(*)::int` })
@@ -704,17 +1554,39 @@ export async function listProducts(
             .orderBy(
               sql`${productVariants.updatedAt} asc, ${productVariants.id} asc`,
             );
-    const variantsByProduct = new Map<string, ProductVariantRecord[]>();
+    // Batch categories/tiers/effective-price for the page; images and relations
+    // stay OFF the LIST payload (except the existing imageUrl denorm).
+    const now = new Date();
+    const tiersByVariant = await loadVariantTiers(
+      tx,
+      ops,
+      tenantId,
+      variantRows.map((v) => v.id),
+    );
+    const categoryLinksByProduct = await loadCategoryLinks(tx, ops, tenantId, ids);
+    const tagIdsByProduct = await loadTagIds(tx, ops, tenantId, ids);
+    const variantsByProduct = new Map<string, VariantWithExtras[]>();
     for (const variant of variantRows) {
+      const enriched = enrichVariant(
+        tenantId,
+        variant,
+        tiersByVariant.get(variant.id) ?? [],
+        now,
+      );
       const list = variantsByProduct.get(variant.productId);
-      if (list) list.push(variant);
-      else variantsByProduct.set(variant.productId, [variant]);
+      if (list) list.push(enriched);
+      else variantsByProduct.set(variant.productId, [enriched]);
     }
 
     return {
       items: items.map((product) => ({
         ...product,
         variants: variantsByProduct.get(product.id) ?? [],
+        categoryLinks: categoryLinksByProduct.get(product.id) ?? [],
+        tagIds: tagIdsByProduct.get(product.id) ?? [],
+        // LIST excludes image/relation CONTENT — always empty here.
+        images: [],
+        relations: [],
       })),
       total,
       page: query.page,

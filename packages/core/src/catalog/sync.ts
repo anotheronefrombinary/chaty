@@ -85,7 +85,7 @@ async function countActive(tenantId: string, platform: string): Promise<number> 
     const rows = await tx
       .select({ n: sql<number>`count(*)::int` })
       .from(products)
-      .where(and(eq(products.tenantId, tenantId), eq(products.source, platform), eq(products.active, true)));
+      .where(and(eq(products.tenantId, tenantId), eq(products.source, platform), sql`${products.status} <> 'archived'`));
     return rows[0]?.n ?? 0;
   });
 }
@@ -130,7 +130,7 @@ async function findSweepCandidates(
       select id::text as id from ${products}
        where tenant_id = ${tenantId}
          and source = ${platform}
-         and active = true
+         and status <> 'archived'
          and (last_seen_at is null or last_seen_at < ${syncStartedAt.toISOString()}::timestamptz)`);
     return (rows.rows as Array<{ id: string }>).map((r) => r.id);
   });

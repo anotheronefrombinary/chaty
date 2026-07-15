@@ -21,7 +21,7 @@ export const moneySchema = z
     'must be a plain money string like "49.90" (max 10 integer digits, up to 2 decimals, no currency symbol)',
   );
 
-export const productTypeSchema = z.enum(["simple", "variable"]);
+export const productTypeSchema = z.enum(["simple", "variable", "external"]);
 export const productSourceSchema = z.enum([
   "manual",
   "csv",
@@ -68,6 +68,28 @@ export const variantInputSchema = z.strictObject({
     .optional(),
   price: moneySchema,
   compareAtPrice: moneySchema.optional().nullable(),
+  /** §1/§2 sale window: sale lives ONLY on the variant; price stays regular. */
+  salePrice: moneySchema.nullable().optional(),
+  saleStartsAt: z.coerce.date().nullable().optional(),
+  saleEndsAt: z.coerce.date().nullable().optional(),
+  barcode: z.string().trim().max(255).nullable().optional(),
+  /** adapters convert store units → integer grams / millimetres */
+  weightG: z.number().int().min(0).nullable().optional(),
+  lengthMm: z.number().int().min(0).nullable().optional(),
+  widthMm: z.number().int().min(0).nullable().optional(),
+  heightMm: z.number().int().min(0).nullable().optional(),
+  /** deny | allow | null (null → inherit tenant allow_backorders, §4) */
+  backorderPolicy: z.enum(["deny", "allow"]).nullable().optional(),
+  /** qty-tier pricing; NO currency field — the service stamps the variant's (§1). */
+  tiers: z
+    .array(
+      z.strictObject({
+        minQty: z.number().int().min(1).max(1_000_000),
+        unitPrice: moneySchema,
+      }),
+    )
+    .max(20)
+    .optional(),
   /** Omitted → derived from stockQty (>0 in_stock, 0 out_of_stock, null unknown). */
   stockStatus: stockStatusSchema.optional(),
   stockQty: z.number().int().min(0).max(1_000_000_000).optional().nullable(),
@@ -97,18 +119,72 @@ interface IssueSink {
   }) => void;
 }
 
+/**
+ * v1.3 §1 catalog write fields — shared by the create and update schemas.
+ * `categoryIds[0]` is the primary category; `images` array order is position
+ * 0..n-1; `relations` is the MANUAL source set.
+ */
+const catalogWriteFields = {
+  status: z.enum(["draft", "active", "archived"]).optional(),
+  brandId: z.uuid().nullable().optional(),
+  categoryIds: z.array(z.uuid()).max(50).optional(),
+  tagIds: z.array(z.uuid()).max(100).optional(),
+  images: z
+    .array(
+      z.strictObject({
+        url: z.url().max(2000),
+        alt: z.string().trim().max(500).nullable().optional(),
+        variantId: z.uuid().nullable().optional(),
+      }),
+    )
+    .max(50)
+    .optional(),
+  relations: z
+    .array(
+      z.strictObject({
+        relatedProductId: z.uuid(),
+        relation: z.enum([
+          "upsell",
+          "cross_sell",
+          "related",
+          "grouped_child",
+          "bundle_item",
+        ]),
+        position: z.number().int().min(0).optional(),
+        qty: z.number().int().min(1).nullable().optional(),
+      }),
+    )
+    .max(100)
+    .optional(),
+  minOrderQty: z.number().int().min(1).nullable().optional(),
+  maxOrderQty: z.number().int().min(1).nullable().optional(),
+  qtyStep: z.number().int().min(1).nullable().optional(),
+  soldIndividually: z.boolean().optional(),
+  requiresShipping: z.boolean().optional(),
+  virtual: z.boolean().optional(),
+  externalUrl: emptyableText(2000).optional().nullable(),
+  externalButtonText: emptyableText(255).optional().nullable(),
+  slug: emptyableText(255).optional().nullable(),
+  metaTitle: emptyableText(255).optional().nullable(),
+  metaDescription: emptyableText(1000).optional().nullable(),
+  ratingAvg: z.number().min(0).max(5).nullable().optional(),
+  ratingCount: z.number().int().min(0).nullable().optional(),
+};
+
 function checkVariantShape(
-  productType: "simple" | "variable",
+  productType: "simple" | "variable" | "external",
   variants: readonly z.infer<typeof variantInputSchema>[],
   ctx: IssueSink,
 ): void {
-  if (productType === "simple") {
+  // simple AND external take the one-plain-default-variant path (§1); external
+  // sync (Task 9) sends a single plain default variant, never option values.
+  if (productType !== "variable") {
     if (variants.length !== 1) {
       ctx.addIssue({
         code: "custom",
         path: ["variants"],
         message:
-          "a simple product has exactly one default variant (its price/stock carrier)",
+          "a simple or external product has exactly one default variant (its price/stock carrier)",
         input: variants,
       });
     }
@@ -118,7 +194,7 @@ function checkVariantShape(
         code: "custom",
         path: ["variants", 0, "optionValues"],
         message:
-          "a simple product's default variant cannot carry option values — use productType 'variable'",
+          "a simple or external product's default variant cannot carry option values — use productType 'variable'",
         input: optionValues,
       });
     }
@@ -143,6 +219,7 @@ function checkVariantShape(
 export const createProductInputSchema = z
   .strictObject({
     ...productCoreFields,
+    ...catalogWriteFields,
     productType: productTypeSchema.default("simple"),
     active: z.boolean().default(true),
     source: productSourceSchema.default("manual"),
@@ -172,6 +249,7 @@ export type VariantInput = z.output<typeof variantInputSchema>;
  */
 export const updateProductInputSchema = z
   .strictObject({
+    ...catalogWriteFields,
     name: nonEmptyTrimmed(500).optional(),
     description: productCoreFields.description,
     brand: productCoreFields.brand,
@@ -221,6 +299,18 @@ export const listProductsQuerySchema = z.object({
       z.enum(["true", "false"]).transform((v) => v === "true"),
     ])
     .optional(),
+  /** v1.3 §1/§6 catalog filters + sort. */
+  status: z.enum(["draft", "active", "archived"]).optional(),
+  /** pre-resolved (descendant-expanded) by callers via resolveCategoryFilter; ANY link counts */
+  categoryIds: z.array(z.uuid()).optional(),
+  brandId: z.uuid().optional(),
+  tagId: z.uuid().optional(),
+  source: productSourceSchema.optional(),
+  /** in_stock → in-stock EXISTS; out_of_stock → NOT EXISTS an in-stock active variant */
+  stock: z.enum(["in_stock", "out_of_stock"]).optional(),
+  sort: z.enum(["updated", "name", "price"]).default("updated"),
+  /** default: updated→desc, others→asc */
+  dir: z.enum(["asc", "desc"]).optional(),
   page: z.coerce.number().int().min(1).max(1_000_000).default(1),
   pageSize: z.coerce.number().int().min(1).max(100).default(25),
 });
