@@ -14,8 +14,10 @@
  */
 import { sql } from "drizzle-orm";
 import {
+  type AnyPgColumn,
   bigint,
   boolean,
+  check,
   customType,
   date,
   foreignKey,
@@ -209,6 +211,32 @@ export const products = pgTable(
     imageUrl: text("image_url"),
     url: text("url"),
     active: boolean("active").notNull().default(true),
+    /**
+     * v1.3 §1 status semantics: draft = invisible to agent/search/widget/orders
+     * (MANUAL-ONLY state — sync never writes it); active = live; archived =
+     * soft-deleted (hidden everywhere, retained for order history). `active`
+     * REMAINS as a derived column == (status = 'active'); the products service
+     * is the ONLY writer of both, always in one UPDATE (dedicated test).
+     */
+    status: text("status").notNull().default("active"),
+    brandId: uuid("brand_id").references((): AnyPgColumn => brands.id, {
+      onDelete: "set null",
+    }),
+    minOrderQty: integer("min_order_qty"),
+    maxOrderQty: integer("max_order_qty"),
+    qtyStep: integer("qty_step"),
+    soldIndividually: boolean("sold_individually").notNull().default(false),
+    requiresShipping: boolean("requires_shipping").notNull().default(true),
+    virtual: boolean("virtual").notNull().default(false),
+    /** product_type='external' (affiliate): the offsite buy link + button label */
+    externalUrl: text("external_url"),
+    externalButtonText: text("external_button_text"),
+    slug: text("slug"),
+    metaTitle: text("meta_title"),
+    metaDescription: text("meta_description"),
+    /** sync read-only rating mirror (Woo average_rating / CS-Cart) */
+    ratingAvg: numeric("rating_avg", { precision: 3, scale: 2 }),
+    ratingCount: integer("rating_count"),
     /** manual | csv | woocommerce | shopify | cscart */
     source: text("source").notNull().default("manual"),
     externalId: text("external_id"),
@@ -234,6 +262,10 @@ export const products = pgTable(
     uniqueIndex("products_external_idx")
       .on(t.tenantId, t.source, t.externalId)
       .where(sql`external_id is not null`),
+    check("products_min_order_qty_check", sql`min_order_qty is null or min_order_qty >= 1`),
+    check("products_qty_step_check", sql`qty_step is null or qty_step >= 1`),
+    index("products_brand_idx").on(t.brandId),
+    index("products_status_idx").on(t.tenantId, t.status),
     tenantIsolation(),
   ],
 );
@@ -260,6 +292,22 @@ export const productVariants = pgTable(
     price: numeric("price", { precision: 12, scale: 2 }).notNull(),
     /** pre-sale price when discounted */
     compareAtPrice: numeric("compare_at_price", { precision: 12, scale: 2 }),
+    /** §1/§2 sale window: sale lives ONLY here — price stays the REGULAR price */
+    salePrice: numeric("sale_price", { precision: 12, scale: 2 }),
+    saleStartsAt: timestamp("sale_starts_at", { withTimezone: true }),
+    saleEndsAt: timestamp("sale_ends_at", { withTimezone: true }),
+    barcode: text("barcode"),
+    /** adapters convert store units → integer grams / millimetres */
+    weightG: integer("weight_g"),
+    lengthMm: integer("length_mm"),
+    widthMm: integer("width_mm"),
+    heightMm: integer("height_mm"),
+    /**
+     * deny | allow | NULL. NULLABLE, NO DEFAULT on purpose: NULL = inherit the
+     * tenant allow_backorders setting, so the additive migration cannot flip
+     * live tenants running allow_backorders=true (§1). Resolution rule in §4.
+     */
+    backorderPolicy: text("backorder_policy"),
     /** stamped by the write path (§11.2); no silent USD */
     currency: text("currency").notNull(),
     /** in_stock | out_of_stock | unknown */
@@ -284,6 +332,328 @@ export const productVariants = pgTable(
     uniqueIndex("variants_external_idx")
       .on(t.productId, t.externalId)
       .where(sql`external_id is not null`),
+    tenantIsolation(),
+  ],
+);
+
+// ===========================================================================
+// v1.3 CATALOG PARITY (docs/superpowers/specs/2026-07-14-catalog-parity-v13-design.md §1).
+// Every table: tenant_id + ENABLE (drizzle) + FORCE (hand-appended migration
+// statement) RLS + tenantIsolation(). Tree/primary invariants are SERVICE-owned
+// (@chaty/core taxonomy/products) — the DB carries only the structural belts.
+// ===========================================================================
+
+/**
+ * §1 categories — per-tenant tree, depth cap 6 (service-enforced under the
+ * per-tenant advisory lock claimCategoryTree; see @chaty/db below). parent_id is
+ * ON DELETE RESTRICT: the DB never performs tree surgery — every delete goes
+ * through core deleteCategory. Slug uniqueness needs TWO partial unique indexes
+ * because parent_id is nullable and Postgres unique indexes treat NULLs as
+ * distinct (same trap as products_external_idx).
+ */
+export const categories = pgTable(
+  "categories",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    /** service-generated (slugify + deterministic -2/-3 suffixing), never client-trusted */
+    slug: text("slug").notNull(),
+    parentId: uuid("parent_id").references((): AnyPgColumn => categories.id, {
+      onDelete: "restrict",
+    }),
+    position: integer("position").notNull().default(0),
+    description: text("description"),
+    imageUrl: text("image_url"),
+    /** manual | woocommerce | shopify | cscart */
+    source: text("source").notNull().default("manual"),
+    externalId: text("external_id"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("categories_external_idx")
+      .on(t.tenantId, t.source, t.externalId)
+      .where(sql`external_id is not null`),
+    // Sibling-slug uniqueness: NULL parents compare distinct, so a single
+    // 3-column unique index would NOT stop duplicate root slugs.
+    uniqueIndex("categories_slug_child_idx")
+      .on(t.tenantId, t.parentId, t.slug)
+      .where(sql`parent_id is not null`),
+    uniqueIndex("categories_slug_root_idx")
+      .on(t.tenantId, t.slug)
+      .where(sql`parent_id is null`),
+    index("categories_parent_idx").on(t.tenantId, t.parentId),
+    tenantIsolation(),
+  ],
+);
+
+/**
+ * §1 product↔category links. The partial unique product_categories_one_primary
+ * makes "at most one primary per product" STRUCTURAL (same belt class as
+ * ledger_expiry_ref); "exactly one when any link exists" stays service-owned.
+ */
+export const productCategories = pgTable(
+  "product_categories",
+  {
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    productId: uuid("product_id")
+      .notNull()
+      .references(() => products.id, { onDelete: "cascade" }),
+    categoryId: uuid("category_id")
+      .notNull()
+      .references(() => categories.id, { onDelete: "cascade" }),
+    isPrimary: boolean("is_primary").notNull().default(false),
+  },
+  (t) => [
+    primaryKey({ columns: [t.productId, t.categoryId] }),
+    uniqueIndex("product_categories_one_primary").on(t.productId).where(sql`is_primary`),
+    index("product_categories_category_idx").on(t.categoryId),
+    tenantIsolation(),
+  ],
+);
+
+/** §1 brands. unique (tenant_id, lower(name)); products.brand_id SET NULL on delete. */
+export const brands = pgTable(
+  "brands",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    slug: text("slug").notNull(),
+    logoUrl: text("logo_url"),
+    description: text("description"),
+    source: text("source").notNull().default("manual"),
+    externalId: text("external_id"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("brands_name_idx").on(t.tenantId, sql`lower(${t.name})`),
+    uniqueIndex("brands_external_idx")
+      .on(t.tenantId, t.source, t.externalId)
+      .where(sql`external_id is not null`),
+    tenantIsolation(),
+  ],
+);
+
+/**
+ * §1 product_images. NO unique on (product_id, variant_id, position) — NULL
+ * variant_id makes it unenforceable (NULLs compare distinct); ordering integrity
+ * is SERVICE-owned (reorder rewrites positions 0..n-1 in one transaction).
+ * Gallery = variant_id IS NULL ordered by position; featured = position 0.
+ */
+export const productImages = pgTable(
+  "product_images",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    productId: uuid("product_id")
+      .notNull()
+      .references(() => products.id, { onDelete: "cascade" }),
+    variantId: uuid("variant_id").references(() => productVariants.id, {
+      onDelete: "cascade",
+    }),
+    url: text("url").notNull(),
+    alt: text("alt"),
+    position: integer("position").notNull().default(0),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index("product_images_product_idx").on(t.productId, t.position),
+    tenantIsolation(),
+  ],
+);
+
+/** §1 product tag definitions — SEPARATE from the CRM `tags` table (do not merge namespaces). */
+export const productTagDefs = pgTable(
+  "product_tag_defs",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    slug: text("slug").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("product_tag_defs_name_idx").on(t.tenantId, sql`lower(${t.name})`),
+    tenantIsolation(),
+  ],
+);
+
+export const productTagLinks = pgTable(
+  "product_tag_links",
+  {
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    productId: uuid("product_id")
+      .notNull()
+      .references(() => products.id, { onDelete: "cascade" }),
+    tagId: uuid("tag_id")
+      .notNull()
+      .references(() => productTagDefs.id, { onDelete: "cascade" }),
+  },
+  (t) => [
+    primaryKey({ columns: [t.productId, t.tagId] }),
+    index("product_tag_links_tag_idx").on(t.tagId),
+    tenantIsolation(),
+  ],
+);
+
+/**
+ * §1 product_relations — upsell|cross_sell|related|grouped_child|bundle_item.
+ * source + sync_run_id enable the §3 per-run mark-and-sweep of SYNCED relations
+ * without ever touching manual curation (source='manual', sync_run_id NULL).
+ */
+export const productRelations = pgTable(
+  "product_relations",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    productId: uuid("product_id")
+      .notNull()
+      .references(() => products.id, { onDelete: "cascade" }),
+    relatedProductId: uuid("related_product_id")
+      .notNull()
+      .references(() => products.id, { onDelete: "cascade" }),
+    /** upsell | cross_sell | related | grouped_child | bundle_item */
+    relation: text("relation").notNull(),
+    position: integer("position").notNull().default(0),
+    /** bundle_item only */
+    qty: integer("qty"),
+    /** manual | woocommerce | shopify | cscart */
+    source: text("source").notNull().default("manual"),
+    /** stamped by the §3 relations second pass; NULL on manual rows */
+    syncRunId: uuid("sync_run_id"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("product_relations_unique_idx").on(t.productId, t.relatedProductId, t.relation),
+    check("product_relations_no_self", sql`product_id <> related_product_id`),
+    index("product_relations_product_idx").on(t.productId),
+    index("product_relations_sweep_idx").on(t.tenantId, t.source, t.syncRunId),
+    tenantIsolation(),
+  ],
+);
+
+/**
+ * §1 price_tiers. min_qty >= 1 (qty-1 tiers are LEGAL — CS-Cart emits them;
+ * effective price at qty 1 includes them). INVARIANT: currency must equal the
+ * owning variant's — the SERVICE stamps it from the variant on every write
+ * (tier input shape is {minQty, unitPrice} everywhere, never a client currency).
+ */
+export const priceTiers = pgTable(
+  "price_tiers",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    variantId: uuid("variant_id")
+      .notNull()
+      .references(() => productVariants.id, { onDelete: "cascade" }),
+    minQty: integer("min_qty").notNull(),
+    unitPrice: numeric("unit_price", { precision: 12, scale: 2 }).notNull(),
+    currency: text("currency").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("price_tiers_variant_qty_idx").on(t.variantId, t.minQty),
+    check("price_tiers_min_qty_check", sql`min_qty >= 1`),
+    index("price_tiers_tenant_idx").on(t.tenantId),
+    tenantIsolation(),
+  ],
+);
+
+/**
+ * §1/§2 promotions. config is a zod discriminated union per type (@chaty/core
+ * pricing/promotions.ts); every money-bearing config carries a REQUIRED
+ * uppercase ISO-4217 currency. code is stored UPPERCASED; unique per tenant.
+ */
+export const promotions = pgTable(
+  "promotions",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    /** uppercased coupon code; NULL = automatic promotion */
+    code: text("code"),
+    /** percent_off | amount_off | bxgy | cart_percent | cart_amount | free_shipping */
+    type: text("type").notNull(),
+    config: jsonb("config").notNull().default(sql`'{}'::jsonb`),
+    /** {scope:"all"} | {scope:"products"|"categories"|"brands", ids:[]} */
+    appliesTo: jsonb("applies_to").notNull().default(sql`'{"scope":"all"}'::jsonb`),
+    startsAt: timestamp("starts_at", { withTimezone: true }),
+    endsAt: timestamp("ends_at", { withTimezone: true }),
+    active: boolean("active").notNull().default(true),
+    source: text("source").notNull().default("manual"),
+    externalId: text("external_id"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("promotions_code_idx").on(t.tenantId, t.code).where(sql`code is not null`),
+    uniqueIndex("promotions_external_idx")
+      .on(t.tenantId, t.source, t.externalId)
+      .where(sql`external_id is not null`),
+    index("promotions_applies_idx").using("gin", t.appliesTo.op("jsonb_path_ops")),
+    tenantIsolation(),
+  ],
+);
+
+/**
+ * §1/§5 catalog_translations. Polymorphic (no FK on entity_id — service-side
+ * cleanup prunes orphans; RLS still fences by tenant). text_tsv is a GENERATED
+ * tsvector so substituted names are findable back (§5 query-side parity).
+ */
+export const catalogTranslations = pgTable(
+  "catalog_translations",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    /** product | category | brand | promotion */
+    entityType: text("entity_type").notNull(),
+    entityId: uuid("entity_id").notNull(),
+    /** BCP-47 lowercase, 2-8 chars primary subtag */
+    locale: text("locale").notNull(),
+    /** name | description */
+    field: text("field").notNull(),
+    text: text("text").notNull(),
+    /** machine | manual — manual overrides are never clobbered by the job */
+    source: text("source").notNull().default("machine"),
+    /** sha256 hex of the SOURCE-language text this row was translated from */
+    sourceHash: text("source_hash").notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+    textTsv: tsvector("text_tsv").generatedAlwaysAs(sql`to_tsvector('simple', "text")`),
+  },
+  (t) => [
+    uniqueIndex("catalog_translations_key_idx").on(
+      t.tenantId,
+      t.entityType,
+      t.entityId,
+      t.locale,
+      t.field,
+    ),
+    index("catalog_translations_tsv_idx")
+      .using("gin", t.textTsv)
+      .where(sql`field = 'name'`),
     tenantIsolation(),
   ],
 );
@@ -441,6 +811,12 @@ export const conversations = pgTable(
      * is (conversation_id, messages.seq).
      */
     lastMessageAt: timestamp("last_message_at", { withTimezone: true }),
+    /**
+     * v1.3 §5: BCP-47 lowercase locale of the agent's per-reply language
+     * decision (surfaced by the run loop, persisted by the chat handler when it
+     * changes). NULL until the first factual reply; fallback = tenant default.
+     */
+    detectedLocale: text("detected_locale"),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -902,8 +1278,18 @@ export const orders = pgTable(
     status: text("status").notNull().default("new"),
     /** [{variant_id, name, option_values, qty, unit_price}] — server-resolved, never model-supplied */
     items: jsonb("items").notNull(),
-    /** server-recomputed from the resolved variants; never trust model/client arithmetic */
+    /** POST-ADJUSTMENT grand total: resolved line totals minus applyPromotions adjustments, floor 0 — server-recomputed; never trust model/client arithmetic */
     total: numeric("total", { precision: 12, scale: 2 }).notNull(),
+    /**
+     * v1.3 §2: the applyPromotions output [{promotionId, name, type, amount,
+     * lines}] persisted VERBATIM at create_order. NOT NULL '[]' — historical
+     * orders keep the empty array. `total` above is the POST-adjustment grand
+     * total: sum of resolved line totals (effectiveUnitPrice × qty, in cents)
+     * minus all adjustment amounts, floor 0 — server-recomputed, never trusted.
+     */
+    adjustments: jsonb("adjustments").notNull().default(sql`'[]'::jsonb`),
+    /** the validated, UPPERCASED coupon code actually applied; NULL when none */
+    couponCode: text("coupon_code"),
     /** derived from the resolved variants' shared currency (mixed-currency lines rejected); no default */
     currency: text("currency").notNull(),
     customerName: text("customer_name"),

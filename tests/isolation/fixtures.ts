@@ -47,6 +47,13 @@ export interface SeededTenant {
   tagId: string;
   /** telegram group-inbox: seeded parent group (for the conversation-topics fixture) */
   telegramGroupId: string;
+  /** v1.3 catalog parity: seeded parents for the new-table fixtures */
+  categoryId: string;
+  brandId: string;
+  productTagId: string;
+  promotionId: string;
+  /** second product — product_relations needs related_product_id <> product_id */
+  relationTargetProductId: string;
 }
 
 function makeTenant(label: "A" | "B", nibble: "a" | "b", currency: string): SeededTenant {
@@ -71,6 +78,11 @@ function makeTenant(label: "A" | "B", nibble: "a" | "b", currency: string): Seed
     orderId: deterministicUuid(nibble, 11),
     tagId: deterministicUuid(nibble, 12),
     telegramGroupId: deterministicUuid(nibble, 13),
+    categoryId: deterministicUuid(nibble, 14),
+    brandId: deterministicUuid(nibble, 15),
+    productTagId: deterministicUuid(nibble, 16),
+    promotionId: deterministicUuid(nibble, 17),
+    relationTargetProductId: deterministicUuid(nibble, 18),
   };
 }
 
@@ -397,6 +409,97 @@ export const TABLE_FIXTURES: Record<string, TableFixture> = {
       ]),
       guard: JSON.stringify({ violated: false, regenerated: false, violations: [] }),
       model: JSON.stringify({ provider: "mock", modelId: "mock-analysis" }),
+    }),
+  },
+  // ---- v1.3 catalog parity (§1 ten new tenant-owned tables) ----
+  categories: {
+    pk: ["id"],
+    row: (t) => ({
+      tenant_id: t.tenantId,
+      name: `Fixture category ${nonce()}`,
+      slug: `fixture-category-${nonce()}`,
+    }),
+  },
+  product_categories: {
+    pk: ["product_id", "category_id"],
+    row: (t) => ({
+      tenant_id: t.tenantId,
+      product_id: t.productId,
+      category_id: t.categoryId,
+      is_primary: false,
+    }),
+  },
+  brands: {
+    pk: ["id"],
+    row: (t) => ({
+      tenant_id: t.tenantId,
+      name: `Fixture brand ${nonce()}`,
+      slug: `fixture-brand-${nonce()}`,
+    }),
+  },
+  product_images: {
+    pk: ["id"],
+    row: (t) => ({
+      tenant_id: t.tenantId,
+      product_id: t.productId,
+      url: `https://example.com/${nonce()}.jpg`,
+      position: 0,
+    }),
+  },
+  product_tag_defs: {
+    pk: ["id"],
+    row: (t) => ({
+      tenant_id: t.tenantId,
+      name: `Fixture tag ${nonce()}`,
+      slug: `fixture-tag-${nonce()}`,
+    }),
+  },
+  product_tag_links: {
+    pk: ["product_id", "tag_id"],
+    row: (t) => ({
+      tenant_id: t.tenantId,
+      product_id: t.productId,
+      tag_id: t.productTagId,
+    }),
+  },
+  product_relations: {
+    pk: ["id"],
+    row: (t) => ({
+      tenant_id: t.tenantId,
+      product_id: t.productId,
+      related_product_id: t.relationTargetProductId,
+      relation: "related",
+    }),
+  },
+  price_tiers: {
+    pk: ["id"],
+    row: (t) => ({
+      tenant_id: t.tenantId,
+      variant_id: t.variantId,
+      min_qty: 5,
+      unit_price: "9.00",
+      currency: t.currency,
+    }),
+  },
+  promotions: {
+    pk: ["id"],
+    row: (t) => ({
+      tenant_id: t.tenantId,
+      name: `Fixture promotion ${nonce()}`,
+      type: "percent_off",
+      config: JSON.stringify({ percent: 10 }),
+    }),
+  },
+  catalog_translations: {
+    pk: ["id"],
+    row: (t) => ({
+      tenant_id: t.tenantId,
+      entity_type: "product",
+      entity_id: t.productId,
+      locale: "ka",
+      field: "name",
+      text: `თარგმანი ${nonce()}`,
+      source_hash: "0".repeat(64),
     }),
   },
 };

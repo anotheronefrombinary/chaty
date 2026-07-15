@@ -95,6 +95,33 @@ async function seedTenant(t: SeededTenant, embeddingSeed: number): Promise<void>
       [t.variantId, t.productId, t.tenantId, t.currency],
     );
 
+    // v1.3 catalog-parity parents for the new-table fixtures.
+    await client.query(
+      `insert into categories (id, tenant_id, name, slug) values ($1, $2, $3, $4)
+       on conflict do nothing`,
+      [t.categoryId, t.tenantId, `Fixture Cat ${t.label}`, `fixture-cat-${t.label.toLowerCase()}`],
+    );
+    await client.query(
+      `insert into brands (id, tenant_id, name, slug) values ($1, $2, $3, $4)
+       on conflict do nothing`,
+      [t.brandId, t.tenantId, `Fixture Brand ${t.label}`, `fixture-brand-${t.label.toLowerCase()}`],
+    );
+    await client.query(
+      `insert into product_tag_defs (id, tenant_id, name, slug) values ($1, $2, $3, $4)
+       on conflict do nothing`,
+      [t.productTagId, t.tenantId, `Fixture Tag ${t.label}`, `fixture-tag-${t.label.toLowerCase()}`],
+    );
+    await client.query(
+      `insert into promotions (id, tenant_id, name, type, config) values ($1, $2, $3, 'percent_off', '{"percent": 10}')
+       on conflict do nothing`,
+      [t.promotionId, t.tenantId, `Fixture Promo ${t.label}`],
+    );
+    await client.query(
+      `insert into products (id, tenant_id, name, currency) values ($1, $2, $3, $4)
+       on conflict do nothing`,
+      [t.relationTargetProductId, t.tenantId, `Fixture relation target ${t.label}`, t.currency],
+    );
+
     await client.query(
       `insert into documents (id, tenant_id, type, title, status)
        values ($1, $2, 'text', $3, 'synced')`,
