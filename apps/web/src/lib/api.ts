@@ -57,7 +57,9 @@ export async function apiFetch<T>(
   const response = await fetch(input, {
     ...init,
     headers: {
-      ...(init?.body ? { "Content-Type": "application/json" } : {}),
+      ...(init?.body && !(init.body instanceof FormData)
+        ? { "Content-Type": "application/json" }
+        : {}),
       ...(assertedWorkspaceId
         ? { "X-Chaty-Workspace": assertedWorkspaceId }
         : {}),

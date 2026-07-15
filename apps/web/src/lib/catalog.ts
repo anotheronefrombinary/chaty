@@ -131,3 +131,36 @@ export function deleteProductTag(id: string): Promise<{ ok: boolean }> {
     { method: "DELETE" },
   );
 }
+
+/**
+ * §6 catalog image upload — POST /api/admin/products/images (multipart).
+ * Routed through `apiFetch` so the `X-Chaty-Workspace` stale-tab assert header
+ * rides along like every other admin write (and a `workspace_changed` 409
+ * triggers apiFetch's reload). `apiFetch` skips the JSON Content-Type for
+ * FormData, so the browser sets the multipart boundary itself.
+ */
+export async function uploadProductImage(file: File): Promise<{ url: string }> {
+  const body = new FormData();
+  body.append("file", file);
+  return apiFetch<{ url: string }>("/api/admin/products/images", {
+    method: "POST",
+    body,
+  });
+}
+
+/**
+ * Uploads-gate probe — Plan A canonical §6: GET /api/admin/uploads/config →
+ * { productImages }. Side-effect-free (no rate-limit consumption, unlike a
+ * POST), so it is safe on every editor mount. Fail-open to "enabled" on a
+ * network error — a real upload attempt still surfaces the 503 hint.
+ */
+export async function probeUploadsGate(): Promise<boolean> {
+  try {
+    const { productImages } = await apiFetch<{ productImages: boolean }>(
+      "/api/admin/uploads/config",
+    );
+    return productImages;
+  } catch {
+    return true;
+  }
+}
