@@ -419,6 +419,28 @@ const COVERED_ENDPOINTS: CoveredEndpoint[] = [
     route: "/api/admin/integrations/telegram-groups/pool",
     probePath: () => "/api/admin/integrations/telegram-groups/pool",
   },
+  // v1.3 catalog parity — cross-tenant matrix in http-catalog-parity.test.ts
+  { method: "GET",    route: "/api/admin/categories",          probePath: () => "/api/admin/categories" },
+  { method: "POST",   route: "/api/admin/categories",          probePath: () => "/api/admin/categories" },
+  { method: "PATCH",  route: "/api/admin/categories/[id]",     probePath: () => `/api/admin/categories/${FALLBACK_UUID}` },
+  { method: "DELETE", route: "/api/admin/categories/[id]",     probePath: () => `/api/admin/categories/${FALLBACK_UUID}` },
+  { method: "GET",    route: "/api/admin/brands",              probePath: () => "/api/admin/brands" },
+  { method: "POST",   route: "/api/admin/brands",              probePath: () => "/api/admin/brands" },
+  { method: "PATCH",  route: "/api/admin/brands/[id]",         probePath: () => `/api/admin/brands/${FALLBACK_UUID}` },
+  { method: "DELETE", route: "/api/admin/brands/[id]",         probePath: () => `/api/admin/brands/${FALLBACK_UUID}` },
+  { method: "GET",    route: "/api/admin/product-tags",        probePath: () => "/api/admin/product-tags" },
+  { method: "POST",   route: "/api/admin/product-tags",        probePath: () => "/api/admin/product-tags" },
+  { method: "DELETE", route: "/api/admin/product-tags/[id]",   probePath: () => `/api/admin/product-tags/${FALLBACK_UUID}` },
+  { method: "GET",    route: "/api/admin/promotions",          probePath: () => "/api/admin/promotions" },
+  { method: "POST",   route: "/api/admin/promotions",          probePath: () => "/api/admin/promotions" },
+  { method: "PATCH",  route: "/api/admin/promotions/[id]",     probePath: () => `/api/admin/promotions/${FALLBACK_UUID}` },
+  { method: "DELETE", route: "/api/admin/promotions/[id]",     probePath: () => `/api/admin/promotions/${FALLBACK_UUID}` },
+  { method: "POST",   route: "/api/admin/products/images",     probePath: () => "/api/admin/products/images" },
+  { method: "GET",    route: "/api/admin/uploads/config",      probePath: () => "/api/admin/uploads/config" },
+  { method: "GET",    route: "/api/admin/translations",        probePath: () => `/api/admin/translations?entityType=product&entityId=${FALLBACK_UUID}` },
+  { method: "PUT",    route: "/api/admin/translations",        probePath: () => "/api/admin/translations" },
+  { method: "DELETE", route: "/api/admin/translations",        probePath: () => "/api/admin/translations" },
+  { method: "POST",   route: "/api/admin/translate/preview",   probePath: () => "/api/admin/translate/preview" },
 ];
 
 // --- tiny unknown-body accessors (route responses are untyped JSON) ---

@@ -51,6 +51,13 @@ export function tenantKeyPrefix(tenantId: string): string {
   return `uploads/${tenantId}/`;
 }
 
+/** v1.3 §6: catalog images live under a DISTINCT prefix from chat attachments. */
+export function buildCatalogObjectKey(tenantId: string, ext: string, now: Date = new Date()): string {
+  const yyyy = now.getUTCFullYear();
+  const mm = String(now.getUTCMonth() + 1).padStart(2, "0");
+  return `tenants/${tenantId}/catalog/${yyyy}/${mm}/${crypto.randomUUID()}.${ext}`;
+}
+
 /**
  * A durable, server-generated object reference persisted in messages.attachments
  * (`url`). NOT presigned (it expires); it is the canonical object URL that admin

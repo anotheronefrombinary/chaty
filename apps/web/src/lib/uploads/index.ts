@@ -26,6 +26,7 @@ export {
 export {
   s3ObjectStore,
   buildObjectKey,
+  buildCatalogObjectKey,
   tenantKeyPrefix,
   durableObjectUrl,
   PRESIGN_TTL_SECONDS,

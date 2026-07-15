@@ -106,6 +106,17 @@ describe("resolveCategoryFilter (§4 shared helper)", () => {
 
     expect(await resolveCategoryFilter(tenantId, "no-such-cat")).toEqual([]);
   });
+
+  it("a bare category id short-circuits to that id + descendants; an unknown uuid → []", async () => {
+    const parent = await createCategory(tenantId, { name: "IdFilter Parent" });
+    const child = await createCategory(tenantId, { name: "IdFilter Child", parentId: parent.id });
+
+    const byId = await resolveCategoryFilter(tenantId, parent.id);
+    expect(new Set(byId)).toEqual(new Set([parent.id, child.id]));
+
+    // A valid uuid that isn't a category in this tenant resolves to no match.
+    expect(await resolveCategoryFilter(tenantId, randomUUID())).toEqual([]);
+  });
 });
 
 describe("deleteCategory (§1 delete semantics)", () => {

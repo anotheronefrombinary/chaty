@@ -605,6 +605,28 @@ const COVERED_ALL: CoveredRoute[] = [
   // http-plans.test.ts.
   { method: "POST", route: "/api/platform/plan" },
   { method: "POST", route: "/api/platform/plan/allowance" },
+  // v1.3 catalog parity — matrix in http-catalog-parity.test.ts
+  { method: "GET", route: "/api/admin/categories" },
+  { method: "POST", route: "/api/admin/categories" },
+  { method: "PATCH", route: "/api/admin/categories/[id]" },
+  { method: "DELETE", route: "/api/admin/categories/[id]" },
+  { method: "GET", route: "/api/admin/brands" },
+  { method: "POST", route: "/api/admin/brands" },
+  { method: "PATCH", route: "/api/admin/brands/[id]" },
+  { method: "DELETE", route: "/api/admin/brands/[id]" },
+  { method: "GET", route: "/api/admin/product-tags" },
+  { method: "POST", route: "/api/admin/product-tags" },
+  { method: "DELETE", route: "/api/admin/product-tags/[id]" },
+  { method: "GET", route: "/api/admin/promotions" },
+  { method: "POST", route: "/api/admin/promotions" },
+  { method: "PATCH", route: "/api/admin/promotions/[id]" },
+  { method: "DELETE", route: "/api/admin/promotions/[id]" },
+  { method: "POST", route: "/api/admin/products/images" },
+  { method: "GET", route: "/api/admin/uploads/config" },
+  { method: "GET", route: "/api/admin/translations" },
+  { method: "PUT", route: "/api/admin/translations" },
+  { method: "DELETE", route: "/api/admin/translations" },
+  { method: "POST", route: "/api/admin/translate/preview" },
 ];
 
 describe("full-api route inventory guard (apps/web/src/app/{api,v1})", () => {

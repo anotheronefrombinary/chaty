@@ -13,6 +13,7 @@
  *    never a runaway query.
  */
 import { categories, claimCategoryTree, withTenant, type TenantTx } from "@chaty/db";
+import { z } from "zod";
 import { CoreError } from "../products/errors";
 import { drizzleOperators } from "../products/operators";
 import { enqueueTranslateBestEffort } from "../translations";
@@ -513,6 +514,22 @@ export async function deleteCategory(
  * the tree). `[]` = no match (caller falls back to legacy ilike).
  */
 export async function resolveCategoryFilter(tenantId: string, text: string): Promise<string[]> {
+  // §4/§6: a bare category-id input (the admin products filter passes an id
+  // directly, same helper the agent filter uses) short-circuits to that id +
+  // its descendants. An id NOT present in this tenant's tree resolves to `[]`
+  // (belt against a cross-tenant/nonexistent id — never expands a foreign row).
+  const trimmed = text.trim();
+  if (z.uuid().safeParse(trimmed).success) {
+    return withTenant(tenantId, async (tx) => {
+      const { sql } = drizzleOperators(tx);
+      const exists = await tx.execute(sql`
+        select 1 from categories
+         where tenant_id = ${tenantId} and id = ${trimmed} limit 1`);
+      if (exists.rows.length === 0) return [];
+      const expanded = await expandCategoryDescendantsTx(tx, tenantId, [trimmed]);
+      return [...expanded];
+    });
+  }
   const segments = text
     .split(">")
     .map((s) => s.trim().toLowerCase())
