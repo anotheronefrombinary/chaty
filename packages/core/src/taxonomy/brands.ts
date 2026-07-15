@@ -222,3 +222,15 @@ export async function matchOrCreateBrandTx(
     throw new CoreError("conflict", "brand: concurrent create could not be resolved");
   }
 }
+
+/**
+ * Non-tx wrapper over matchOrCreateBrandTx: opens its own withTenant. Used by
+ * CSV import (Task 15), which upserts a brand per row outside a shared tx.
+ */
+export async function matchOrCreateBrand(
+  tenantId: string,
+  name: string,
+  source = "manual",
+): Promise<string> {
+  return withTenant(tenantId, (tx) => matchOrCreateBrandTx(tx, tenantId, name, source));
+}

@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { drizzleOperators } from "../products/operators";
 import { getProduct, listProducts } from "../products/service";
+import { resolveCategoryFilter } from "../taxonomy/categories";
 import { importProducts } from "./import";
 import { parseCsv } from "./parse";
 
@@ -176,5 +177,45 @@ describe("importProducts", () => {
         price: "price",
       }),
     ).rejects.toThrowError(); // zod min(2)
+  });
+
+  it("v1.3 columns: category path auto-vivifies (leaf = primary), brand + tags matched-or-created, explicit-unit ints enforced", async () => {
+    const rows = [
+      ["name", "price", "cat", "brand", "tags", "weight_g", "sale_price", "sale_starts_at", "status", "min"],
+      ["Parity tee", "25.00", "Apparel > Shirts", "CsvBrand", "summer;new", "180", "19.99", "2026-07-01T00:00:00Z", "active", "2"],
+      ["Bad weight", "10.00", "", "", "", "1.5", "", "", "", ""],       // non-integer grams → row error
+      ["Bad status", "10.00", "", "", "", "", "", "", "hidden", ""],    // unknown status → row error
+    ];
+    const mapping = {
+      name: "name", price: "price", category: "cat", brand: "brand", tags: "tags",
+      weight_g: "weight_g", sale_price: "sale_price", sale_starts_at: "sale_starts_at",
+      status: "status", min_order_qty: "min",
+    };
+    const result = await importProducts(tenantId, rows, mapping);
+    expect(result.created).toBe(1);
+    expect(result.errors).toEqual([
+      { line: 3, reason: expect.stringContaining("weight_g") },
+      { line: 4, reason: expect.stringContaining("status") },
+    ]);
+
+    const list = await listProducts(tenantId, { search: "Parity tee" });
+    const p = list.items[0]!;
+    expect(p.category).toBe("Shirts");                    // leaf = primary → denorm
+    expect(p.brand).toBe("CsvBrand");
+    expect(p.minOrderQty).toBe(2);
+    expect(p.variants[0]!.salePrice).toBe("19.99");
+    expect(p.variants[0]!.weightG).toBe(180);
+    // Re-import: same path/brand/tags MATCH instead of duplicating.
+    const again = await importProducts(tenantId, rows.slice(0, 2), mapping);
+    expect(again.updated).toBe(1);
+    const cats = await resolveCategoryFilter(tenantId, "Apparel");
+    expect(cats.length).toBe(2); // Apparel + Shirts, no duplicates
+  });
+
+  it("depth-7 category path is a per-row error (cap 6), not a crash", async () => {
+    const path = ["L1","L2","L3","L4","L5","L6","L7"].join(" > ");
+    const rows = [["name","price","cat"],["Deep product","5.00",path]];
+    const result = await importProducts(tenantId, rows, { name: "name", price: "price", category: "cat" });
+    expect(result.errors[0]!.reason).toMatch(/depth/i);
   });
 });

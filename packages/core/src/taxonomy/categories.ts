@@ -312,6 +312,76 @@ export async function createCategory(tenantId: string, raw: unknown): Promise<Ca
   return created;
 }
 
+/**
+ * Match-or-create a category PATH (root → leaf), each level matched
+ * case-insensitively by NAME against existing categories under the previous
+ * match; unmatched levels are auto-created (`source='manual'`, service-generated
+ * slug) under the matched parent. All under the per-tenant claimCategoryTree
+ * lock. Depth is capped at MAX_CATEGORY_DEPTH — a longer path is a
+ * `CoreError("validation")` (surfaces as a per-row CSV/sync error, never a
+ * crash). Returns the leaf id plus every level id (root-first). Used by CSV
+ * import (Task 15) and sync (Task 8).
+ */
+export async function matchOrCreateCategoryPath(
+  tenantId: string,
+  path: string[],
+): Promise<{ leafId: string; ids: string[] }> {
+  const segments = path.map((s) => s.trim()).filter((s) => s.length > 0);
+  if (segments.length === 0) {
+    throw new CoreError("validation", "category path is empty");
+  }
+  if (segments.length > MAX_CATEGORY_DEPTH) {
+    throw new CoreError(
+      "validation",
+      `category path depth ${segments.length} exceeds cap ${MAX_CATEGORY_DEPTH}`,
+    );
+  }
+  const createdIds: string[] = [];
+  const { ids, leafId } = await withTenant(tenantId, async (tx) => {
+    await claimCategoryTree(tx, tenantId);
+    const { sql } = drizzleOperators(tx);
+    const collected: string[] = [];
+    let parentId: string | null = null;
+    for (const name of segments) {
+      const found = await tx.execute(sql`
+        select id::text as id from categories
+         where tenant_id = ${tenantId}
+           and parent_id is not distinct from ${parentId}
+           and lower(name) = lower(${name})
+         limit 1`);
+      const matched = (found.rows[0] as { id: string } | undefined)?.id;
+      let id: string;
+      if (matched !== undefined) {
+        id = matched;
+      } else {
+        const scope: string | null = parentId;
+        id = await retryOnce23505<string>(tx, async (t): Promise<string> => {
+          const slug = await ensureUniqueSiblingSlugTx(
+            t,
+            tenantId,
+            scope,
+            slugifyCatalogName(name),
+          );
+          const inserted = await t
+            .insert(categories)
+            .values({ tenantId, name, slug, parentId: scope, source: "manual" })
+            .returning({ id: categories.id });
+          return inserted[0]!.id;
+        });
+        createdIds.push(id);
+      }
+      collected.push(id);
+      parentId = id;
+    }
+    return { ids: collected, leafId: collected[collected.length - 1]! };
+  });
+  // §5: machine-translate newly created categories (best-effort, no-op when off).
+  for (const id of createdIds) {
+    await enqueueTranslateBestEffort(tenantId, "category", id);
+  }
+  return { leafId, ids };
+}
+
 export async function updateCategory(
   tenantId: string,
   id: string,

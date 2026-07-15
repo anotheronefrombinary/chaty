@@ -132,3 +132,15 @@ export async function matchOrCreateTagsTx(
   }
   return ids;
 }
+
+/**
+ * Non-tx wrapper over matchOrCreateTagsTx: opens its own withTenant. Used by
+ * CSV import (Task 15), which upserts a row's tags outside a shared tx.
+ */
+export async function matchOrCreateTags(
+  tenantId: string,
+  names: string[],
+  source = "manual",
+): Promise<string[]> {
+  return withTenant(tenantId, (tx) => matchOrCreateTagsTx(tx, tenantId, names, source));
+}
