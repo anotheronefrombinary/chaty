@@ -1,10 +1,10 @@
 /**
- * Client-side contract for the admin products API (SPEC §6), reconciled
+ * Client-side contract for the admin products API (SPEC §6/§7), reconciled
  * against the delivered @chaty/core exports. This is the ONLY module in
  * apps/web that imports from @chaty/core/products and /csv.
  *
  * Route shapes (the core agent owns the handlers):
- *   GET    /api/admin/products?search=&page=&pageSize=  → ProductListResult
+ *   GET    /api/admin/products?…filters…&sort=&dir=&page=&pageSize=  → ProductListResult
  *   POST   /api/admin/products                          → created product
  *   PATCH  /api/admin/products/:id                      → updated product
  *   DELETE /api/admin/products/:id                      → deactivated product
@@ -26,7 +26,11 @@ import type {
 // client bundle.
 import { CsvParseError, parseCsv } from "@chaty/core/csv/parse";
 
-import { apiFetch } from "@/lib/api";
+// Relative import (not "@/lib/api"): the colocated vitest suite runs with the
+// bare vitest config (no tsconfig-paths alias), and products.ts is now loaded
+// by lib/products-view.test.ts — the "@/" alias resolves for next build but
+// not for vitest, so this sibling import keeps the pure-logic tests runnable.
+import { apiFetch } from "./api";
 
 export { CsvParseError, parseCsv };
 export type {
@@ -49,12 +53,55 @@ export const MAX_IMPORT_ROWS = 5000;
 // timestamps become ISO strings and numerics stay strings (money rule).
 // ---------------------------------------------------------------------------
 
-export type ProductType = "simple" | "variable";
+export type ProductType = "simple" | "variable" | "external";
 export type StockStatus = "in_stock" | "out_of_stock" | "unknown";
+export type ProductStatus = "draft" | "active" | "archived";
+export type BackorderPolicy = "deny" | "allow";
+export type RelationType =
+  | "upsell"
+  | "cross_sell"
+  | "related"
+  | "grouped_child"
+  | "bundle_item";
 
 export interface ProductOption {
   name: string;
   values: string[];
+}
+
+export interface PriceTier {
+  minQty: number;
+  unitPrice: string;
+}
+
+export interface ProductImage {
+  id?: string;
+  url: string;
+  alt: string | null;
+  position: number;
+  variantId: string | null;
+}
+
+export interface ProductCategoryLink {
+  id: string;
+  name: string;
+  isPrimary: boolean;
+}
+
+export interface ProductTagLink {
+  id: string;
+  name: string;
+}
+
+export interface ProductRelation {
+  relation: RelationType;
+  relatedProductId: string;
+  /** Target product name — serialized by the admin product GET (Plan A canonical §6). */
+  relatedProductName: string;
+  source: string;
+  position: number;
+  /** null except bundle_item (Plan A canonical §6). */
+  qty: number | null;
 }
 
 export interface AdminVariant {
@@ -65,6 +112,20 @@ export interface AdminVariant {
   optionValues: Record<string, string>;
   price: string;
   compareAtPrice: string | null;
+  salePrice: string | null;
+  saleStartsAt: string | null;
+  saleEndsAt: string | null;
+  barcode: string | null;
+  weightG: number | null;
+  lengthMm: number | null;
+  widthMm: number | null;
+  heightMm: number | null;
+  /** null = inherit the tenant allow_backorders setting (SPEC v1.3 §1). */
+  backorderPolicy: BackorderPolicy | null;
+  tiers: PriceTier[];
+  /** Server-computed effective-now unit price (effectiveUnitPrice at qty 1) — Plan A canonical §6; render, never recompute. */
+  effectivePrice: string | null;
+  onSale: boolean;
   currency: string;
   stockStatus: StockStatus;
   stockQty: number | null;
@@ -78,28 +139,44 @@ export interface AdminProduct {
   id: string;
   name: string;
   description: string | null;
+  /** Denormalized backcompat columns — display-only (§1). */
   brand: string | null;
   category: string | null;
+  brandId: string | null;
+  categories: ProductCategoryLink[];
+  tags: ProductTagLink[];
+  images: ProductImage[];
+  relations: ProductRelation[];
   productType: ProductType;
   options: ProductOption[];
   attributes: Record<string, string>;
   imageUrl: string | null;
   url: string | null;
   active: boolean;
+  status: ProductStatus;
   source: string;
   externalId: string | null;
-  /** Filter-only per SPEC §4 — never display; derive shown prices from variants. */
+  /** Filter-only per SPEC §4 — never display; the shown range is `priceRange` below. */
   priceMin: string | null;
   priceMax: string | null;
+  /** Server-computed effective-now range (Plan A canonical §6, §2/§7) — rendered verbatim; the UI never derives a money range. null when the product has no priced active variants. */
+  priceRange: { min: string; max: string } | null;
   currency: string;
+  slug: string | null;
+  metaTitle: string | null;
+  metaDescription: string | null;
+  minOrderQty: number | null;
+  maxOrderQty: number | null;
+  qtyStep: number | null;
+  soldIndividually: boolean;
+  requiresShipping: boolean;
+  virtual: boolean;
+  externalUrl: string | null;
+  externalButtonText: string | null;
+  ratingAvg: string | null;
+  ratingCount: number | null;
   updatedAt: string;
   variants: AdminVariant[];
-}
-
-export interface ProductListParams {
-  search?: string;
-  page: number;
-  pageSize: number;
 }
 
 export interface ProductListResponse {
@@ -109,28 +186,191 @@ export interface ProductListResponse {
   pageSize: number;
 }
 
+export type StockFilter = "in_stock" | "out_of_stock";
+export type ProductSort = "name" | "price" | "updated";
+export type SortDir = "asc" | "desc";
+
+export interface ProductListParams {
+  search?: string;
+  page: number;
+  pageSize: number;
+  status?: ProductStatus;
+  /** Matches the node AND its subtree server-side (resolveCategoryFilter, §6). */
+  categoryId?: string;
+  brandId?: string;
+  tagId?: string;
+  stock?: StockFilter;
+  source?: string;
+  sort?: ProductSort;
+  dir?: SortDir;
+}
+
+/** Pure — unit-tested. Omits unset filters so URLs stay canonical/cacheable. */
+export function buildProductListQuery(
+  params: ProductListParams,
+): URLSearchParams {
+  const qs = new URLSearchParams({
+    page: String(params.page),
+    pageSize: String(params.pageSize),
+  });
+  if (params.search) qs.set("search", params.search);
+  if (params.status) qs.set("status", params.status);
+  if (params.categoryId) qs.set("categoryId", params.categoryId);
+  if (params.brandId) qs.set("brandId", params.brandId);
+  if (params.tagId) qs.set("tagId", params.tagId);
+  if (params.stock) qs.set("stock", params.stock);
+  if (params.source) qs.set("source", params.source);
+  if (params.sort) qs.set("sort", params.sort);
+  if (params.dir) qs.set("dir", params.dir);
+  return qs;
+}
+
+// ---------------------------------------------------------------------------
+// Wire reconcile (Task 1 Step 1): the shipped Plan A list serializer returns
+// each product with `categoryLinks` ({categoryId,name,slug,isPrimary}[]) and
+// `tagIds` (string[]) and does NOT emit a product-level `priceRange`. We map
+// that wire shape onto the AdminProduct contract HERE (and only here) so every
+// component/test sees the canonical field names. `priceRange` is passed through
+// when present and null otherwise — the UI never derives a money range.
+// ---------------------------------------------------------------------------
+
+interface WireCategoryLink {
+  categoryId: string;
+  name: string;
+  slug: string;
+  isPrimary: boolean;
+}
+
+interface WireProduct
+  extends Omit<AdminProduct, "categories" | "tags" | "priceRange"> {
+  categoryLinks?: WireCategoryLink[];
+  tagIds?: string[];
+  priceRange?: { min: string; max: string } | null;
+}
+
+interface WireListResponse {
+  items: WireProduct[];
+  total: number;
+  page: number;
+  pageSize: number;
+}
+
+function toAdminProduct(wire: WireProduct): AdminProduct {
+  const { categoryLinks, tagIds, priceRange, ...rest } = wire;
+  return {
+    ...rest,
+    categories: (categoryLinks ?? []).map((c) => ({
+      id: c.categoryId,
+      name: c.name,
+      isPrimary: c.isPrimary,
+    })),
+    // The list payload ships only tag ids (no names); the id doubles as the
+    // label here — Task 1 never renders list tags, and the editor loads names
+    // via the taxonomy list.
+    tags: (tagIds ?? []).map((id) => ({ id, name: id })),
+    priceRange: priceRange ?? null,
+  };
+}
+
+export function listProducts(
+  params: ProductListParams,
+): Promise<ProductListResponse> {
+  return apiFetch<WireListResponse>(
+    `/api/admin/products?${buildProductListQuery(params)}`,
+  ).then((res) => ({ ...res, items: res.items.map(toAdminProduct) }));
+}
+
 /**
- * Displayed price range, derived from active variants (SPEC §4/§16.4:
- * price_min/max are range-filter columns, never shown to anyone). Picks
- * min/max by numeric ordering but displays the original numeric(12,2)
- * strings — no arithmetic is ever performed on prices.
+ * "12.34" → 1234 integer cents via string parsing — comparison helper ONLY
+ * (iron rule 5: the UI never computes money; the server owns all arithmetic).
  */
-export function variantPriceRange(product: AdminProduct): {
+export function moneyCents(value: string): number | null {
+  const match = /^(\d{1,10})(?:\.(\d{1,2}))?$/.exec(value.trim());
+  if (!match) return null;
+  const whole = Number.parseInt(match[1]!, 10);
+  const frac = match[2] ?? "";
+  const cents =
+    frac.length === 0
+      ? 0
+      : frac.length === 1
+        ? Number.parseInt(frac, 10) * 10
+        : Number.parseInt(frac, 10);
+  return whole * 100 + cents;
+}
+
+/**
+ * Displayed price range for the list/detail row. Plan A canonical §6 (§2/§7):
+ * the effective-now range is SERVER-computed (per-product `priceRange`, derived
+ * from effective prices) and rendered verbatim — the UI never selects or derives
+ * a money range client-side, and never falls back to the stored price_min/max.
+ * `onSale` folds the server per-variant `onSale` flags over ACTIVE variants
+ * (a boolean OR — not money math).
+ */
+export function displayPriceRange(product: AdminProduct): {
   min: string | null;
   max: string | null;
+  onSale: boolean;
 } {
-  let min: string | null = null;
-  let max: string | null = null;
+  const onSale = product.variants.some((v) => v.active && v.onSale);
+  return {
+    min: product.priceRange?.min ?? null,
+    max: product.priceRange?.max ?? null,
+    onSale,
+  };
+}
+
+/** Aggregate stock across active variants (plain integer math — not money). */
+export function stockSummary(product: AdminProduct): {
+  label: string;
+  tone: "ok" | "out" | "muted";
+} {
+  let tracked = false;
+  let total = 0;
+  let anyIn = false;
   for (const variant of product.variants) {
     if (!variant.active) continue;
-    if (min === null || Number(variant.price) < Number(min)) {
-      min = variant.price;
+    if (variant.stockQty != null) {
+      tracked = true;
+      total += variant.stockQty;
     }
-    if (max === null || Number(variant.price) > Number(max)) {
-      max = variant.price;
-    }
+    if (variant.stockStatus === "in_stock") anyIn = true;
   }
-  return { min, max };
+  if (tracked) {
+    return total > 0
+      ? { label: `${total} in stock`, tone: "ok" }
+      : { label: "Out of stock", tone: "out" };
+  }
+  if (anyIn) return { label: "In stock", tone: "ok" };
+  const anyOut = product.variants.some(
+    (v) => v.active && v.stockStatus === "out_of_stock",
+  );
+  return anyOut
+    ? { label: "Out of stock", tone: "out" }
+    : { label: "Not tracked", tone: "muted" };
+}
+
+export const SOURCE_LABELS: Record<string, string> = {
+  manual: "Manual",
+  woocommerce: "WooCommerce",
+  shopify: "Shopify",
+  cscart: "CS-Cart",
+};
+
+export const STATUS_OPTIONS: ReadonlyArray<{
+  value: ProductStatus;
+  label: string;
+}> = [
+  { value: "draft", label: "Draft" },
+  { value: "active", label: "Active" },
+  { value: "archived", label: "Archived" },
+];
+
+/** Status change (bulk + archive dialog). PATCH keeps `active` in sync server-side (§1). */
+export function setProductStatus(
+  id: string,
+  status: ProductStatus,
+): Promise<AdminProduct> {
+  return updateProduct(id, { status } as UpdateProductInput);
 }
 
 // ---------------------------------------------------------------------------
@@ -196,17 +436,6 @@ export interface CsvImportPayload {
 // ---------------------------------------------------------------------------
 // API calls
 // ---------------------------------------------------------------------------
-
-export function listProducts(
-  params: ProductListParams,
-): Promise<ProductListResponse> {
-  const search = new URLSearchParams({
-    page: String(params.page),
-    pageSize: String(params.pageSize),
-  });
-  if (params.search) search.set("search", params.search);
-  return apiFetch<ProductListResponse>(`/api/admin/products?${search}`);
-}
 
 /**
  * Payloads are typed against the shared @chaty/core zod schemas
