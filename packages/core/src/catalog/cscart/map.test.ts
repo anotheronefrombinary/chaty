@@ -6,20 +6,28 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   buildOptionIndex,
+  categoryIdList,
+  type CsCartMapContext,
+  cscartDimensionToMm,
+  cscartWeightToGrams,
   featureValueToString,
   htmlToText,
+  mapCategories,
   mapCombinationProduct,
   mapCombinationVariant,
   mapCsCartPrice,
   mapFeaturesToAttributes,
+  mapQtyRules,
   mapSimpleProduct,
   mapStock,
+  mapTiers,
   mapVariationGroup,
+  phpSerializedNumber,
   toMoney,
   variationFeatureIds,
   variationGroupId,
 } from "./map";
-import type { CsCartCombination, CsCartOption, CsCartProduct } from "./types";
+import type { CsCartCategory, CsCartCombination, CsCartOption, CsCartProduct } from "./types";
 
 describe("toMoney / mapCsCartPrice", () => {
   it("normalizes money and surfaces list_price as compare-at only when higher", () => {
@@ -273,6 +281,132 @@ describe("mapVariationGroup", () => {
     const child = { ...GROUP_CHILD, product_features: { "9": GROUP_CHILD.product_features!["9"]! } };
     mapVariationGroup([GROUP_PARENT, child], "USD", warn);
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("missing feature 7 value"));
+  });
+});
+
+// ── v1.3 §3 growth: tiers, shipping units, php-serialized dims, categories ────
+
+describe("mapTiers", () => {
+  it("keeps default-group absolute tiers, warns+skips percentage rows, treats lower_limit 1 as legal", () => {
+    const warn = vi.fn();
+    const tiers = mapTiers(
+      [
+        { usergroup_id: 0, lower_limit: 1, price: "20.00" }, // legal minQty 1
+        { lower_limit: 10, price: "18.00" }, // usergroup absent → default group
+        { usergroup_id: 0, lower_limit: 5, percentage_discount: "10" }, // percentage → skipped
+        { usergroup_id: 3, lower_limit: 10, price: "15.00" }, // non-default group → skipped
+        { usergroup_id: 0, lower_limit: 20, price: "16.00" },
+      ],
+      warn,
+    );
+    // sorted ascending by minQty; percentage + non-default dropped.
+    expect(tiers).toEqual([
+      { minQty: 1, unitPrice: "20.00" },
+      { minQty: 10, unitPrice: "18.00" },
+      { minQty: 20, unitPrice: "16.00" },
+    ]);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("percentage_discount not applied"));
+  });
+
+  it("defaults an absent/<1 lower_limit to minQty 1 and returns [] for no prices", () => {
+    expect(mapTiers([{ usergroup_id: 0, price: "9.00" }], vi.fn())).toEqual([{ minQty: 1, unitPrice: "9.00" }]);
+    expect(mapTiers(undefined, vi.fn())).toEqual([]);
+  });
+});
+
+describe("mapQtyRules", () => {
+  it("maps min/max/step, dropping 0/absent", () => {
+    expect(mapQtyRules({ product_id: 1, min_qty: 2, max_qty: 10, qty_step: 2 })).toEqual({ minQty: 2, maxQty: 10, qtyStep: 2 });
+    expect(mapQtyRules({ product_id: 1, min_qty: 0, qty_step: 0 })).toEqual({});
+  });
+});
+
+describe("phpSerializedNumber", () => {
+  // a real-shaped CS-Cart shipping_params serialization.
+  const SP =
+    'a:5:{s:16:"min_items_in_box";i:1;s:15:"max_items_in_box";i:0;s:10:"box_length";i:30;s:9:"box_width";i:20;s:10:"box_height";s:2:"15";}';
+  it("extracts int, and string-wrapped numeric fields from a real-shaped map", () => {
+    expect(phpSerializedNumber(SP, "min_items_in_box")).toBe(1);
+    expect(phpSerializedNumber(SP, "box_length")).toBe(30);
+    expect(phpSerializedNumber(SP, "box_width")).toBe(20);
+    expect(phpSerializedNumber(SP, "box_height")).toBe(15); // s:2:"15"
+  });
+  it("extracts a double field", () => {
+    expect(phpSerializedNumber('a:1:{s:6:"weight";d:2.5;}', "weight")).toBe(2.5);
+  });
+  it("returns null for a missing key or garbage input", () => {
+    expect(phpSerializedNumber(SP, "nope")).toBeNull();
+    expect(phpSerializedNumber("not serialized at all", "box_length")).toBeNull();
+    expect(phpSerializedNumber("", "box_length")).toBeNull();
+  });
+});
+
+describe("cscartWeightToGrams / cscartDimensionToMm", () => {
+  it("converts metric (default) and imperial store units", () => {
+    expect(cscartWeightToGrams("2", "kg")).toBe(2000);
+    expect(cscartWeightToGrams("2")).toBe(2000); // default kg
+    expect(cscartWeightToGrams("1", "lbs")).toBe(454); // 453.59237 rounded
+    expect(cscartWeightToGrams("0")).toBeNull();
+    expect(cscartDimensionToMm("30", "cm")).toBe(300);
+    expect(cscartDimensionToMm("30")).toBe(300); // default cm
+    expect(cscartDimensionToMm("12", "in")).toBe(305); // 12×25.4 = 304.8 → 305
+    expect(cscartDimensionToMm(null)).toBeNull();
+  });
+});
+
+describe("categoryIdList / mapCategories", () => {
+  const ctx: CsCartMapContext = {
+    categoryById: new Map<string, CsCartCategory>([
+      ["100", { category_id: 100, parent_id: 0, category: "Home" }],
+      ["200", { category_id: 200, parent_id: 100, category: "Kitchen" }],
+    ]),
+  };
+  it("orders main_category first, then category_ids, deduped, dropping 0/empty", () => {
+    expect(categoryIdList({ product_id: 1, main_category: 200, category_ids: [100, 200, 0] })).toEqual(["200", "100"]);
+    expect(categoryIdList({ product_id: 1, category_ids: "100, 200" })).toEqual(["100", "200"]);
+  });
+  it("resolves ids to name + parentExternalId via the tree, skipping unknown ids", () => {
+    const refs = mapCategories({ product_id: 1, main_category: 200, category_ids: [100, 999] }, ctx);
+    expect(refs).toEqual([
+      { name: "Kitchen", externalId: "200", parentExternalId: "100" },
+      { name: "Home", externalId: "100" },
+    ]);
+  });
+});
+
+describe("mapSimpleProduct (v1.3 detail fields)", () => {
+  it("carries tiers, qty rules, free_shipping attribute, weight/box dims, and categories", () => {
+    const warn = vi.fn();
+    const ctx: CsCartMapContext = {
+      categoryById: new Map<string, CsCartCategory>([["50", { category_id: 50, parent_id: 0, category: "Tools" }]]),
+      weightUnit: "lbs",
+      dimensionUnit: "in",
+    };
+    const product: CsCartProduct = {
+      product_id: 8,
+      product: "Hammer",
+      price: "12.00",
+      amount: "4",
+      tracking: "B",
+      main_category: 50,
+      free_shipping: "Y",
+      min_qty: 2,
+      qty_step: 2,
+      weight: "1", // 1 lb → 454 g
+      shipping_params: 'a:3:{s:10:"box_length";i:10;s:9:"box_width";i:5;s:10:"box_height";i:5;}',
+      prices: [{ usergroup_id: 0, lower_limit: 5, price: "10.00" }],
+    };
+    const p = mapSimpleProduct(product, "USD", warn, ctx)!;
+    expect(p.attributes).toEqual({ free_shipping: "yes" });
+    expect(p.minQty).toBe(2);
+    expect(p.qtyStep).toBe(2);
+    expect(p.categories).toEqual([{ name: "Tools", externalId: "50" }]);
+    const v = p.variants[0]!;
+    expect(v.tiers).toEqual([{ minQty: 5, unitPrice: "10.00" }]);
+    expect(v.weightG).toBe(454);
+    expect(v.lengthMm).toBe(254); // 10 in → 254 mm
+    expect(v.widthMm).toBe(127);
+    expect(v.heightMm).toBe(127);
   });
 });
 

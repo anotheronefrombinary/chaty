@@ -17,7 +17,7 @@ import {
   unwrapList,
 } from "./client";
 import { registerCsCartAdapter, csCartAdapter } from "./index";
-import type { CsCartCombination, CsCartOption, CsCartProduct } from "./types";
+import type { CsCartCategory, CsCartCombination, CsCartOption, CsCartProduct } from "./types";
 
 const STORE = "https://shop.example.com";
 const CREDS = { adminEmail: "admin@shop.com", apiKey: "key_x", storeUrl: STORE };
@@ -29,6 +29,7 @@ interface Routes {
   details?: Record<string, CsCartProduct>;
   options?: Record<string, CsCartOption[]>;
   combinations?: Record<string, CsCartCombination[]>;
+  categories?: CsCartCategory[];
 }
 interface Call {
   url: string;
@@ -49,6 +50,10 @@ function makeHttp(routes: Routes, calls: Call[] = []): CatalogFetchLike {
     if (u.pathname.endsWith("/currencies")) {
       if (routes.currencyStatus && routes.currencyStatus >= 400) return reply(null, routes.currencyStatus);
       return reply({ currencies: [{ currency_code: routes.currency ?? "USD", is_primary: "Y" }] });
+    }
+    if (u.pathname.endsWith("/categories")) {
+      const page = Number(u.searchParams.get("page") ?? "1");
+      return reply({ categories: page === 1 ? routes.categories ?? [] : [] });
     }
     const detail = u.pathname.match(/\/products\/(\d+)$/);
     if (detail) {
@@ -202,6 +207,72 @@ describe("CsCartAdapter.fetchProducts", () => {
   it("returns [] for a store with no active products", async () => {
     const out = await new CsCartAdapter().fetchProducts(CREDS, ctx(makeHttp({ currency: "USD", productPages: [[]] })));
     expect(out).toEqual([]);
+  });
+
+  it("spends exactly listPages + N /products requests (§3 detail-GET budget)", async () => {
+    const calls: Call[] = [];
+    // 5 lean list rows over one list page; each carries its detail (with tiers).
+    const rows: CsCartProduct[] = [1, 2, 3, 4, 5].map((n) => ({ product_id: n, product: `P${n}`, price: "5.00" }));
+    const details: Record<string, CsCartProduct> = {};
+    for (const n of [1, 2, 3, 4, 5]) {
+      details[String(n)] = {
+        product_id: n,
+        product: `P${n}`,
+        price: "5.00",
+        prices: [{ usergroup_id: 0, lower_limit: 10, price: "4.00" }],
+      };
+    }
+    const http = makeHttp({ currency: "USD", productPages: [rows], details }, calls);
+    const out = await new CsCartAdapter().fetchProducts(CREDS, ctx(http));
+    expect(out).toHaveLength(5);
+    // detail supersedes the list row → the tier is present.
+    expect(out[0]!.variants[0]!.tiers).toEqual([{ minQty: 10, unitPrice: "4.00" }]);
+
+    // Count ONLY /products list + detail URLs (combinations/options excluded).
+    const productUrls = calls.filter(
+      (c) => /\/products$/.test(c.pathname) || /\/products\/\d+$/.test(c.pathname),
+    );
+    const listCalls = productUrls.filter((c) => /\/products$/.test(c.pathname));
+    const detailCalls = productUrls.filter((c) => /\/products\/\d+$/.test(c.pathname));
+    expect(listCalls).toHaveLength(1); // 1 × /products?page=1…
+    expect(detailCalls).toHaveLength(5); // 5 × /products/<id>
+    expect(productUrls).toHaveLength(6); // listPages(1) + N(5)
+  });
+
+  it("resolves category paths from the fetched /categories tree (main_category first)", async () => {
+    const categories: CsCartCategory[] = [
+      { category_id: 100, parent_id: 0, category: "Home" },
+      { category_id: 200, parent_id: 100, category: "Kitchen" },
+    ];
+    const detail: CsCartProduct = {
+      product_id: 7,
+      product: "Kettle",
+      price: "40.00",
+      main_category: 200,
+      category_ids: [100, 200],
+    };
+    const http = makeHttp({ currency: "USD", productPages: [[{ product_id: 7, product: "Kettle", price: "40.00" }]], details: { "7": detail }, categories });
+    const out = await new CsCartAdapter().fetchProducts(CREDS, ctx(http));
+    // main_category (200 → Kitchen) is primary; 100 (Home) follows; deduped.
+    expect(out[0]!.categories).toEqual([
+      { name: "Kitchen", externalId: "200", parentExternalId: "100" },
+      { name: "Home", externalId: "100" },
+    ]);
+  });
+});
+
+describe("CsCartAdapter.fetchCategories", () => {
+  it("maps the /categories tree to NormalizedCategoryNode[] (root parent dropped)", async () => {
+    const categories: CsCartCategory[] = [
+      { category_id: 100, parent_id: 0, category: "Home" },
+      { category_id: 200, parent_id: 100, category: "Kitchen" },
+      { category_id: 0, parent_id: 0, category: "Bogus" }, // id 0 dropped
+    ];
+    const out = await new CsCartAdapter().fetchCategories(CREDS, ctx(makeHttp({ categories })));
+    expect(out).toEqual([
+      { externalId: "100", name: "Home" },
+      { externalId: "200", name: "Kitchen", parentExternalId: "100" },
+    ]);
   });
 });
 

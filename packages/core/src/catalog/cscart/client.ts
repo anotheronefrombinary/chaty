@@ -16,6 +16,7 @@ import { Buffer } from "node:buffer";
 import { normalizeStoreCurrency } from "../normalize";
 import type { CatalogFetchLike } from "../types";
 import type {
+  CsCartCategory,
   CsCartCombination,
   CsCartOption,
   CsCartProduct,
@@ -144,6 +145,52 @@ export class CsCartRestClient {
       if (batch.length < this.perPage) break;
     }
     return all;
+  }
+
+  /** Every category across all pages (`/categories`), for tree/path resolution (§3). */
+  async listCategories(): Promise<CsCartCategory[]> {
+    const all: CsCartCategory[] = [];
+    for (let page = 1; page <= MAX_LIST_PAGES; page++) {
+      const data = await this.getJson<unknown>("/categories", {
+        page,
+        items_per_page: this.perPage,
+      });
+      const batch = unwrapList<CsCartCategory>(data, "categories");
+      all.push(...batch);
+      if (batch.length < this.perPage) break;
+    }
+    return all;
+  }
+
+  /**
+   * Detail-GET every listed product (`/products/:id`) under a bounded concurrency
+   * — the §3 request-count budget: the LIST rows carry no tiers/shipping/category
+   * ids, so v1.3 does one detail GET per product. Runs through the same
+   * retry/backoff client; a per-id failure yields null (logged upstream), never a
+   * whole-batch crash. Returns a Map keyed by the requested id (string).
+   */
+  async getProductsDetailBatch(
+    ids: string[],
+    concurrency = 4,
+  ): Promise<Map<string, CsCartProduct | null>> {
+    const out = new Map<string, CsCartProduct | null>();
+    const unique = [...new Set(ids.map((id) => String(id)))];
+    let cursor = 0;
+    const worker = async (): Promise<void> => {
+      for (;;) {
+        const i = cursor++;
+        if (i >= unique.length) return;
+        const id = unique[i]!;
+        try {
+          out.set(id, await this.getProduct(id));
+        } catch {
+          out.set(id, null);
+        }
+      }
+    };
+    const lanes = Math.max(1, Math.min(concurrency, unique.length));
+    await Promise.all(Array.from({ length: lanes }, () => worker()));
+    return out;
   }
 
   /** A single product's full detail (product_options, product_features, variation fields). */

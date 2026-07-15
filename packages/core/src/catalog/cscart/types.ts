@@ -70,6 +70,32 @@ export interface CsCartOption {
   variants?: CsCartOptionVariant[] | Record<string, CsCartOptionVariant>;
 }
 
+/**
+ * One CS-Cart category from `/api/categories`. `parent_id` wires the tree
+ * (0/absent = root); `category` is the display name. Ids arrive number-or-string.
+ */
+export interface CsCartCategory {
+  category_id?: CsCartScalar;
+  parent_id?: CsCartScalar;
+  category?: string;
+}
+
+/**
+ * One row of a product's `prices` array (qty-discount tiers). `usergroup_id` 0 or
+ * absent = the default (all-customers) group. A tier either carries an absolute
+ * `price` OR a `percentage_discount` — v1.3 keeps ONLY absolute-price default-group
+ * tiers; percentage rows are LOGGED and skipped (no guessing, §11.2).
+ */
+export interface CsCartPriceTier {
+  usergroup_id?: CsCartScalar;
+  /** the qty threshold this tier's price applies from (≥ 1). */
+  lower_limit?: CsCartScalar;
+  /** absolute per-unit price at this tier. */
+  price?: CsCartScalar;
+  /** present on percentage tiers — mutually exclusive with an absolute price. */
+  percentage_discount?: CsCartScalar;
+}
+
 /** One inventory combination = one purchasable variant of a product. */
 export interface CsCartCombination {
   combination_hash?: CsCartScalar;
@@ -109,6 +135,21 @@ export interface CsCartProduct {
   variation_parent_product_id?: CsCartScalar;
   /** feature ids that define the variation group — array or comma string. */
   variation_feature_ids?: CsCartScalar[] | string;
+  // ----- v1.3 §3 growth (present on the /products/:id DETAIL payload) -----
+  /** qty-discount tiers (default group, absolute price) → variant tiers. */
+  prices?: CsCartPriceTier[];
+  /** order-quantity rules → NormalizedProduct.minQty/maxQty/qtyStep (0 → undefined). */
+  min_qty?: CsCartScalar;
+  max_qty?: CsCartScalar;
+  qty_step?: CsCartScalar;
+  /** Y/N — free shipping flag → attributes["free_shipping"] = "yes" (grounding only). */
+  free_shipping?: string;
+  /** PHP-serialized map of box dims (min_items_in_box, box_length/width/height). */
+  shipping_params?: string;
+  /** product weight in store units → integer grams. */
+  weight?: CsCartScalar;
+  /** assigned category ids — array or comma string (main_category is the primary). */
+  category_ids?: CsCartScalar[] | string;
 }
 
 /**
@@ -123,6 +164,14 @@ export const cscartCredentialsSchema = z.object({
   apiKey: z.string().trim().min(1),
   /** Store root, e.g. "https://shop.example.com" (http/https validated in buildApiBase). */
   storeUrl: z.string().trim().min(1),
+  /**
+   * OPTIONAL store measurement units (§11.2). CS-Cart's REST API exposes no
+   * reliable store-units endpoint, so units are configured at the credential
+   * level; absent → assume metric (kg/cm) with a sync warning. Values like
+   * "kg"/"lbs"/"g"/"oz" (weight) and "cm"/"in"/"mm"/"m" (dimension).
+   */
+  weightUnit: z.string().trim().optional(),
+  dimensionUnit: z.string().trim().optional(),
 });
 
 export type CsCartCredentials = z.infer<typeof cscartCredentialsSchema>;
