@@ -20,12 +20,16 @@ import {
   updateProduct,
   type AdminProduct,
 } from "@/lib/products";
+import { CardAttributes } from "./card-attributes";
 import { CardEssentials } from "./card-essentials";
 import { CardInventory } from "./card-inventory";
 import { CardMedia } from "./card-media";
 import { CardOrganization } from "./card-organization";
 import { CardPricing } from "./card-pricing";
+import { CardRelated } from "./card-related";
+import { CardSeo } from "./card-seo";
 import { CardShipping } from "./card-shipping";
+import { CardTranslations } from "./card-translations";
 import { CardVariants } from "./card-variants";
 import {
   buildCreatePayload,
@@ -209,11 +213,13 @@ export function ProductEditor({ productId }: { productId: string | null }) {
           <CardInventory form={form} product={product} />
           <CardShipping form={form} product={product} />
           <CardVariants form={form} product={product} />
-          {/* Task 6 mounts <CardRelated /> + <CardTranslations /> here */}
+          <CardRelated form={form} product={product} />
+          <CardTranslations form={form} product={product} />
         </div>
         <div className="flex min-w-0 flex-col gap-5">
           <CardOrganization form={form} product={product} />
-          {/* Task 6 mounts <CardSeo /> + <CardAttributes /> here */}
+          <CardSeo form={form} product={product} />
+          <CardAttributes form={form} product={product} />
         </div>
       </div>
     </form>
