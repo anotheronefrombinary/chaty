@@ -29,6 +29,7 @@ export const QUEUES = {
   expiry: "expiry",
   tenantDaily: "tenant_daily",
   helpcenterHolding: "helpcenter_holding",
+  catalogTranslate: "catalog_translate",
 } as const;
 
 export type QueueName = (typeof QUEUES)[keyof typeof QUEUES];
@@ -233,3 +234,28 @@ export const helpcenterHoldingPayloadSchema = z.strictObject({
   trigger: z.enum(["sweep", "manual"]).default("sweep"),
 });
 export type HelpcenterHoldingPayload = z.output<typeof helpcenterHoldingPayloadSchema>;
+
+/**
+ * catalog_translate — SPEC §5 catalog machine-translation. Two shapes on one
+ * queue (same idiom as sync/ingest):
+ *  - { tenantId, entityType, entityId } — refresh translations for ONE entity;
+ *    enqueued best-effort post-commit by the catalog write paths (@chaty/core
+ *    enqueueTranslateBestEffort). The work runs inside withTenant(tenantId) via
+ *    @chaty/core translateEntityDue.
+ *  - { trigger: "nightly-sweep" } — the 04:15 UTC scheduled marker (jobs/
+ *    catalog-translate.ts). Its handler discovers tenants with configured
+ *    locales (ids only — the §3 rollup-style exception) and, per tenant inside
+ *    withTenant, re-translates every entity whose source drifted, then prunes
+ *    orphan rows.
+ */
+export const catalogTranslateEntityPayloadSchema = z.strictObject({
+  tenantId: z.uuid(),
+  entityType: z.enum(["product", "category", "brand", "promotion"]),
+  entityId: z.uuid(),
+});
+export const catalogTranslatePayloadSchema = z.union([
+  catalogTranslateEntityPayloadSchema,
+  z.strictObject({ trigger: z.literal("nightly-sweep") }),
+]);
+export type CatalogTranslatePayload = z.output<typeof catalogTranslatePayloadSchema>;
+export type CatalogTranslateEntityPayload = z.output<typeof catalogTranslateEntityPayloadSchema>;

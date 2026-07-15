@@ -191,6 +191,12 @@ export interface RunAgentInput {
   providerOptions?: SharedV2ProviderOptions;
   /** Env override (tests); defaults to process.env. */
   env?: Record<string, string | undefined>;
+  /**
+   * §5 handler-resolved conversation locale (detected ?? tenant default),
+   * forwarded into makeTools so tools can localize results. The handler never
+   * calls makeTools directly, so this is the ONLY path to MakeToolsContext.locale.
+   */
+  locale?: string;
 }
 
 export interface AgentUsage {
@@ -224,6 +230,13 @@ export interface AgentRun {
   smalltalk: boolean;
   /** True when the reply is the honest handoff fallback (guard-failure). */
   handoff: boolean;
+  /**
+   * §5 the reply-language tag the classify model returned this turn (a by-product
+   * of reply generation), or undefined under mock and every fallback path. The
+   * handler persists conversations.detected_locale only when this is set AND
+   * changed — an undefined value NEVER overwrites a stored locale.
+   */
+  detectedLocale?: string;
   /**
    * Present ONLY when the model called ask_team this turn (§16 — the alternative
    * to fabricating): the clear, standalone question it wants a human teammate to
@@ -350,24 +363,32 @@ function heuristicClassify(message: string): { smalltalk: boolean; searchQuery: 
 const CLASSIFY_SYSTEM =
   "You are a routing pre-processor for a customer-support assistant. Classify the " +
   "customer's latest message and rewrite it as a retrieval query. Respond with ONLY a " +
-  'compact JSON object and no prose: {"smalltalk": boolean, "searchQuery": string}. ' +
+  'compact JSON object and no prose: {"smalltalk": boolean, "searchQuery": string, "locale": string}. ' +
   "smalltalk=true ONLY for greetings, thanks, and chit-chat that need no business facts; " +
   "smalltalk=false for anything about products, prices, stock, policies, delivery, hours, " +
   "or the company. searchQuery: a concise query capturing the intent, in the customer's " +
-  "language and the documents' language when they differ (echo the message for smalltalk).";
+  "language and the documents' language when they differ (echo the message for smalltalk). " +
+  "locale: the BCP-47 lowercase primary tag of the language the REPLY should be in " +
+  '(mirror the customer), e.g. "en", "ka", "ru".';
+
+/** BCP-47 lowercase primary tag (+ optional subtags), matching localeSchema. */
+const LOCALE_RE = /^[a-z]{2,8}(-[a-z0-9]{1,8})*$/;
 
 /**
  * The §4 classifyAndRewrite pre-call. Under the mock provider it is a deterministic
  * heuristic (no model call); under litellm it is ONE cheap generateText returning
  * { smalltalk, searchQuery } as JSON, with the heuristic as a parse-failure fallback.
  */
-async function classifyAndRewrite(
+export async function classifyAndRewrite(
   handle: ModelHandle,
   providerName: string,
   message: string,
   providerOptions: SharedV2ProviderOptions | undefined,
   timeoutMs: number,
-): Promise<{ smalltalk: boolean; searchQuery: string }> {
+): Promise<{ smalltalk: boolean; searchQuery: string; locale?: string }> {
+  // §5: under mock (and every fallback path) locale is undefined — the mock
+  // never calls the classify model, so the handler KEEPS the conversation's
+  // existing detected_locale and NEVER stamps a default from a fallback.
   const fallback = heuristicClassify(message);
   if (providerName === "mock") return fallback;
   try {
@@ -388,12 +409,18 @@ async function classifyAndRewrite(
       parsed !== null &&
       typeof (parsed as Record<string, unknown>)["smalltalk"] === "boolean"
     ) {
-      const obj = parsed as { smalltalk: boolean; searchQuery?: unknown };
+      const obj = parsed as { smalltalk: boolean; searchQuery?: unknown; locale?: unknown };
       const searchQuery =
         typeof obj.searchQuery === "string" && obj.searchQuery.trim() !== ""
           ? obj.searchQuery.trim()
           : fallback.searchQuery;
-      return { smalltalk: obj.smalltalk, searchQuery };
+      // §5: honestly a BY-PRODUCT of reply generation — a well-formed BCP-47
+      // primary tag only; anything else leaves locale undefined.
+      const locale =
+        typeof obj.locale === "string" && LOCALE_RE.test(obj.locale.trim().toLowerCase())
+          ? obj.locale.trim().toLowerCase()
+          : undefined;
+      return { smalltalk: obj.smalltalk, searchQuery, ...(locale ? { locale } : {}) };
     }
   } catch (err) {
     // A wedged/unreachable endpoint must fail the whole turn FAST — don't burn a
@@ -571,6 +598,8 @@ interface BuildRunArgs {
   handoff: boolean;
   /** Set on an ask_team turn (§16): surfaced on run.askTeam; text is suppressed to "". */
   askTeam?: { question: string };
+  /** §5 reply-language tag (undefined under mock/fallback). */
+  detectedLocale?: string | undefined;
   text: string;
   toolResults: Array<{ toolName: string; output: unknown }>;
   usage: LanguageModelUsage;
@@ -583,6 +612,7 @@ function buildRun(args: BuildRunArgs): AgentRun {
     smalltalk: args.smalltalk,
     handoff: args.handoff,
     ...(args.askTeam ? { askTeam: args.askTeam } : {}),
+    ...(args.detectedLocale ? { detectedLocale: args.detectedLocale } : {}),
     buffered: { text: args.text, toolResults: args.toolResults },
     usage: usageView(args.usage),
     debug: args.debug,
@@ -666,14 +696,14 @@ export async function runAgent(input: RunAgentInput): Promise<AgentRun> {
   // the handler refunds the reserved credit instead of hanging the request).
   const timeoutMs = modelRequestTimeoutMs(env);
 
-  // (a) classify + rewrite (one cheap pre-call).
-  const { smalltalk: classifiedSmalltalk, searchQuery } = await classifyAndRewrite(
-    handle,
-    mp.name,
-    input.message,
-    input.providerOptions,
-    timeoutMs,
-  );
+  // (a) classify + rewrite (one cheap pre-call). `detectedLocale` is a §5
+  // by-product: the reply-language tag the classify model returned, or undefined
+  // under mock and every fallback path (never stamp a default from a fallback).
+  const {
+    smalltalk: classifiedSmalltalk,
+    searchQuery,
+    locale: detectedLocale,
+  } = await classifyAndRewrite(handle, mp.name, input.message, input.providerOptions, timeoutMs);
 
   // (b) layered system prompt.
   const toolDesc = await resolveToolDesc(input);
@@ -707,6 +737,7 @@ export async function runAgent(input: RunAgentInput): Promise<AgentRun> {
         mode: input.mode,
         smalltalk: true,
         handoff: false,
+        detectedLocale,
         text: draft.text,
         toolResults: draft.toolResults,
         usage: draft.usage,
@@ -737,6 +768,9 @@ export async function runAgent(input: RunAgentInput): Promise<AgentRun> {
       ...(input.notifier ? { notifier: input.notifier } : {}),
       ...(input.orderNotifier ? { orderNotifier: input.orderNotifier } : {}),
       ...(pending ? { pendingOrderToken: pending.token } : {}),
+      // §5: the handler-resolved conversation locale (detected ?? tenant default)
+      // — the ONLY path by which it reaches MakeToolsContext.locale.
+      ...(input.locale ? { locale: input.locale } : {}),
     });
 
   // A previewed order awaits confirmation: remind the model so a customer "yes"
@@ -763,6 +797,7 @@ export async function runAgent(input: RunAgentInput): Promise<AgentRun> {
       smalltalk: false,
       handoff: false,
       askTeam: { question },
+      detectedLocale,
       text: "", // customer hears nothing this turn (§16 — never fabricate the answer)
       toolResults: draft.toolResults,
       usage: draft.usage,
@@ -819,6 +854,7 @@ export async function runAgent(input: RunAgentInput): Promise<AgentRun> {
         mode: input.mode,
         smalltalk: false,
         handoff: true,
+        detectedLocale,
         text: HANDOFF_FALLBACK,
         toolResults: second.toolResults,
         usage: second.usage,
@@ -841,6 +877,7 @@ export async function runAgent(input: RunAgentInput): Promise<AgentRun> {
     mode: input.mode,
     smalltalk: false,
     handoff: false,
+    detectedLocale,
     text: final.text,
     toolResults: final.toolResults,
     usage: final.usage,

@@ -47,10 +47,24 @@ export const syncJobPayloadSchema = z.strictObject({
 });
 export type SyncJobPayload = z.output<typeof syncJobPayloadSchema>;
 
+/**
+ * catalog_translate — one machine-translation refresh for ONE catalog entity
+ * (§5). Enqueued best-effort post-commit by the catalog write paths. Mirrors
+ * apps/worker/src/jobs/types.ts catalogTranslatePayloadSchema's entity arm (a
+ * superset union there re-validates it on the consumer side).
+ */
+export const catalogTranslateJobPayloadSchema = z.strictObject({
+  tenantId: z.uuid(),
+  entityType: z.enum(["product", "category", "brand", "promotion"]),
+  entityId: z.uuid(),
+});
+export type CatalogTranslateJobPayload = z.output<typeof catalogTranslateJobPayloadSchema>;
+
 /** Queues this package may produce to, with their payload schemas. */
 const PRODUCER_SCHEMAS = {
   ingest: ingestJobPayloadSchema,
   sync: syncJobPayloadSchema,
+  catalog_translate: catalogTranslateJobPayloadSchema,
 } as const;
 
 export type ProducerQueueName = keyof typeof PRODUCER_SCHEMAS;

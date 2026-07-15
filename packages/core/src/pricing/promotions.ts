@@ -13,6 +13,7 @@ import { z } from "zod";
 import { CoreError, translateDbError } from "../products/errors";
 import { drizzleOperators } from "../products/operators";
 import { moneySchema } from "../products/schemas";
+import { enqueueTranslateBestEffort } from "../translations";
 
 const currencyCode = z.string().trim().toUpperCase().regex(/^[A-Z]{3}$/);
 /** ≤2dp percent in (0, 100] — basis-point exact. */
@@ -151,7 +152,7 @@ export async function createPromotion(tenantId: string, raw: unknown): Promise<P
   // create schema only validated it; re-parse through the per-type schema to
   // persist the transformed value. Never throws here (superRefine passed).
   const config = CONFIG_SCHEMAS[input.type].parse(input.config);
-  return withTenant(tenantId, async (tx) => {
+  const created = await withTenant(tenantId, async (tx) => {
     try {
       const rows = await tx
         .insert(promotions)
@@ -173,6 +174,9 @@ export async function createPromotion(tenantId: string, raw: unknown): Promise<P
       translateDbError(error, "promotion");
     }
   });
+  // §5: refresh machine translations for the new promotion (best-effort, no-op when off).
+  await enqueueTranslateBestEffort(tenantId, "promotion", created.id);
+  return created;
 }
 
 export async function updatePromotion(
@@ -181,7 +185,7 @@ export async function updatePromotion(
   raw: unknown,
 ): Promise<PromotionRecord | null> {
   const patch = promotionPatchSchema.parse(raw);
-  return withTenant(tenantId, async (tx) => {
+  const result = await withTenant(tenantId, async (tx) => {
     const existing = await loadPromotionTx(tx, tenantId, id);
     if (!existing) return null;
 
@@ -217,6 +221,9 @@ export async function updatePromotion(
     }
     return rows[0]!;
   });
+  // §5: name may have changed — refresh machine translations.
+  if (result !== null) await enqueueTranslateBestEffort(tenantId, "promotion", result.id);
+  return result;
 }
 
 export async function deletePromotion(tenantId: string, id: string): Promise<boolean> {

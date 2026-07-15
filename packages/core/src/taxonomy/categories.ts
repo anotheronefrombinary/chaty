@@ -15,6 +15,7 @@
 import { categories, claimCategoryTree, withTenant, type TenantTx } from "@chaty/db";
 import { CoreError } from "../products/errors";
 import { drizzleOperators } from "../products/operators";
+import { enqueueTranslateBestEffort } from "../translations";
 import { stripIdFromPromotionsTx } from "./promotions-strip";
 import { categoryCreateSchema, categoryPatchSchema } from "./schemas";
 import { slugifyCatalogName } from "./slug";
@@ -280,7 +281,7 @@ export async function expandCategoryDescendantsTx(
 export async function createCategory(tenantId: string, raw: unknown): Promise<CategoryRecord> {
   const input = categoryCreateSchema.parse(raw);
   const parentId = input.parentId ?? null;
-  return withTenant(tenantId, async (tx) => {
+  const created = await withTenant(tenantId, async (tx) => {
     // Unconditional: root creates need the sibling-slug serialization too — two
     // concurrent same-name ROOT creates would otherwise compute the same slug
     // and one would 23505 on categories_slug_root_idx.
@@ -306,6 +307,9 @@ export async function createCategory(tenantId: string, raw: unknown): Promise<Ca
       return rows[0]!;
     });
   });
+  // §5: refresh machine translations for the new category (best-effort, no-op when off).
+  await enqueueTranslateBestEffort(tenantId, "category", created.id);
+  return created;
 }
 
 export async function updateCategory(
@@ -315,7 +319,7 @@ export async function updateCategory(
 ): Promise<CategoryRecord | null> {
   const patch = categoryPatchSchema.parse(raw);
   const reparent = Object.prototype.hasOwnProperty.call(patch, "parentId");
-  return withTenant(tenantId, async (tx) => {
+  const result = await withTenant(tenantId, async (tx) => {
     const existing = await loadCategoryTx(tx, tenantId, id);
     if (!existing) return null;
 
@@ -374,6 +378,9 @@ export async function updateCategory(
       return updated;
     });
   });
+  // §5: name/description may have changed — refresh machine translations.
+  if (result !== null) await enqueueTranslateBestEffort(tenantId, "category", result.id);
+  return result;
 }
 
 export async function deleteCategory(

@@ -555,3 +555,35 @@ describe("preview/create coupon flow", () => {
     );
   });
 });
+
+// §5 additive localization: with ctx.locale set, search_products attaches a
+// localizedName from catalog_translations while `name` stays the SOURCE string
+// (so follow-up tool calls keep resolving against the source).
+describe("v1.3 search_products locale substitution (§5)", () => {
+  it("attaches localizedName for the ctx locale; name stays source", async () => {
+    const p = await createProduct(tenantId, {
+      name: "Localizeme Widget",
+      variants: [{ price: "5.00", stockStatus: "in_stock" }],
+    });
+    await withTenant(tenantId, (tx) =>
+      tx.execute(
+        `insert into catalog_translations
+           (tenant_id, entity_type, entity_id, locale, field, text, source, source_hash)
+         values ('${tenantId}', 'product', '${p.id}', 'ka', 'name', 'ლოკალი', 'machine', 'x')`,
+      ),
+    );
+
+    const localized = makeTools({ tenantId, conversationId, mode: "widget", locale: "ka" });
+    const res = await call<SearchProductsResult>(localized, "search_products", { query: "localizeme" });
+    const hit = res.products.find((x) => x.id === p.id);
+    expect(hit).toBeDefined();
+    expect(hit!.name).toBe("Localizeme Widget"); // source name unchanged
+    expect(hit!.localizedName).toBe("ლოკალი"); // localized copy attached
+
+    // Without a locale, no localizedName is attached.
+    const plain = makeTools({ tenantId, conversationId, mode: "widget" });
+    const res2 = await call<SearchProductsResult>(plain, "search_products", { query: "localizeme" });
+    const hit2 = res2.products.find((x) => x.id === p.id);
+    expect(hit2?.localizedName).toBeUndefined();
+  });
+});

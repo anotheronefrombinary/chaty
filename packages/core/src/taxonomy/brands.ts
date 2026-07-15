@@ -12,6 +12,7 @@ import { brands, withTenant, type TenantTx } from "@chaty/db";
 import { z } from "zod";
 import { CoreError, translateDbError } from "../products/errors";
 import { drizzleOperators } from "../products/operators";
+import { enqueueTranslateBestEffort } from "../translations";
 import { stripIdFromPromotionsTx } from "./promotions-strip";
 import { slugifyCatalogName } from "./slug";
 
@@ -60,7 +61,7 @@ async function loadBrandTx(
 
 export async function createBrand(tenantId: string, raw: unknown): Promise<BrandRecord> {
   const input = brandInputSchema.parse(raw);
-  return withTenant(tenantId, async (tx) => {
+  const created = await withTenant(tenantId, async (tx) => {
     try {
       const rows = await tx
         .insert(brands)
@@ -77,6 +78,9 @@ export async function createBrand(tenantId: string, raw: unknown): Promise<Brand
       translateDbError(error, "brand");
     }
   });
+  // §5: refresh machine translations for the new brand (best-effort, no-op when off).
+  await enqueueTranslateBestEffort(tenantId, "brand", created.id);
+  return created;
 }
 
 export async function updateBrand(
@@ -85,7 +89,7 @@ export async function updateBrand(
   raw: unknown,
 ): Promise<BrandRecord | null> {
   const patch = brandPatchSchema.parse(raw);
-  return withTenant(tenantId, async (tx) => {
+  const result = await withTenant(tenantId, async (tx) => {
     const existing = await loadBrandTx(tx, tenantId, id);
     if (!existing) return null;
 
@@ -124,6 +128,9 @@ export async function updateBrand(
     }
     return updated;
   });
+  // §5: name/description may have changed — refresh machine translations.
+  if (result !== null) await enqueueTranslateBestEffort(tenantId, "brand", result.id);
+  return result;
 }
 
 export async function deleteBrand(

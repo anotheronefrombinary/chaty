@@ -15,6 +15,7 @@
  */
 import { claimProvisioning, tenantMembers, tenants, withTenant, withUser } from "@chaty/db";
 import { z } from "zod";
+import { localeSchema } from "../translations";
 
 export type Tenant = typeof tenants.$inferSelect;
 
@@ -23,6 +24,8 @@ export interface TenantSettings {
   currency?: string;
   tone?: string;
   welcome_message?: string;
+  /** §5/§6: enabled catalog-translation locales (≤10, BCP-47 lowercase). */
+  locales?: string[];
   [key: string]: unknown;
 }
 
@@ -83,6 +86,8 @@ export const tenantPatchSchema = z.strictObject({
       currency: currencySchema.optional(),
       tone: z.string().trim().min(1).max(2000).optional(),
       welcome_message: z.string().trim().min(1).max(1000).optional(),
+      // §5/§6: the ≤10 enabled locales for catalog machine-translation.
+      locales: z.array(localeSchema).max(10).optional(),
     })
     .optional(),
 });

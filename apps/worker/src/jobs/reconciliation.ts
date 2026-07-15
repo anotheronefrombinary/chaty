@@ -21,10 +21,11 @@
 import {
   detectSpendAnomalies,
   pushSpendAnomalies,
+  reconcileCatalogDenorms,
   reconcileTenantDaily,
 } from "@chaty/core";
 import type { PgBoss } from "pg-boss";
-import { log } from "../log.js";
+import { errorFields, log } from "../log.js";
 import { defineQueue } from "./define.js";
 import { QUEUES, tenantDailyPayloadSchema, type TenantDailyPayload } from "./types.js";
 
@@ -60,6 +61,21 @@ export async function runTenantDailyReconciliation(): Promise<void> {
       anomalies: anomalies.length,
       configured: push.configured,
       delivered: push.delivered,
+    });
+  }
+
+  // §1/§2 catalog denorm re-verify belt — best-effort trailing step. A catalog
+  // hiccup must NEVER fail the billing reconciliation, so it is fully isolated.
+  try {
+    const denorm = await reconcileCatalogDenorms();
+    log.info("catalog denorm re-verify complete (SPEC §1/§2)", {
+      queue: QUEUES.tenantDaily,
+      tenants: denorm.tenants,
+    });
+  } catch (err) {
+    log.warn("catalog denorm re-verify failed (non-fatal)", {
+      queue: QUEUES.tenantDaily,
+      ...errorFields(err),
     });
   }
 }

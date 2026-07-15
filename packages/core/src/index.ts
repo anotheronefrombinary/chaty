@@ -74,3 +74,9 @@ export * from "./taxonomy/index";
 // the products/orders services and the agent tools (Tasks 6/7/12). Rides the
 // root barrel (exports map frozen — same pattern as ./taxonomy).
 export * from "./pricing/index";
+// Catalog translations (v1.3 §5): the Google v2 client, machine/manual
+// translation service, daily-cap-guarded refresh, getLocalizedFields read side,
+// and the best-effort enqueue. Consumed by the write paths, the catalog_translate
+// worker job, and the agent tool locale substitution. Rides the root barrel
+// (exports map frozen — same pattern as ./pricing).
+export * from "./translations/index";

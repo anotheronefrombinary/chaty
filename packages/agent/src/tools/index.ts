@@ -19,6 +19,7 @@ import {
   drizzleOperators,
   effectiveUnitPrice,
   getBusinessFacts,
+  getLocalizedFields,
   getProduct,
   listActivePromotionSummaries,
   listProducts,
@@ -368,8 +369,8 @@ export function makeTools(ctx: MakeToolsContext): ToolSet {
           products.push({
             id: p.id,
             name: p.name,
-            // Task 14 wires the getLocalizedFields substitution here; `name`
-            // stays the source name so follow-up tool calls keep resolving (§5).
+            // §5: `name` stays the source name so follow-up tool calls keep
+            // resolving; the localized copy (if any) is attached below.
             description: p.description !== null ? p.description.slice(0, 200) : null,
             brand: p.brand,
             categories: p.categoryLinks.slice(0, 3).map((c) => c.name),
@@ -384,6 +385,22 @@ export function makeTools(ctx: MakeToolsContext): ToolSet {
             variants: shaped,
           });
           if (products.length >= SEARCH_LIMIT) break;
+        }
+        // §5 additive localization: attach localizedName/localizedDescription for
+        // the caller's locale; `name`/`description` stay source-language so
+        // follow-up tool calls keep resolving against the source strings.
+        if (ctx.locale && products.length > 0) {
+          const localized = await getLocalizedFields(
+            ctx.tenantId,
+            "product",
+            products.map((p) => p.id),
+            ctx.locale,
+          );
+          for (const p of products) {
+            const l = localized.get(p.id);
+            if (l?.name) p.localizedName = l.name;
+            if (l?.description) p.localizedDescription = l.description.slice(0, 200);
+          }
         }
         return { products };
       },
@@ -458,6 +475,13 @@ export function makeTools(ctx: MakeToolsContext): ToolSet {
             await listPromotionsForProduct(ctx.tenantId, product.id)
           ).map((p) => ({ name: p.name, summary: p.summary, window: p.window }));
 
+          // §5 additive localization for the resolved product's name/description.
+          const localized = ctx.locale
+            ? (await getLocalizedFields(ctx.tenantId, "product", [product.id], ctx.locale)).get(
+                product.id,
+              )
+            : undefined;
+
           return {
             exact: {
               sku: only.sku,
@@ -478,6 +502,8 @@ export function makeTools(ctx: MakeToolsContext): ToolSet {
               tiers: only.tiers.map((t) => ({ minQty: t.minQty, unitPrice: t.unitPrice })),
               onSale: eff?.onSale ?? false,
               saleEndsAt: eff?.saleEndsAt ?? null,
+              ...(localized?.name ? { localizedName: localized.name } : {}),
+              ...(localized?.description ? { localizedDescription: localized.description } : {}),
             },
             relations,
             promotions,

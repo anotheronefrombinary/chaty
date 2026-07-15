@@ -19,6 +19,8 @@ export interface ResolvedConversation {
   id: string;
   status: string;
   endUserId: string | null;
+  /** §5 the conversation's detected reply locale (null until the agent stamps one). */
+  detectedLocale: string | null;
 }
 
 export type ResolveConversationResult =
@@ -52,7 +54,12 @@ async function createConversationTx(
   const [created] = await tx
     .insert(conversations)
     .values({ tenantId, endUserId, channel: "widget", status: "ai" })
-    .returning({ id: conversations.id, status: conversations.status, endUserId: conversations.endUserId });
+    .returning({
+      id: conversations.id,
+      status: conversations.status,
+      endUserId: conversations.endUserId,
+      detectedLocale: conversations.detectedLocale,
+    });
   if (!created) throw new Error("createConversation: INSERT returned no row");
   return created;
 }
@@ -79,7 +86,7 @@ export async function resolveConversation(
     }
 
     const existing = await tx.query.conversations.findFirst({
-      columns: { id: true, status: true, endUserId: true },
+      columns: { id: true, status: true, endUserId: true, detectedLocale: true },
       where: (c, { and, eq }) => and(eq(c.id, conversationId), eq(c.tenantId, tenantId)),
     });
     // Not found (or another tenant's — RLS makes it invisible) → foreign.
@@ -169,6 +176,13 @@ export interface AssistantMessageInput {
   pendingOrder?: PendingOrderRecord;
   /** §14.7 grounding trace for this reply (persisted to reply_traces). */
   trace?: ReplyTraceInput;
+  /**
+   * §5: the reply-language tag to stamp onto conversations.detected_locale. Set
+   * by the handler ONLY when the run detected a locale that differs from the
+   * conversation's current one — a belt write in the same tx as the reply, no
+   * second read query.
+   */
+  detectedLocale?: string | undefined;
 }
 
 /**
@@ -190,7 +204,7 @@ export async function saveAssistantMessage(
       : input.toolCalls;
   // apps/web does not declare drizzle-orm directly — source `sql` from @chaty/core's
   // operator bag (the house pattern, e.g. inbox/db.ts) for the trace upsert below.
-  const { sql } = drizzleOperators();
+  const { sql, and, eq } = drizzleOperators();
 
   await withTenant(tenantId, async (tx) => {
     await tx.insert(messages).values({
@@ -228,6 +242,14 @@ export async function saveAssistantMessage(
             model: sql`excluded.model`,
           },
         });
+    }
+    // §5: belt stamp of the detected reply locale (only when the handler passed
+    // a changed value) — same tx as the reply, no extra read.
+    if (input.detectedLocale) {
+      await tx
+        .update(conversations)
+        .set({ detectedLocale: input.detectedLocale })
+        .where(and(eq(conversations.id, conversationId), eq(conversations.tenantId, tenantId)));
     }
     await bumpConversationLastMessage(tx, tenantId, conversationId);
   });

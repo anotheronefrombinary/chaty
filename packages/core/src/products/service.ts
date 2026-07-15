@@ -17,6 +17,7 @@
  * query as belt-and-suspenders on top of RLS (iron rule 4).
  */
 import {
+  dangerouslyCrossTenantDb,
   products,
   productVariants,
   tenants,
@@ -25,6 +26,7 @@ import {
 } from "@chaty/db";
 import { z } from "zod";
 import { syncProductPointerBestEffort } from "../ingest/pointer";
+import { enqueueTranslateBestEffort } from "../translations";
 import { refreshTenantToolDescBestEffort } from "./tool-desc";
 import { CoreError, translateDbError } from "./errors";
 import {
@@ -1028,6 +1030,8 @@ export async function createProduct(
   await syncProductPointerBestEffort(tenantId, [created.id]);
   // §4 sync-time cache: a new product may add attribute/option/category facets.
   if (opts.refreshToolDesc !== false) await refreshTenantToolDescBestEffort(tenantId);
+  // §5: refresh machine translations for this entity (best-effort, no-op when off).
+  await enqueueTranslateBestEffort(tenantId, "product", created.id);
   return created;
 }
 
@@ -1337,6 +1341,8 @@ export async function updateProduct(
     // §4 sync-time cache: an edit may add/remove attribute/option/category facets
     // or flip active — any of which can change the TENANT_TOOL_DESC line.
     if (opts.refreshToolDesc !== false) await refreshTenantToolDescBestEffort(tenantId);
+    // §5: name/description may have changed — refresh machine translations.
+    await enqueueTranslateBestEffort(tenantId, "product", productId);
   }
   return updated;
 }
@@ -1433,12 +1439,23 @@ export async function listProducts(
     }
     const tsq = query.search === undefined ? null : orPrefixTsquery(query.search);
     if (query.search !== undefined) {
+      // §5 search parity: match the source tsvector, the SOURCE-only trigram
+      // fallback, OR any per-locale translated NAME tsvector (customers switch
+      // languages mid-conversation, so ALL locales are searched).
       clauses.push(
         sql`(${
-          tsq !== null
-            ? sql`${products.search} @@ to_tsquery('simple', ${tsq})`
-            : sql`false`
-        } or word_similarity(${products.name}, ${query.search}) > 0.3)`,
+          tsq !== null ? sql`${products.search} @@ to_tsquery('simple', ${tsq})` : sql`false`
+        }
+          or word_similarity(${products.name}, ${query.search}) > 0.3
+          or exists (select 1 from catalog_translations ct
+                      where ct.tenant_id = ${tenantId}
+                        and ct.entity_type = 'product' and ct.entity_id = ${products.id}
+                        and ct.field = 'name'
+                        and ${
+                          tsq !== null
+                            ? sql`ct.text_tsv @@ to_tsquery('simple', ${tsq})`
+                            : sql`false`
+                        }))`,
       );
     }
     // stock: in_stock (the inStockOnly alias maps here) vs out_of_stock.
@@ -1513,8 +1530,17 @@ export async function listProducts(
     const dirSql = dir === "asc" ? sql`asc` : sql`desc`;
     let order: SqlExpr;
     if (query.search !== undefined) {
-      order = sql`coalesce(ts_rank(${products.search}, to_tsquery('simple', ${tsq})), 0)
-               + word_similarity(${products.name}, ${query.search}) desc,
+      // §5 rank blend: the GREATER of the source-name ts_rank and the best
+      // translated-name ts_rank, plus the SOURCE-only trigram score (the
+      // word_similarity fallback stays source-only in v1.3).
+      order = sql`greatest(
+                 coalesce(ts_rank(${products.search}, to_tsquery('simple', ${tsq})), 0),
+                 coalesce((select max(ts_rank(ct.text_tsv, to_tsquery('simple', ${tsq})))
+                             from catalog_translations ct
+                            where ct.tenant_id = ${tenantId}
+                              and ct.entity_type = 'product' and ct.entity_id = ${products.id}
+                              and ct.field = 'name'), 0)
+               ) + word_similarity(${products.name}, ${query.search}) desc,
               ${products.updatedAt} desc, ${products.id} asc`;
     } else if (query.sort === "name") {
       order = sql`lower(${products.name}) ${dirSql}, ${products.id} asc`;
@@ -1593,4 +1619,89 @@ export async function listProducts(
       pageSize: query.pageSize,
     };
   });
+}
+
+/**
+ * §1/§2 nightly denorm re-verify belt (called by the worker's reconciliation
+ * job as a best-effort trailing step). For every tenant, inside its own
+ * withTenant, re-sync the denormalized columns the write paths maintain — a
+ * cheap self-heal against any drift a crashed/partial write could have left:
+ *   - products.category  = the PRIMARY category link's name;
+ *   - products.brand     = brands.name for the product's brand_id;
+ *   - products.image_url = the lowest-position variant-less product image;
+ *   - variants.image_url = each variant's lowest-position image;
+ * plus §2 hygiene: recompute price_min/max for products whose variant sale
+ * window just closed (sale_ends_at in the last 24h) so a lapsed sale stops
+ * skewing the range filter. Returns a per-tenant summary for logging.
+ *
+ * Cross-tenant tenant-id discovery is the §3 rollup-style ops exception (ids
+ * only); all mutations run withTenant on the RLS-bound app role.
+ */
+export interface CatalogDenormReconcileResult {
+  tenants: number;
+}
+
+export async function reconcileCatalogDenorms(): Promise<CatalogDenormReconcileResult> {
+  const disco = await dangerouslyCrossTenantDb().execute<{ id: string }>(
+    "select id::text as id from tenants order by id",
+  );
+  for (const t of disco.rows) {
+    const tenantId = t.id;
+    await withTenant(tenantId, async (tx) => {
+      const { sql } = drizzleOperators(tx);
+      // products.category = PRIMARY category name.
+      await tx.execute(sql`
+        update products p
+           set category = c.name, updated_at = now()
+          from product_categories pc
+          join categories c on c.id = pc.category_id and c.tenant_id = ${tenantId}
+         where pc.product_id = p.id and pc.is_primary
+           and pc.tenant_id = ${tenantId} and p.tenant_id = ${tenantId}
+           and p.category is distinct from c.name`);
+      // products.brand = brands.name.
+      await tx.execute(sql`
+        update products p
+           set brand = b.name, updated_at = now()
+          from brands b
+         where b.id = p.brand_id and b.tenant_id = ${tenantId} and p.tenant_id = ${tenantId}
+           and p.brand is distinct from b.name`);
+      // products.image_url = lowest-position variant-less product image.
+      await tx.execute(sql`
+        update products p
+           set image_url = img.url, updated_at = now()
+          from (
+            select distinct on (product_id) product_id, url
+              from product_images
+             where tenant_id = ${tenantId} and variant_id is null
+             order by product_id, position asc
+          ) img
+         where img.product_id = p.id and p.tenant_id = ${tenantId}
+           and p.image_url is distinct from img.url`);
+      // variants.image_url = each variant's lowest-position image.
+      await tx.execute(sql`
+        update product_variants v
+           set image_url = img.url
+          from (
+            select distinct on (variant_id) variant_id, url
+              from product_images
+             where tenant_id = ${tenantId} and variant_id is not null
+             order by variant_id, position asc
+          ) img
+         where img.variant_id = v.id and v.tenant_id = ${tenantId}
+           and v.image_url is distinct from img.url`);
+      // §2 hygiene: recompute price range for products whose sale just lapsed.
+      const ops = drizzleOperators(tx);
+      const lapsed = await tx.execute<{ id: string }>(sql`
+        select distinct product_id::text as id
+          from product_variants
+         where tenant_id = ${tenantId}
+           and sale_ends_at is not null
+           and sale_ends_at >= now() - interval '24 hours'
+           and sale_ends_at <= now()`);
+      for (const row of lapsed.rows) {
+        await recomputePriceRange(tx, ops, tenantId, row.id);
+      }
+    });
+  }
+  return { tenants: disco.rows.length };
 }

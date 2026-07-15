@@ -190,6 +190,12 @@ function numSetting(settings: Record<string, unknown>, key: string, fallback: nu
   return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : fallback;
 }
 
+/** §5: the tenant's default reply locale = the first configured settings.locales entry, else undefined. */
+function tenantDefaultLocale(tenant: PublicTenant): string | undefined {
+  const locales = tenant.settings["locales"];
+  return Array.isArray(locales) && typeof locales[0] === "string" ? locales[0] : undefined;
+}
+
 /** Structured ops-alert line (§5.4 / §14.7). Real routing to platform Telegram is a follow-up. */
 const opsLog = createLogger(LOG_SOURCE.ops);
 function alertOps(event: string, fields: Record<string, unknown>): void {
@@ -362,6 +368,8 @@ export async function handleChat(req: Request, depsInput?: Partial<WidgetDeps>):
     // turn (the history window strips the tool result that held the token).
     const pendingOrder = await getPendingOrder(tenant.id, convo.id);
     await saveUserMessage(tenant.id, convo.id, messageText, attachments.forDb);
+    // §5: detected ?? tenant default — the locale tools localize to this turn.
+    const runLocale = convo.detectedLocale ?? tenantDefaultLocale(tenant);
     run = await deps.runAgent({
       tenant: {
         id: tenant.id,
@@ -373,6 +381,9 @@ export async function handleChat(req: Request, depsInput?: Partial<WidgetDeps>):
       history,
       message: effectiveMessage,
       mode: "widget",
+      // §5: the conversation locale (detected on a prior turn ?? tenant default);
+      // runAgent forwards it into makeTools so tools localize their results.
+      ...(runLocale ? { locale: runLocale } : {}),
       notifier: handoffNotifier,
       orderNotifier: deps.orderNotifier,
       ...(attachments.forAgent.length > 0 ? { attachments: attachments.forAgent } : {}),
@@ -440,6 +451,11 @@ export async function handleChat(req: Request, depsInput?: Partial<WidgetDeps>):
       outputTokens: run.usage.outputTokens,
       ...(costUsd !== null ? { costUsd } : {}),
       ...(nextPending ? { pendingOrder: nextPending } : {}),
+      // §5: stamp detected_locale ONLY when the run detected a locale that
+      // changed (undefined under mock/fallback → keep the stored locale).
+      ...(run.detectedLocale && run.detectedLocale !== convo.detectedLocale
+        ? { detectedLocale: run.detectedLocale }
+        : {}),
       // §14.7: persist the grounding trace in the same tx as the reply so an
       // operator can later debug a wrong answer from the admin transcript.
       trace: buildReplyTrace(run),

@@ -5,10 +5,18 @@
  */
 import { randomUUID } from "node:crypto";
 import { tool } from "ai";
+import { MockLanguageModelV4 } from "ai/test";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
-import { buildMessages, modelRequestTimeoutMs, runAgent, withModelTimeout, type RunAgentInput } from "./run";
-import { ModelTimeoutError } from "./model/index";
+import {
+  buildMessages,
+  classifyAndRewrite,
+  modelRequestTimeoutMs,
+  runAgent,
+  withModelTimeout,
+  type RunAgentInput,
+} from "./run";
+import { ModelTimeoutError, type ModelHandle } from "./model/index";
 
 interface Counts {
   search_products: number;
@@ -191,6 +199,54 @@ describe("runAgent", () => {
     expect(run.debug.rewrittenQuery).toBe("How much is the Alpha Loafer?");
     expect(run.debug.model.provider).toBe("mock");
     expect(run.debug.usage.totalTokens).toBeGreaterThan(0);
+  });
+
+  it("(§5) a mock-provider run yields no detectedLocale (mock never calls classify)", async () => {
+    const { tools } = fakeToolset();
+    const run = await runAgent(
+      baseInput({ message: "How much is the Alpha Loafer?", toolset: tools }),
+    );
+    expect(run.detectedLocale).toBeUndefined();
+  });
+});
+
+// §5: the litellm classify branch is the ONLY path that produces a locale. Unit
+// it directly with a stubbed model (the mock provider short-circuits it).
+describe("classifyAndRewrite locale parsing (litellm branch)", () => {
+  function handleReturning(text: string): ModelHandle {
+    // The SDK accepts this minimal generate result at runtime; the V4 result type
+    // is far more nested (finishReason/usage objects), so force the arg shape —
+    // this test only cares that generateText yields `text`.
+    const model = new MockLanguageModelV4({
+      doGenerate: async () => ({
+        content: [{ type: "text", text }],
+        finishReason: "stop",
+        usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+        warnings: [],
+      }),
+    } as unknown as ConstructorParameters<typeof MockLanguageModelV4>[0]);
+    return { provider: "litellm", modelId: "test-model", model };
+  }
+
+  it("parses a valid BCP-47 locale from the classify JSON", async () => {
+    const handle = handleReturning('{"smalltalk":false,"searchQuery":"q","locale":"en"}');
+    const out = await classifyAndRewrite(handle, "litellm", "how much?", undefined, 5_000);
+    expect(out.locale).toBe("en");
+    expect(out.smalltalk).toBe(false);
+    expect(out.searchQuery).toBe("q");
+  });
+
+  it("drops an invalid locale value → undefined", async () => {
+    const handle = handleReturning('{"smalltalk":false,"searchQuery":"q","locale":"English!"}');
+    const out = await classifyAndRewrite(handle, "litellm", "how much?", undefined, 5_000);
+    expect(out.locale).toBeUndefined();
+  });
+
+  it("garbage JSON degrades to the heuristic → no locale", async () => {
+    const handle = handleReturning("not even json");
+    const out = await classifyAndRewrite(handle, "litellm", "how much?", undefined, 5_000);
+    expect(out.locale).toBeUndefined();
+    expect(out.searchQuery).toBe("how much?"); // heuristic echo
   });
 });
 

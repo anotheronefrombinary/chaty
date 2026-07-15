@@ -345,9 +345,39 @@ export async function incrementRateCounter(
   windowSec: number,
   limit: number,
 ): Promise<RateCounterResult> {
+  return bumpRateCounter(bucket, windowSec, limit, 1);
+}
+
+/**
+ * Like `incrementRateCounter` but records `amount` hits in one atomic upsert
+ * (`count = count + amount`). The §5 translation daily cap counts CHARACTERS,
+ * not calls, so it needs to add a whole batch's length at once. `amount` must
+ * be an integer ≥ 1.
+ */
+export async function incrementRateCounterBy(
+  bucket: string,
+  windowSec: number,
+  limit: number,
+  amount: number,
+): Promise<RateCounterResult> {
+  return bumpRateCounter(bucket, windowSec, limit, amount);
+}
+
+/** Shared upsert for both rate-counter exports (amount 1 = the classic increment). */
+async function bumpRateCounter(
+  bucket: string,
+  windowSec: number,
+  limit: number,
+  amount: number,
+): Promise<RateCounterResult> {
   if (!Number.isFinite(windowSec) || windowSec <= 0) {
     throw new Error(
       `incrementRateCounter: windowSec must be a positive number, received ${windowSec}`,
+    );
+  }
+  if (!Number.isInteger(amount) || amount < 1) {
+    throw new Error(
+      `incrementRateCounter: amount must be an integer >= 1, received ${amount}`,
     );
   }
   const res = await getAppDb().execute<{ count: number | string; reset_ms: number | string }>(sql`
@@ -362,9 +392,9 @@ export async function incrementRateCounter(
       from p
     )
     insert into rate_counters (bucket, window_start, expires_at, count)
-    select w.bucket, w.window_start, w.window_start + make_interval(secs => w.win_sec::int), 1
+    select w.bucket, w.window_start, w.window_start + make_interval(secs => w.win_sec::int), ${amount}::int
     from w
-    on conflict (bucket, window_start) do update set count = rate_counters.count + 1
+    on conflict (bucket, window_start) do update set count = rate_counters.count + ${amount}
     returning count, (extract(epoch from (expires_at - now())) * 1000)::bigint as reset_ms
   `);
   const row = res.rows[0];

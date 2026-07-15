@@ -24,6 +24,7 @@ import { PgBoss } from "pg-boss";
 import { loadEnv, requireEnv } from "./env.js";
 import { ALLOWANCE_SWEEP_CRON } from "./jobs/allowance.js";
 import { ANALYSIS_SWEEP_CRON, setAnalysisEnqueuer } from "./jobs/analysis.js";
+import { CATALOG_TRANSLATE_CRON } from "./jobs/catalog-translate.js";
 import { EXPIRY_SWEEP_CRON } from "./jobs/expiry.js";
 import { FAQ_SUGGESTION_CRON } from "./jobs/faq-suggestion.js";
 import { HELPCENTER_HOLDING_CRON } from "./jobs/helpcenter-holding.js";
@@ -37,6 +38,7 @@ import {
   QUEUES,
   type AllowancePayload,
   type AnalysisPayload,
+  type CatalogTranslatePayload,
   type ExpiryPayload,
   type FaqSuggestionPayload,
   type HelpcenterHoldingPayload,
@@ -254,6 +256,18 @@ async function main(): Promise<void> {
     { tz: "UTC" },
   );
 
+  // Nightly catalog machine-translation reconcile (SPEC §5) at 04:15 UTC: the
+  // handler discovers tenants with configured locales and, per tenant inside its
+  // own withTenant, re-translates entities whose SOURCE text drifted (manual
+  // overrides untouched) and prunes orphan rows. No-op when GOOGLE_TRANSLATE_API_KEY
+  // is unset — the whole feature is invisible.
+  await boss.schedule(
+    QUEUES.catalogTranslate,
+    CATALOG_TRANSLATE_CRON,
+    { trigger: "nightly-sweep" } satisfies CatalogTranslatePayload,
+    { tz: "UTC" },
+  );
+
   log.info("chaty worker up", {
     queues: queueRegistry.map((q) => ({
       name: q.name,
@@ -270,6 +284,7 @@ async function main(): Promise<void> {
       { queue: QUEUES.expiry, cron: EXPIRY_SWEEP_CRON, tz: "UTC" },
       { queue: QUEUES.faqSuggestion, cron: FAQ_SUGGESTION_CRON, tz: "UTC" },
       { queue: QUEUES.helpcenterHolding, cron: HELPCENTER_HOLDING_CRON, tz: "UTC" },
+      { queue: QUEUES.catalogTranslate, cron: CATALOG_TRANSLATE_CRON, tz: "UTC" },
     ],
     pgbossSchemaVersion: await boss.schemaVersion(),
     node: process.version,
