@@ -153,6 +153,29 @@ describe("new-order fan-out (agent create_order path)", () => {
     expect(logged.some((l) => l.includes('"channel":"telegram"') && l.includes('"event":"new_order"'))).toBe(true);
     expect(logged.some((l) => l.includes('"channel":"sheets"'))).toBe(true);
   });
+
+  it("renders one §2 adjustment line per discount between the Total and the deep link", async () => {
+    const tenantId = await createTenant();
+    await linkTelegramAndSheets(tenantId);
+    const orderId = await seedOrder(tenantId);
+
+    await resolveOrderNotifier().newOrder({
+      tenantId,
+      orderId,
+      conversationId: crypto.randomUUID(),
+      total: "45.00",
+      currency: "USD",
+      adjustments: [{ name: "Ten percent", amount: "5.00" }],
+    });
+
+    const text = vi.mocked(notifyOrdersTopic).mock.calls[0]![1].text;
+    // post-adjustment Total is the headline; the discount is itemized below it,
+    // above the deep link.
+    expect(text).toContain("Total: 45.00 USD");
+    expect(text).toContain("− 5.00 USD (Ten percent)");
+    expect(text.indexOf("Total: 45.00 USD")).toBeLessThan(text.indexOf("− 5.00 USD (Ten percent)"));
+    expect(text.indexOf("− 5.00 USD (Ten percent)")).toBeLessThan(text.indexOf(orderId));
+  });
 });
 
 describe("status-change fan-out (RouteOrderSync)", () => {

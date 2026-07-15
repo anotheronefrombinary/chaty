@@ -142,9 +142,25 @@ function shortOrderHandle(id: string): string {
   return id.replace(/-/g, "").slice(0, 8);
 }
 
-/** Concise Orders-topic line for a placed order. */
-function newOrderTopicText(orderId: string, total: string, currency: string, deepLink: string): string {
-  return `🛒 New order #${shortOrderHandle(orderId)}\nTotal: ${total} ${currency}\n${deepLink}`;
+/**
+ * Concise Orders-topic line for a placed order. When the order carried §2
+ * promotion adjustments, each is itemized as one `− {amount} {currency} ({name})`
+ * line between the (post-adjustment) Total and the deep link.
+ */
+function newOrderTopicText(
+  orderId: string,
+  total: string,
+  currency: string,
+  deepLink: string,
+  adjustments: ReadonlyArray<{ name: string; amount: string }> = [],
+): string {
+  const adjLines = adjustments.map((a) => `− ${a.amount} ${currency} (${a.name})`);
+  return [
+    `🛒 New order #${shortOrderHandle(orderId)}`,
+    `Total: ${total} ${currency}`,
+    ...adjLines,
+    deepLink,
+  ].join("\n");
 }
 
 /** Concise Orders-topic line for a handoff (last lines + admin deep link). */
@@ -211,6 +227,7 @@ async function dispatchNewOrder(
   orderId: string,
   total: string,
   currency: string,
+  adjustments: ReadonlyArray<{ name: string; amount: string }> = [],
 ): Promise<void> {
   const routes = await readRoutes(tenantId).catch(() => [] as RouteRow[]);
   const deepLink = orderDeepLink(orderId);
@@ -219,7 +236,7 @@ async function dispatchNewOrder(
   // fire-and-forget — best-effort; never blocks order creation or the other alerts
   void notifyOrdersTopic(tenantId, {
     kind: "new_order",
-    text: newOrderTopicText(orderId, total, currency, deepLink),
+    text: newOrderTopicText(orderId, total, currency, deepLink, adjustments),
   }).catch(() => {});
   const tg = getTelegramApi();
   for (const target of telegramTargets(routes, "new_order")) {
@@ -311,7 +328,13 @@ export class FanoutNotifier implements Notifier {
 export function resolveOrderNotifier(): OrderNotifier {
   return {
     async newOrder(event: OrderPlacedEvent): Promise<void> {
-      await dispatchNewOrder(event.tenantId, event.orderId, event.total, event.currency);
+      await dispatchNewOrder(
+        event.tenantId,
+        event.orderId,
+        event.total,
+        event.currency,
+        event.adjustments ?? [],
+      );
     },
   };
 }

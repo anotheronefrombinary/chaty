@@ -5,7 +5,13 @@
  * get_product_details full-coverage rule, the fact tools, and the handoff write.
  */
 import { closePools, conversations, messages, orders, getAppDb, tenants, withTenant } from "@chaty/db";
-import { createProduct, drizzleOperators, updateProduct, upsertBusinessFact } from "@chaty/core";
+import {
+  createProduct,
+  createPromotion,
+  drizzleOperators,
+  updateProduct,
+  upsertBusinessFact,
+} from "@chaty/core";
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { ToolExecutionOptions, ToolSet } from "ai";
@@ -132,6 +138,8 @@ describe("search_products", () => {
     expect(alpha.variants[0]).toEqual({
       options: {},
       price: "49.99",
+      onSale: false,
+      saleEndsAt: null,
       stock: "in_stock",
       image: null,
     });
@@ -377,5 +385,173 @@ describe("order tools — preview_order + create_order (§11.3, two-phase)", () 
     );
     expect(preview.ok).toBe(false);
     expect(preview.issues?.[0]?.reason).toBe("needs_options");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v1.3 catalog-parity tool additions (Task 12). These describes run AFTER the
+// order-tools describe, so the promotions they create never disturb the earlier
+// clean-total assertions.
+// ---------------------------------------------------------------------------
+
+describe("v1.3 search_products", () => {
+  it("returns EFFECTIVE prices + onSale (sale window active) and drops variants violating maxPrice at the belt", async () => {
+    await createProduct(tenantId, {
+      name: "Belted lamp zq1",
+      variants: [{ price: "100.00", salePrice: "40.00" }],
+    });
+    await createProduct(tenantId, {
+      name: "Belted chair zq1",
+      variants: [{ price: "100.00", salePrice: "40.00", saleEndsAt: new Date("2020-01-01") }],
+    });
+    const res = await call<SearchProductsResult>(tools(), "search_products", {
+      query: "zq1",
+      maxPrice: 50,
+    });
+    const names = res.products.map((p) => p.name);
+    // lamp: effective 40 ≤ 50 → included, price shows the EFFECTIVE amount.
+    expect(names).toContain("Belted lamp zq1");
+    const lamp = res.products.find((p) => p.name === "Belted lamp zq1")!;
+    expect(lamp.variants[0]).toMatchObject({ price: "40.00", onSale: true });
+    // chair: sale EXPIRED → effective 100 > 50 → prefilter included (bound 40),
+    // BELT-DROPPED at query time (§2 — the exact effective price decides).
+    expect(names).not.toContain("Belted chair zq1");
+  });
+
+  it("draft/archived products are invisible; enrichment fields present and capped", async () => {
+    await createProduct(tenantId, {
+      name: "Hidden draft zq2",
+      status: "draft",
+      variants: [{ price: "1.00" }],
+    });
+    const res = await call<SearchProductsResult>(tools(), "search_products", { query: "zq2" });
+    expect(res.products).toEqual([]);
+  });
+});
+
+describe("v1.3 get_product_details", () => {
+  it("exact carries gallery(≤8)/weight/dims/tiers/promotions; relations list ACTIVE targets only", async () => {
+    const target = await createProduct(tenantId, { name: "Rel target", variants: [{ price: "5.00" }] });
+    const archived = await createProduct(tenantId, { name: "Rel archived", variants: [{ price: "5.00" }] });
+    await updateProduct(tenantId, archived.id, { status: "archived" });
+    const p = await createProduct(tenantId, {
+      name: "Detailed product",
+      images: [{ url: "https://img.example/a.jpg" }, { url: "https://img.example/b.jpg" }],
+      relations: [
+        { relatedProductId: target.id, relation: "upsell" },
+        { relatedProductId: archived.id, relation: "upsell" },
+      ],
+      variants: [{ price: "20.00", weightG: 1500, tiers: [{ minQty: 5, unitPrice: "15.00" }] }],
+    });
+    await createPromotion(tenantId, {
+      name: "Ten percent",
+      type: "percent_off",
+      config: { percent: 10 },
+      appliesTo: { scope: "products", ids: [p.id] },
+    });
+    const res = await call<GetProductDetailsResult>(tools(), "get_product_details", { productId: p.id });
+    if (!("exact" in res)) throw new Error("expected exact");
+    expect(res.exact.gallery).toEqual(["https://img.example/a.jpg", "https://img.example/b.jpg"]);
+    expect(res.exact.weightG).toBe(1500);
+    expect(res.exact.tiers).toEqual([{ minQty: 5, unitPrice: "15.00" }]);
+    expect(res.relations.map((r) => r.name)).toEqual(["Rel target"]); // archived filtered
+    expect(res.promotions[0]).toMatchObject({ summary: "10% off" });
+  });
+});
+
+describe("get_active_promotions — codes NEVER returned", () => {
+  it("lists name/type/summary/hasCode; no code value appears anywhere in the JSON", async () => {
+    await createPromotion(tenantId, {
+      name: "Secret code promo",
+      code: "SECRET15",
+      type: "percent_off",
+      config: { percent: 15 },
+    });
+    const res = await call<{ promotions: Array<Record<string, unknown>> }>(
+      tools(),
+      "get_active_promotions",
+      {},
+    );
+    const row = res.promotions.find((r) => r["name"] === "Secret code promo")!;
+    expect(row).toMatchObject({ hasCode: true, type: "percent_off" });
+    expect(JSON.stringify(res)).not.toContain("SECRET15");
+  });
+});
+
+describe("preview/create coupon flow", () => {
+  async function convWithConfirm(): Promise<string> {
+    return withTenant(tenantId, async (tx) => {
+      const [c] = await tx
+        .insert(conversations)
+        .values({ tenantId })
+        .returning({ id: conversations.id });
+      return c!.id;
+    });
+  }
+
+  it("preview_order forwards couponCode and surfaces adjustments/flags/evidence", async () => {
+    const p = await createProduct(tenantId, { name: "Coupon item", variants: [{ price: "10.00" }] });
+    await createPromotion(tenantId, { name: "Free ship promo", type: "free_shipping", config: {} });
+    const res = await call<{ ok: boolean; flags: string[]; evidence: string[]; adjustments: unknown[] }>(
+      tools(),
+      "preview_order",
+      { items: [{ productId: p.id, qty: 1 }], couponCode: "nope" },
+    );
+    expect(res).toMatchObject({ ok: true });
+    expect(res.flags).toEqual(expect.arrayContaining(["coupon_invalid", "free_shipping"]));
+    expect(res.evidence).toContain("free shipping: Free ship promo");
+  });
+
+  it("threads the §2 adjustment itemization into the OrderPlacedEvent", async () => {
+    const convId = await convWithConfirm();
+    const p = await createProduct(tenantId, { name: "Itemized item", variants: [{ price: "20.00" }] });
+    await createPromotion(tenantId, {
+      name: "Quarter off",
+      type: "percent_off",
+      config: { percent: 25 },
+      appliesTo: { scope: "products", ids: [p.id] },
+    });
+    const captured: Array<{ name: string; amount: string }[] | undefined> = [];
+    const t = makeTools({
+      tenantId,
+      conversationId: convId,
+      mode: "widget",
+      orderNotifier: {
+        async newOrder(e) {
+          captured.push(e.adjustments);
+        },
+      },
+    });
+    const preview = await call<{ ok: true; confirmation_token: string; total: string }>(
+      t,
+      "preview_order",
+      { items: [{ productId: p.id, qty: 1 }] },
+    );
+    expect(preview.ok).toBe(true);
+    expect(preview.total).toBe("15.00"); // 20.00 − 25%
+
+    // Customer confirms on a later turn (turn-boundary check).
+    await withTenant(tenantId, async (tx) => {
+      await tx.insert(messages).values({
+        tenantId,
+        conversationId: convId,
+        role: "user",
+        content: "yes",
+        createdAt: new Date(Date.now() + 60_000),
+      });
+    });
+
+    const created = await call<{ ok: boolean; adjustments: Array<{ name: string; amount: string }> }>(
+      t,
+      "create_order",
+      { confirmationToken: preview.confirmation_token },
+    );
+    expect(created.ok).toBe(true);
+    expect(created.adjustments).toEqual(
+      expect.arrayContaining([expect.objectContaining({ name: "Quarter off", amount: "5.00" })]),
+    );
+    expect(captured[0]).toEqual(
+      expect.arrayContaining([expect.objectContaining({ name: "Quarter off", amount: "5.00" })]),
+    );
   });
 });

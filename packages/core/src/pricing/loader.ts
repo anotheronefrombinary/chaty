@@ -25,8 +25,12 @@ import type { LoadedPromotion } from "./apply";
 import {
   appliesToSchema,
   CONFIG_SCHEMAS,
+  type AmountOffConfig,
   type AppliesTo,
   type BxgyConfig,
+  type CartAmountConfig,
+  type CartPercentConfig,
+  type PercentOffConfig,
   type PromotionConfig,
   type PromotionType,
 } from "./promotions";
@@ -114,4 +118,189 @@ export async function loadActivePromotionsTx(
 
 export function loadActivePromotions(tenantId: string, now: Date): Promise<LoadedPromotion[]> {
   return withTenant(tenantId, (tx) => loadActivePromotionsTx(tx, tenantId, now));
+}
+
+// ---------------------------------------------------------------------------
+// §2 summary templates (Task 12) — DETERMINISTIC English, one per type. The
+// free_shipping summary IS the §2 step-5 evidence template (`free shipping:
+// <name>`), always English so the §16.4 evidence regex matches. Codes are NEVER
+// interpolated (get_active_promotions returns only hasCode). No money/float
+// math: money-bearing configs already carry numeric(12,2) strings.
+// ---------------------------------------------------------------------------
+
+/** numeric percent → bare string (10 → "10", 12.5 → "12.5") for a "<n>% off" template. */
+function pct(n: number): string {
+  return String(n);
+}
+
+export function promotionSummary(p: {
+  type: PromotionType;
+  config: PromotionConfig;
+  name: string;
+}): string {
+  switch (p.type) {
+    case "percent_off":
+      return `${pct((p.config as PercentOffConfig).percent)}% off`;
+    case "amount_off": {
+      const c = p.config as AmountOffConfig;
+      return `${c.amount} ${c.currency} off`;
+    }
+    case "bxgy": {
+      const c = p.config as BxgyConfig;
+      return `buy ${c.buyQty} get ${c.getQty} at ${pct(c.getPercent)}% off`;
+    }
+    case "cart_percent": {
+      const c = p.config as CartPercentConfig;
+      return c.minSubtotal !== undefined && c.currency !== undefined
+        ? `${pct(c.percent)}% off orders over ${c.minSubtotal} ${c.currency}`
+        : `${pct(c.percent)}% off the order`;
+    }
+    case "cart_amount": {
+      const c = p.config as CartAmountConfig;
+      return c.minSubtotal !== undefined
+        ? `${c.amount} ${c.currency} off orders over ${c.minSubtotal} ${c.currency}`
+        : `${c.amount} ${c.currency} off`;
+    }
+    case "free_shipping":
+      return `free shipping: ${p.name}`;
+  }
+}
+
+/** Human window string for a promotion's active period, or null when unbounded. */
+function promotionWindow(startsAt: Date | null, endsAt: Date | null): string | null {
+  const d = (x: Date): string => x.toISOString().slice(0, 10);
+  if (startsAt !== null && endsAt !== null) return `${d(startsAt)} – ${d(endsAt)}`;
+  if (endsAt !== null) return `until ${d(endsAt)}`;
+  if (startsAt !== null) return `from ${d(startsAt)}`;
+  return null;
+}
+
+/** The §2 scope facets of a single product (brand, ANY category, external flag). */
+interface ProductScope {
+  productId: string;
+  brandId: string | null;
+  categoryIds: readonly string[];
+  isExternal: boolean;
+}
+
+/** Set-membership scope match (mirrors the pure engine's matchesScope for a product). */
+function scopeMatchesProduct(scope: AppliesTo, product: ProductScope): boolean {
+  switch (scope.scope) {
+    case "all":
+      return !product.isExternal;
+    case "products":
+      return scope.ids.includes(product.productId);
+    case "brands":
+      return product.brandId !== null && scope.ids.includes(product.brandId);
+    case "categories":
+      return product.categoryIds.some((id) => scope.ids.includes(id));
+  }
+}
+
+/** Whether a loaded promotion applies to this product (bxgy uses buy∪get scopes). */
+function promotionAppliesToProduct(p: LoadedPromotion, product: ProductScope): boolean {
+  if (p.type === "bxgy") {
+    const cfg = p.config as BxgyConfig;
+    return (
+      scopeMatchesProduct(cfg.buyScope, product) || scopeMatchesProduct(cfg.getScope, product)
+    );
+  }
+  return scopeMatchesProduct(p.appliesTo, product);
+}
+
+export interface ProductPromotionSummary {
+  name: string;
+  type: PromotionType;
+  summary: string;
+  window: string | null;
+}
+
+/**
+ * Task 12 — active promotions that scope-match one product, each with a
+ * deterministic §2 English summary + human window. Wraps loadActivePromotionsTx
+ * on ONE shared tx with the product's scope-facet read.
+ */
+export function listPromotionsForProduct(
+  tenantId: string,
+  productId: string,
+): Promise<ProductPromotionSummary[]> {
+  return withTenant(tenantId, async (tx) => {
+    const now = new Date();
+    const promos = await loadActivePromotionsTx(tx, tenantId, now);
+    if (promos.length === 0) return [];
+
+    const { sql } = drizzleOperators(tx);
+    const res = await tx.execute(sql`
+      select p.brand_id::text as brand_id,
+             (p.product_type = 'external') as is_external,
+             coalesce(
+               array_agg(pc.category_id::text) filter (where pc.category_id is not null),
+               '{}'
+             ) as category_ids
+        from products p
+        left join product_categories pc
+          on pc.product_id = p.id and pc.tenant_id = ${tenantId}
+       where p.tenant_id = ${tenantId} and p.id = ${productId}
+       group by p.id, p.brand_id, p.product_type`);
+    const row = res.rows[0] as
+      | { brand_id: string | null; is_external: boolean; category_ids: string[] | null }
+      | undefined;
+    if (row === undefined) return [];
+    const product: ProductScope = {
+      productId,
+      brandId: row.brand_id,
+      categoryIds: row.category_ids ?? [],
+      isExternal: row.is_external === true,
+    };
+
+    // Fetch the promotions' own windows (loadActivePromotions drops starts/ends).
+    const windowRes = await tx.execute(sql`
+      select id::text as id, starts_at as "startsAt", ends_at as "endsAt"
+        from promotions where tenant_id = ${tenantId} and active = true`);
+    const windows = new Map<string, string | null>();
+    for (const w of windowRes.rows as Array<{
+      id: string;
+      startsAt: Date | string | null;
+      endsAt: Date | string | null;
+    }>) {
+      const s = w.startsAt === null ? null : new Date(w.startsAt);
+      const e = w.endsAt === null ? null : new Date(w.endsAt);
+      windows.set(w.id, promotionWindow(s, e));
+    }
+
+    return promos
+      .filter((p) => promotionAppliesToProduct(p, product))
+      .map((p) => ({
+        name: p.name,
+        type: p.type,
+        summary: promotionSummary(p),
+        window: windows.get(p.id) ?? null,
+      }));
+  });
+}
+
+export interface ActivePromotionSummary {
+  name: string;
+  type: PromotionType;
+  summary: string;
+  hasCode: boolean;
+}
+
+/**
+ * Task 12 — every active promotion, summarized for get_active_promotions. Returns
+ * ONLY hasCode (never the code value) so a secret coupon string can never leak
+ * through the agent's JSON.
+ */
+export function listActivePromotionSummaries(
+  tenantId: string,
+): Promise<ActivePromotionSummary[]> {
+  return withTenant(tenantId, async (tx) => {
+    const promos = await loadActivePromotionsTx(tx, tenantId, new Date());
+    return promos.map((p) => ({
+      name: p.name,
+      type: p.type,
+      summary: promotionSummary(p),
+      hasCode: p.code !== null,
+    }));
+  });
 }

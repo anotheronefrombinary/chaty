@@ -17,15 +17,21 @@ import {
   computeDelivery,
   confirmOrder,
   drizzleOperators,
+  effectiveUnitPrice,
   getBusinessFacts,
   getProduct,
+  listActivePromotionSummaries,
   listProducts,
+  listPromotionsForProduct,
   noopOrderNotifier,
   previewOrder,
   toStringRecord,
+  type EffectiveTier,
   type ListProductsQuery,
   type OrderNotifier,
   type ProductVariantRecord,
+  type RelationType,
+  type VariantWithExtras,
 } from "@chaty/core";
 // searchKnowledge is exported from the "./knowledge" subpath, NOT the @chaty/core
 // root barrel (core/index.ts does not re-export knowledge).
@@ -69,8 +75,10 @@ const HANDOFF_MESSAGE = "A team member has been notified and will reply soon.";
 export interface SearchProductVariant {
   /** Normalized option values, e.g. {"size":"m"}; {} for a simple product. */
   options: Record<string, string>;
-  /** numeric(12,2) string — the ONLY displayed price source (never price_min/max). */
+  /** EFFECTIVE price at query time (qty 1) — the ONLY displayed price source. */
   price: string;
+  onSale: boolean;
+  saleEndsAt: string | null;
   /** in_stock | out_of_stock | unknown */
   stock: string;
   image: string | null;
@@ -79,6 +87,14 @@ export interface SearchProductVariant {
 export interface SearchProduct {
   id: string;
   name: string;
+  /** §5: additive localization — name stays source-language for follow-up calls. */
+  localizedName?: string;
+  localizedDescription?: string;
+  description: string | null; // ≤200 chars
+  brand: string | null;
+  categories: string[]; // names, ≤3
+  attributes: Record<string, string>; // ≤6 pairs
+  rating: { avg: number; count: number } | null;
   url: string | null;
   image: string | null;
   currency: string;
@@ -89,18 +105,43 @@ export interface SearchProductsResult {
   products: SearchProduct[];
 }
 
+/** A ≤5 ACTIVE-target relation on the details result. */
+export interface ProductDetailRelation {
+  name: string;
+  price: string;
+  relation: string;
+}
+/** A scope-matching active promotion on the details result (never a code value). */
+export interface ProductDetailPromotion {
+  name: string;
+  summary: string;
+  window: string | null;
+}
+
 export type GetProductDetailsResult =
   | {
       exact: {
         sku: string | null;
         options: Record<string, string>;
+        /** EFFECTIVE price at query time (qty 1). */
         price: string;
         compareAtPrice: string | null;
         currency: string;
         stock: string;
         stockQty: number | null;
         image: string | null;
+        gallery: string[]; // ≤8 product-level image urls
+        weightG: number | null;
+        dimensionsMm: { length: number | null; width: number | null; height: number | null };
+        tiers: { minQty: number; unitPrice: string }[];
+        onSale: boolean;
+        saleEndsAt: string | null;
+        /** §5: additive localization — declared now, wired in Task 14. */
+        localizedName?: string;
+        localizedDescription?: string;
       };
+      relations: ProductDetailRelation[];
+      promotions: ProductDetailPromotion[];
     }
   | { candidates: Record<string, string>[] }
   | { not_found: true };
@@ -139,6 +180,13 @@ export interface MakeToolsContext {
    * single-use consume, so this is a convenience, never a trust relaxation.
    */
   pendingOrderToken?: string;
+  /**
+   * Resolved conversation locale (detected ?? tenant default); supplied by the
+   * run loop from `RunAgentInput.locale` — Task 14 threads it from the handler
+   * (the handler never calls makeTools directly). Declared now for dependency
+   * order; the getLocalizedFields substitution is wired in Task 14.
+   */
+  locale?: string;
 }
 
 function normalizeFilterMap(
@@ -154,14 +202,92 @@ function normalizeFilterMap(
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function shapeVariant(v: ProductVariantRecord): SearchProductVariant {
+const DISPLAY_SUFFIX = "_display";
+
+/** First ≤6 non-`_display` attribute pairs as strings (the display-only `_display`
+ *  namespace is excluded, same convention as tool-desc). */
+function shapeAttributes(attributes: unknown): Record<string, string> {
+  if (typeof attributes !== "object" || attributes === null || Array.isArray(attributes)) {
+    return {};
+  }
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(attributes as Record<string, unknown>)) {
+    if (k.endsWith(DISPLAY_SUFFIX)) continue;
+    if (Object.keys(out).length >= 6) break;
+    out[k] = typeof v === "string" ? v : String(v);
+  }
+  return out;
+}
+
+/**
+ * Shape one active variant to the customer-facing search row, pricing it through
+ * the §2 engine at qty 1. Returns null for an UN-PRICEABLE variant (fail closed,
+ * same class as the EXISTS guard) — the caller drops it; `cents` is the effective
+ * price the §2 maxPrice belt decides against.
+ */
+function shapeVariant(
+  v: ProductVariantRecord,
+  tiers: readonly EffectiveTier[],
+  now: Date,
+): { variant: SearchProductVariant; cents: number } | null {
+  const eff = effectiveUnitPrice(
+    {
+      price: v.price,
+      salePrice: v.salePrice,
+      saleStartsAt: v.saleStartsAt,
+      saleEndsAt: v.saleEndsAt,
+      currency: v.currency,
+    },
+    tiers,
+    1,
+    now,
+  );
+  if (eff === null) return null;
   return {
-    options: toStringRecord(v.optionValues),
-    price: v.price,
-    stock: v.stockStatus,
-    image: v.imageUrl,
+    variant: {
+      options: toStringRecord(v.optionValues),
+      price: eff.money,
+      onSale: eff.onSale,
+      saleEndsAt: eff.saleEndsAt,
+      stock: v.stockStatus,
+      image: v.imageUrl,
+    },
+    cents: eff.cents,
   };
 }
+
+/** Cheapest ACTIVE-variant effective price (qty 1) for a product, or null when none prices. */
+function cheapestActiveEffective(
+  variants: readonly VariantWithExtras[],
+  now: Date,
+): string | null {
+  let bestCents: number | null = null;
+  let bestMoney: string | null = null;
+  for (const v of variants) {
+    if (!v.active) continue;
+    const eff = effectiveUnitPrice(
+      {
+        price: v.price,
+        salePrice: v.salePrice,
+        saleStartsAt: v.saleStartsAt,
+        saleEndsAt: v.saleEndsAt,
+        currency: v.currency,
+      },
+      v.tiers,
+      1,
+      now,
+    );
+    if (eff === null) continue;
+    if (bestCents === null || eff.cents < bestCents) {
+      bestCents = eff.cents;
+      bestMoney = eff.money;
+    }
+  }
+  return bestMoney;
+}
+
+/** §4 relation types surfaced to the customer (grouped_child/bundle_item excluded). */
+const CUSTOMER_RELATION_TYPES = new Set<RelationType>(["upsell", "cross_sell", "related"]);
 
 const SEARCH_PRODUCTS_BASE_DESC =
   "Search this store's product catalog by free-text query, with optional " +
@@ -219,21 +345,43 @@ export function makeTools(ctx: MakeToolsContext): ToolSet {
         const result = await listProducts(ctx.tenantId, listArg);
 
         const wantInStock = inStockOnly === true;
+        const now = new Date(); // one clock per call → deterministic pricing
+        const maxCents = maxP !== undefined ? Math.round(maxP * 100) : undefined;
 
         const products: SearchProduct[] = [];
         for (const p of result.items) {
           const activeVariants = p.variants.filter(
             (v) => v.active && (!wantInStock || v.stockStatus === "in_stock"),
           );
-          if (activeVariants.length === 0) continue; // UNCONDITIONAL EXISTS guard
+
+          const shaped: SearchProductVariant[] = [];
+          for (const v of activeVariants) {
+            const s = shapeVariant(v, v.tiers, now);
+            if (s === null) continue; // un-priceable → dropped (fail closed)
+            // §2 belt: the EXACT effective price decides — a stale prefilter bound
+            // (sale window ignored) can let an expired-sale variant through.
+            if (maxCents !== undefined && s.cents > maxCents) continue;
+            shaped.push(s.variant);
+          }
+          if (shaped.length === 0) continue; // UNCONDITIONAL EXISTS guard (+ belt)
 
           products.push({
             id: p.id,
             name: p.name,
+            // Task 14 wires the getLocalizedFields substitution here; `name`
+            // stays the source name so follow-up tool calls keep resolving (§5).
+            description: p.description !== null ? p.description.slice(0, 200) : null,
+            brand: p.brand,
+            categories: p.categoryLinks.slice(0, 3).map((c) => c.name),
+            attributes: shapeAttributes(p.attributes),
+            rating:
+              p.ratingAvg !== null && p.ratingCount
+                ? { avg: Number(p.ratingAvg), count: p.ratingCount }
+                : null,
             url: p.url,
             image: p.imageUrl,
             currency: p.currency,
-            variants: activeVariants.map(shapeVariant),
+            variants: shaped,
           });
           if (products.length >= SEARCH_LIMIT) break;
         }
@@ -274,17 +422,65 @@ export function makeTools(ctx: MakeToolsContext): ToolSet {
           Object.keys(toStringRecord(only.optionValues)).every((k) => Object.hasOwn(normSel, k));
 
         if (resolved && only !== undefined) {
+          const now = new Date();
+          const eff = effectiveUnitPrice(
+            {
+              price: only.price,
+              salePrice: only.salePrice,
+              saleStartsAt: only.saleStartsAt,
+              saleEndsAt: only.saleEndsAt,
+              currency: only.currency,
+            },
+            only.tiers,
+            1,
+            now,
+          );
+          // Product-level gallery (variant-specific images excluded), ≤8.
+          const gallery = product.images
+            .filter((i) => i.variantId === null)
+            .slice(0, 8)
+            .map((i) => i.url);
+          // §4 relations: ACTIVE targets only (belt at read time), ≤5 by position,
+          // priced at the target's cheapest ACTIVE-variant effective price.
+          const relations: ProductDetailRelation[] = [];
+          const relCandidates = product.relations
+            .filter((r) => CUSTOMER_RELATION_TYPES.has(r.relation))
+            .sort((a, b) => a.position - b.position);
+          for (const r of relCandidates) {
+            if (relations.length >= 5) break;
+            const rel = await getProduct(ctx.tenantId, r.relatedProductId);
+            if (rel === null || rel.status !== "active") continue;
+            const price = cheapestActiveEffective(rel.variants, now);
+            if (price === null) continue; // no priceable active variant → drop
+            relations.push({ name: r.relatedProductName, price, relation: r.relation });
+          }
+          const promotions: ProductDetailPromotion[] = (
+            await listPromotionsForProduct(ctx.tenantId, product.id)
+          ).map((p) => ({ name: p.name, summary: p.summary, window: p.window }));
+
           return {
             exact: {
               sku: only.sku,
               options: toStringRecord(only.optionValues),
-              price: only.price,
+              price: eff?.money ?? only.price,
               compareAtPrice: only.compareAtPrice,
               currency: only.currency,
               stock: only.stockStatus,
               stockQty: only.stockQty,
               image: only.imageUrl,
+              gallery,
+              weightG: only.weightG,
+              dimensionsMm: {
+                length: only.lengthMm,
+                width: only.widthMm,
+                height: only.heightMm,
+              },
+              tiers: only.tiers.map((t) => ({ minQty: t.minQty, unitPrice: t.unitPrice })),
+              onSale: eff?.onSale ?? false,
+              saleEndsAt: eff?.saleEndsAt ?? null,
             },
+            relations,
+            promotions,
           };
         }
         return { candidates: matching.map((v) => toStringRecord(v.optionValues)) };
@@ -327,6 +523,21 @@ export function makeTools(ctx: MakeToolsContext): ToolSet {
         const facts = await getBusinessFacts(ctx.tenantId, keys);
         return facts;
       },
+    }),
+
+    // ---- get_active_promotions -----------------------------------------
+    // §2 storewide promotions. Coupon CODE VALUES are never revealed (only
+    // hasCode) — to validate a customer-supplied code, pass it to preview_order.
+    get_active_promotions: tool({
+      description:
+        "List this store's currently active promotions (name, type, a plain summary, and " +
+        "whether a coupon code is required). Coupon CODE VALUES are never revealed — to " +
+        "validate a code the customer gives you, pass it to preview_order. Never invent " +
+        "or guess a code; only echo a code string the customer themselves wrote.",
+      inputSchema: z.object({}),
+      execute: async () => ({
+        promotions: await listActivePromotionSummaries(ctx.tenantId),
+      }),
     }),
 
     // ---- compute_delivery ----------------------------------------------
@@ -474,11 +685,17 @@ export function makeTools(ctx: MakeToolsContext): ToolSet {
           })
           .optional()
           .describe("Customer/shipping details collected in conversation"),
+        couponCode: z
+          .string()
+          .max(64)
+          .optional()
+          .describe("A coupon code the customer typed — validated server-side; never invent one"),
       }),
-      execute: async ({ items, contact }) => {
+      execute: async ({ items, contact, couponCode }) => {
         const result = await previewOrder(ctx.tenantId, ctx.conversationId, {
           items,
           ...(contact ? { contact } : {}),
+          ...(couponCode !== undefined ? { couponCode } : {}),
         });
         if (!result.ok) {
           return "mixedCurrency" in result
@@ -493,6 +710,9 @@ export function makeTools(ctx: MakeToolsContext): ToolSet {
           summary: result.summary,
           confirmation_token: result.confirmationToken,
           expires_at: result.expiresAt,
+          adjustments: result.adjustments,
+          flags: result.flags,
+          evidence: result.evidence,
         };
       },
     }),
@@ -528,6 +748,8 @@ export function makeTools(ctx: MakeToolsContext): ToolSet {
           return { ok: false as const, reason: result.reason };
         }
         // Best-effort fan-out (§11.3): a notify failure must never break the reply.
+        // The §2 adjustment itemization rides along so the merchant surface can
+        // render one line per discount alongside the post-adjustment total.
         try {
           await orderNotifier.newOrder({
             tenantId: ctx.tenantId,
@@ -535,6 +757,7 @@ export function makeTools(ctx: MakeToolsContext): ToolSet {
             conversationId: ctx.conversationId,
             total: result.total,
             currency: result.currency,
+            adjustments: result.adjustments.map((a) => ({ name: a.name, amount: a.amount })),
           });
         } catch {
           /* best-effort */
@@ -545,6 +768,7 @@ export function makeTools(ctx: MakeToolsContext): ToolSet {
           status: result.status,
           total: result.total,
           currency: result.currency,
+          adjustments: result.adjustments,
         };
       },
     }),
