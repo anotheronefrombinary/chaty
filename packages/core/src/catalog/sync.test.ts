@@ -132,9 +132,9 @@ describe("syncCatalog — create + mark", () => {
     expect(rows.length).toBe(2);
     expect(rows.every((r) => r.active)).toBe(true);
     expect(rows.every((r) => r.lastSeenAt !== null)).toBe(true);
-    // Products get the TENANT default currency today (flagged); the connection
-    // records the STORE currency the adapter reported.
-    expect(rows.every((r) => r.currency === "USD")).toBe(true);
+    // v1.3 §3: synced rows now carry the STORE currency (currencyOverride) — the
+    // adapter reported EUR, so products AND the connection both record EUR.
+    expect(rows.every((r) => r.currency === "EUR")).toBe(true);
     const conn = await connectionRow(tenantId, connId);
     expect(conn.status).toBe("active");
     expect(conn.currency).toBe("EUR");

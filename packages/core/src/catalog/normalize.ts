@@ -48,10 +48,26 @@ function toVariantInput(v: NormalizedVariant, simple: boolean): Record<string, u
     ...(v.stockQty != null ? { stockQty: v.stockQty } : {}),
     ...(v.imageUrl != null ? { imageUrl: v.imageUrl } : {}),
     ...(v.externalId != null ? { externalId: v.externalId } : {}),
+    // ----- v1.3 §3 growth -----
+    ...(v.salePrice !== undefined ? { salePrice: v.salePrice } : {}),
+    ...(v.saleStartsAt !== undefined ? { saleStartsAt: v.saleStartsAt } : {}),
+    ...(v.saleEndsAt !== undefined ? { saleEndsAt: v.saleEndsAt } : {}),
+    ...(v.barcode !== undefined ? { barcode: v.barcode } : {}),
+    ...(v.weightG !== undefined ? { weightG: v.weightG } : {}),
+    ...(v.lengthMm !== undefined ? { lengthMm: v.lengthMm } : {}),
+    ...(v.widthMm !== undefined ? { widthMm: v.widthMm } : {}),
+    ...(v.heightMm !== undefined ? { heightMm: v.heightMm } : {}),
+    ...(v.backorderPolicy !== undefined ? { backorderPolicy: v.backorderPolicy } : {}),
+    ...(v.tiers !== undefined ? { tiers: v.tiers } : {}),
   };
 }
 
-/** Common product fields shared by the create and update mappers. */
+/**
+ * Common product fields shared by the create and update mappers. Category LINKS,
+ * brandRef, tags, images and relations are DELIBERATELY not mapped here — the
+ * dispatcher resolves them to local ids first (sync.ts). Legacy `category`/
+ * `brand`/`imageUrl` string fields keep flowing as the backcompat denorm seed.
+ */
 function commonProductFields(np: NormalizedProduct): Record<string, unknown> {
   return {
     name: np.name,
@@ -62,6 +78,18 @@ function commonProductFields(np: NormalizedProduct): Record<string, unknown> {
     ...(np.attributes ? { attributes: normalizeAttributes(np.attributes) } : {}),
     ...(np.imageUrl != null ? { imageUrl: np.imageUrl } : {}),
     ...(np.url != null ? { url: np.url } : {}),
+    // ----- v1.3 §3 growth (scalar fields; taxonomy/media resolved by dispatcher) -----
+    ...(np.seo?.slug != null ? { slug: np.seo.slug } : {}),
+    ...(np.seo?.metaTitle != null ? { metaTitle: np.seo.metaTitle } : {}),
+    ...(np.seo?.metaDescription != null ? { metaDescription: np.seo.metaDescription } : {}),
+    ...(np.rating != null ? { ratingAvg: np.rating.avg, ratingCount: np.rating.count } : {}),
+    ...(np.minQty !== undefined ? { minOrderQty: np.minQty } : {}),
+    ...(np.maxQty !== undefined ? { maxOrderQty: np.maxQty } : {}),
+    ...(np.qtyStep !== undefined ? { qtyStep: np.qtyStep } : {}),
+    ...(np.soldIndividually !== undefined ? { soldIndividually: np.soldIndividually } : {}),
+    ...(np.virtual !== undefined ? { virtual: np.virtual } : {}),
+    ...(np.externalUrl !== undefined ? { externalUrl: np.externalUrl } : {}),
+    ...(np.buttonText !== undefined ? { externalButtonText: np.buttonText } : {}),
   };
 }
 
@@ -74,7 +102,8 @@ export function toCreateProductInput(
   np: NormalizedProduct,
   platform: CatalogPlatform,
 ): Record<string, unknown> {
-  const simple = np.productType === "simple";
+  // external takes the one-plain-default-variant path, exactly like simple.
+  const simple = np.productType !== "variable";
   return {
     ...commonProductFields(np),
     productType: np.productType,
@@ -94,9 +123,10 @@ export function toCreateProductInput(
  */
 export function toUpdateProductInput(
   np: NormalizedProduct,
-  productType: "simple" | "variable",
+  productType: "simple" | "variable" | "external",
 ): Record<string, unknown> {
-  const simple = productType === "simple";
+  // external takes the one-plain-default-variant path, exactly like simple.
+  const simple = productType !== "variable";
   return {
     ...commonProductFields(np),
     active: true,

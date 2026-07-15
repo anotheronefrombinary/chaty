@@ -36,6 +36,38 @@ export interface NormalizedVariant {
   stockStatus?: NormalizedStockStatus;
   stockQty?: number | null;
   imageUrl?: string | null;
+  // ----- v1.3 §3 growth -----
+  /** §1/§2 sale window: the sale lives ONLY here; `price` always carries regular. */
+  salePrice?: string | null;
+  saleStartsAt?: Date | null;
+  saleEndsAt?: Date | null;
+  barcode?: string | null;
+  /** adapters convert store units → integer grams / millimetres */
+  weightG?: number | null;
+  lengthMm?: number | null;
+  widthMm?: number | null;
+  heightMm?: number | null;
+  /**
+   * Set ONLY when the platform reports one (Shopify inventoryPolicy, Woo
+   * backorders); otherwise left undefined → persisted NULL = inherit tenant
+   * setting — NEVER defaulted to 'deny' at sync time (§3).
+   */
+  backorderPolicy?: "deny" | "allow";
+  /** qty-tier pricing; NO currency field — the service stamps the variant's (§1). */
+  tiers?: { minQty: number; unitPrice: string }[];
+}
+
+/**
+ * §3 category-tree node fetched via CatalogAdapter.fetchCategories (Woo
+ * /products/categories, CS-Cart /categories). `parentExternalId` wires the tree;
+ * `position` orders siblings. externalId is the (tenant, source, external_id)
+ * upsert key.
+ */
+export interface NormalizedCategoryNode {
+  externalId: string;
+  name: string;
+  parentExternalId?: string;
+  position?: number;
 }
 
 /**
@@ -50,7 +82,12 @@ export interface NormalizedProduct {
   description?: string | null;
   brand?: string | null;
   category?: string | null;
-  productType: "simple" | "variable";
+  /**
+   * 'external' joins the union; grouped parents stay simple/variable with an
+   * EMPTY variants array plus grouped_child relations (held out of the first
+   * pass, upserted at relation-resolution time — §3).
+   */
+  productType: "simple" | "variable" | "external";
   /** display options, e.g. [{name:"Size", values:["S","M"]}] */
   options?: { name: string; values: string[] }[];
   /** descriptive/custom fields — keys+values lowercased by the shared normalizer */
@@ -66,6 +103,28 @@ export interface NormalizedProduct {
    */
   currency?: string | null;
   variants: NormalizedVariant[];
+  // ----- v1.3 §3 growth (resolved to local ids by the dispatcher, not the mappers) -----
+  /** path-ordered: [0] is the primary (deepest-first path leaf per adapter docs). */
+  categories?: { name: string; externalId?: string; parentExternalId?: string }[];
+  /** renamed to avoid clashing with the legacy denorm `brand` string. */
+  brandRef?: { name: string; externalId?: string } | null;
+  tags?: string[];
+  images?: { url: string; alt?: string; position: number; variantExternalId?: string }[];
+  seo?: { slug?: string; metaTitle?: string; metaDescription?: string };
+  rating?: { avg: number; count: number } | null;
+  /** resolved AFTER all products upsert — the §3 second pass. */
+  relations?: {
+    type: "upsell" | "cross_sell" | "related" | "grouped_child" | "bundle_item";
+    externalId: string;
+    qty?: number;
+  }[];
+  minQty?: number;
+  maxQty?: number;
+  qtyStep?: number;
+  soldIndividually?: boolean;
+  virtual?: boolean;
+  externalUrl?: string | null;
+  buttonText?: string | null;
 }
 
 /**
@@ -122,6 +181,14 @@ export interface CatalogAdapter {
     creds: Record<string, unknown>,
     ctx: CatalogFetchContext,
   ): Promise<NormalizedProduct[]>;
+  /**
+   * §3 category-tree source (Woo /products/categories, CS-Cart /categories).
+   * Optional: Shopify has no tree — its flat collections arrive per-product.
+   */
+  fetchCategories?(
+    creds: Record<string, unknown>,
+    ctx: CatalogFetchContext,
+  ): Promise<NormalizedCategoryNode[]>;
 }
 
 /** Result of one syncCatalog run — powers the per-connection sync log ("deactivated N"). */
@@ -133,6 +200,9 @@ export interface SyncResult {
   created: number;
   updated: number;
   deactivated: number;
+  /** §3 relations second pass: rows upserted / swept by run tag this run. */
+  relationsUpserted: number;
+  relationsSwept: number;
   /** non-fatal per-product issues (unmapped structures, bad rows) */
   warnings: string[];
 }
