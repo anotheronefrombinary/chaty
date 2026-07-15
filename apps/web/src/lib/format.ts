@@ -53,3 +53,23 @@ export const CURRENCIES = [
   "RON",
 ] as const;
 export type Currency = (typeof CURRENCIES)[number];
+
+/**
+ * <input type="datetime-local"> ⇄ ISO-8601 UTC. The input speaks local
+ * wall-clock ("2026-07-20T14:30"); the API speaks UTC ISO. Conversion is
+ * timezone-correct via Date (times only — money never passes through here).
+ */
+export function localInputFromIso(iso: string | null): string {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+export function isoFromLocalInput(local: string): string | null {
+  if (local.trim() === "") return null;
+  const date = new Date(local);
+  if (Number.isNaN(date.getTime())) return null;
+  return date.toISOString();
+}

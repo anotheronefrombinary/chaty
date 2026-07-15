@@ -476,6 +476,13 @@ export function createProduct(
   });
 }
 
+/** Single product for the editor (route exists on disk — 404 → ApiError). */
+export function getProductById(id: string): Promise<AdminProduct> {
+  return apiFetch<AdminProduct>(
+    `/api/admin/products/${encodeURIComponent(id)}`,
+  );
+}
+
 export function updateProduct(
   id: string,
   payload: UpdateProductInput,
