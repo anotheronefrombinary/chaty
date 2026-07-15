@@ -22,8 +22,19 @@ export interface WooImage {
   position?: number;
 }
 
-/** A product category term (`categories[]`). */
+/**
+ * A product category term (`categories[]` on a product; a row from
+ * `GET /products/categories`). `parent` (0 = root) wires the tree.
+ */
 export interface WooCategory {
+  id?: number;
+  name?: string;
+  slug?: string;
+  parent?: number;
+}
+
+/** A product tag term (`tags[]` on a product; a row from `GET /products/tags`). */
+export interface WooTag {
   id?: number;
   name?: string;
   slug?: string;
@@ -34,6 +45,20 @@ export interface WooBrand {
   id?: number;
   name?: string;
   slug?: string;
+}
+
+/** One row of `GET /settings/{group}` (e.g. `/settings/products`). */
+export interface WooSettingsRow {
+  id?: string;
+  value?: unknown;
+  default?: unknown;
+}
+
+/** Physical dimensions object on a product/variation (`dimensions`). */
+export interface WooDimensions {
+  length?: string;
+  width?: string;
+  height?: string;
 }
 
 /**
@@ -73,10 +98,33 @@ export interface WooProduct {
   regular_price?: string;
   sale_price?: string;
   on_sale?: boolean;
+  /** sale window (local store time, `*_gmt` companions are UTC without a zone). */
+  date_on_sale_from?: string | null;
+  date_on_sale_from_gmt?: string | null;
+  date_on_sale_to?: string | null;
+  date_on_sale_to_gmt?: string | null;
   stock_quantity?: number | null;
   /** instock | outofstock | onbackorder. */
   stock_status?: string;
+  /** "no" | "notify" | "yes" — backorder behaviour. */
+  backorders?: string;
+  slug?: string;
+  weight?: string;
+  dimensions?: WooDimensions;
+  /** the store's barcode field (WooCommerce 9.2+). */
+  global_unique_id?: string;
+  average_rating?: string;
+  rating_count?: number;
+  sold_individually?: boolean;
+  /** external/affiliate product target + button label. */
+  external_url?: string;
+  button_text?: string;
+  upsell_ids?: number[];
+  cross_sell_ids?: number[];
+  /** grouped product's child product ids. */
+  grouped_products?: number[];
   categories?: WooCategory[];
+  tags?: WooTag[];
   brands?: WooBrand[];
   images?: WooImage[];
   attributes?: WooProductAttribute[];
@@ -100,8 +148,16 @@ export interface WooVariation {
   price?: string;
   regular_price?: string;
   sale_price?: string;
+  date_on_sale_from?: string | null;
+  date_on_sale_from_gmt?: string | null;
+  date_on_sale_to?: string | null;
+  date_on_sale_to_gmt?: string | null;
   stock_quantity?: number | null;
   stock_status?: string;
+  backorders?: string;
+  weight?: string;
+  dimensions?: WooDimensions;
+  global_unique_id?: string;
   image?: WooImage;
   attributes?: WooVariationAttribute[];
 }

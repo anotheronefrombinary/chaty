@@ -16,7 +16,14 @@
 import { Buffer } from "node:buffer";
 import { normalizeStoreCurrency } from "../normalize";
 import type { CatalogFetchLike } from "../types";
-import type { WooProduct, WooVariation } from "./types";
+import type {
+  WooBrand,
+  WooCategory,
+  WooProduct,
+  WooSettingsRow,
+  WooTag,
+  WooVariation,
+} from "./types";
 
 /** WooCommerce caps per_page at 100. */
 export const WOO_PER_PAGE = 100;
@@ -26,9 +33,12 @@ export const MAX_VARIATION_PAGES = 200; // up to 20k variations per product
 
 /** A WooCommerce request/shape failure. Its message never contains secrets. */
 export class WooError extends Error {
-  constructor(message: string) {
+  /** the HTTP status, when this failure came from a non-2xx response. */
+  readonly status?: number;
+  constructor(message: string, status?: number) {
     super(message);
     this.name = "WooError";
+    if (status !== undefined) this.status = status;
   }
 }
 
@@ -101,7 +111,7 @@ export class WooRestClient {
     if (!res.ok) {
       // Status only — the body of a 401/403 can echo request context; never
       // surface it (and never the Authorization header).
-      throw new WooError(`woocommerce GET ${path} → HTTP ${res.status}`);
+      throw new WooError(`woocommerce GET ${path} → HTTP ${res.status}`, res.status);
     }
     const body = await res.text();
     try {
@@ -162,6 +172,76 @@ export class WooRestClient {
       if (batch.length < this.perPage) break;
     }
     return all;
+  }
+
+  /** One page of a taxonomy list endpoint (`/products/categories`, `/products/tags`). */
+  private async listTaxonomyPage<T>(path: string, page: number): Promise<T[]> {
+    const data = await this.getJson<unknown>(path, {
+      per_page: this.perPage,
+      page,
+      orderby: "id",
+      order: "asc",
+    });
+    if (!Array.isArray(data)) {
+      throw new WooError(`woocommerce ${path}: expected a JSON array`);
+    }
+    return data as T[];
+  }
+
+  /** Every taxonomy term across all pages (same short-page stop as products). */
+  private async listAllTaxonomy<T>(path: string): Promise<T[]> {
+    const all: T[] = [];
+    for (let page = 1; page <= MAX_PRODUCT_PAGES; page++) {
+      const batch = await this.listTaxonomyPage<T>(path, page);
+      all.push(...batch);
+      if (batch.length < this.perPage) break;
+    }
+    return all;
+  }
+
+  /** Every product category (`GET /products/categories`) — the §3 tree source. */
+  async listAllCategories(): Promise<WooCategory[]> {
+    return this.listAllTaxonomy<WooCategory>("/products/categories");
+  }
+
+  /** Every product tag (`GET /products/tags`). */
+  async listAllTags(): Promise<WooTag[]> {
+    return this.listAllTaxonomy<WooTag>("/products/tags");
+  }
+
+  /**
+   * Native brand terms from `GET /products/brands` (WooCommerce 9.6+ / the
+   * Brands plugin). A 404 means the endpoint is unavailable — return null so the
+   * caller falls back to the per-product `brands[0]`, never a failed connection.
+   */
+  async listBrandsIfAvailable(): Promise<WooBrand[] | null> {
+    try {
+      return await this.listAllTaxonomy<WooBrand>("/products/brands");
+    } catch (err) {
+      if (err instanceof WooError && err.status === 404) return null;
+      throw err;
+    }
+  }
+
+  /**
+   * The store's weight/dimension units from `GET /settings/products` (rows
+   * `woocommerce_weight_unit` / `woocommerce_dimension_unit`). A missing row
+   * defaults to kg/cm; a hard fetch failure propagates so the caller can default
+   * + warn (the currency-fetch precedent).
+   */
+  async fetchMeasurementUnits(): Promise<{ weightUnit: string; dimensionUnit: string }> {
+    const data = await this.getJson<unknown>("/settings/products");
+    const rows: WooSettingsRow[] = Array.isArray(data) ? (data as WooSettingsRow[]) : [];
+    const read = (id: string, fallback: string): string => {
+      const row = rows.find((r) => isObject(r) && r["id"] === id);
+      const raw = isObject(row) ? (row["value"] ?? row["default"]) : undefined;
+      const val = typeof raw === "string" ? raw.trim() : "";
+      return val === "" ? fallback : val;
+    };
+    return {
+      weightUnit: read("woocommerce_weight_unit", "kg"),
+      dimensionUnit: read("woocommerce_dimension_unit", "cm"),
+    };
   }
 
   /**

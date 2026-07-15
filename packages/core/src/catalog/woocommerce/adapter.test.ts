@@ -21,6 +21,8 @@ interface MockRoutes {
   currencyStatus?: number;
   products?: WooProduct[][];
   variations?: Record<number, WooVariation[][]>;
+  categories?: unknown[];
+  units?: unknown[];
 }
 
 interface Call {
@@ -45,12 +47,18 @@ function makeHttp(routes: MockRoutes, calls: Call[] = []): CatalogFetchLike {
       }
       return reply(routes.currency ?? []);
     }
+    if (u.pathname.endsWith("/settings/products")) {
+      return reply(routes.units ?? []);
+    }
+    if (u.pathname.endsWith("/products/categories")) {
+      return reply(page === 1 ? routes.categories ?? [] : []);
+    }
     const varMatch = u.pathname.match(/\/products\/(\d+)\/variations$/);
     if (varMatch) {
       const pages = routes.variations?.[Number(varMatch[1])] ?? [];
       return reply(pages[page - 1] ?? []);
     }
-    if (u.pathname.endsWith("/products")) {
+    if (/\/v3\/products$/.test(u.pathname)) {
       const pages = routes.products ?? [];
       return reply(pages[page - 1] ?? []);
     }
@@ -143,8 +151,8 @@ describe("WooCommerceAdapter.fetchProducts", () => {
     expect(tee.productType).toBe("variable");
     expect(tee.options).toEqual([{ name: "Size", values: ["S", "M"] }]);
     expect(tee.variants).toHaveLength(2);
-    expect(tee.variants[0]).toMatchObject({ optionValues: { Size: "S" }, price: "20.00", compareAtPrice: null });
-    expect(tee.variants[1]).toMatchObject({ optionValues: { Size: "M" }, price: "19.99", compareAtPrice: "25.00", stockStatus: "in_stock" });
+    expect(tee.variants[0]).toMatchObject({ optionValues: { Size: "S" }, price: "20.00", salePrice: null, compareAtPrice: null });
+    expect(tee.variants[1]).toMatchObject({ optionValues: { Size: "M" }, price: "25.00", salePrice: "19.99", compareAtPrice: null, stockStatus: "in_stock" });
 
     // skip-unmapped warning row for the grouped product.
     const skip = logs.find((l) => l.event === "sync_skip");
@@ -152,7 +160,7 @@ describe("WooCommerceAdapter.fetchProducts", () => {
     expect(String(skip!["message"])).toContain("grouped");
 
     // Basic auth over the injected client; secrets only in the header.
-    const productsCall = calls.find((c) => c.url.includes("/products?"))!;
+    const productsCall = calls.find((c) => c.url.includes("/v3/products?"))!;
     expect(productsCall.headers["Authorization"]).toBe(basicAuthHeader("ck_x", "cs_y"));
     expect(productsCall.url).toContain("status=publish");
     expect(productsCall.url).toContain("per_page=100");
