@@ -21,8 +21,11 @@ import {
   type AdminProduct,
 } from "@/lib/products";
 import { CardEssentials } from "./card-essentials";
+import { CardInventory } from "./card-inventory";
 import { CardMedia } from "./card-media";
 import { CardOrganization } from "./card-organization";
+import { CardPricing } from "./card-pricing";
+import { CardShipping } from "./card-shipping";
 import {
   buildCreatePayload,
   buildPatchPayload,
@@ -201,7 +204,9 @@ export function ProductEditor({ productId }: { productId: string | null }) {
         <div className="flex min-w-0 flex-col gap-5">
           <CardEssentials form={form} product={product} />
           <CardMedia form={form} product={product} />
-          {/* Task 4 mounts <CardPricing /> + <CardInventory /> + <CardShipping /> here */}
+          <CardPricing form={form} product={product} />
+          <CardInventory form={form} product={product} />
+          <CardShipping form={form} product={product} />
           {/* Task 5 mounts <CardVariants /> here (variable products) */}
           {/* Task 6 mounts <CardRelated /> + <CardTranslations /> here */}
         </div>
