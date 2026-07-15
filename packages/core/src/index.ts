@@ -68,3 +68,9 @@ export * from "./pii/index";
 // / expandCategoryDescendantsTx helpers Tasks 5/6 reuse. Rides the root barrel
 // (exports map frozen — same pattern as ./orders, ./plans).
 export * from "./taxonomy/index";
+// Pricing & promotions engine (v1.3 §2): pure integer-cents effectiveUnitPrice /
+// priceBounds, promotion zod configs + CRUD, the deterministic applyPromotions
+// engine, and the active-promotion loader (tx-threaded + wrapper). Consumed by
+// the products/orders services and the agent tools (Tasks 6/7/12). Rides the
+// root barrel (exports map frozen — same pattern as ./taxonomy).
+export * from "./pricing/index";
