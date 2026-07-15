@@ -9,9 +9,16 @@ export interface OrderPlacedEvent {
   tenantId: string;
   orderId: string;
   conversationId: string;
-  /** numeric(12,2) string — never a float (§3). */
+  /** POST-adjustment numeric(12,2) string — never a float (§3). */
   total: string;
   currency: string;
+  /**
+   * §2 itemization the merchant Telegram/notify surface must render alongside
+   * the post-adjustment total: name + money-string amount only, NO internal ids.
+   * Optional here; Task 12 threads the confirm ok-result's adjustments into
+   * `orderNotifier.newOrder` and the web notify adapter.
+   */
+  adjustments?: Array<{ name: string; amount: string }>;
 }
 
 export interface OrderNotifier {

@@ -19,6 +19,8 @@ import {
 import { z } from "zod";
 import { drizzleOperators } from "../products/operators";
 import { CoreError, translateDbError } from "../products/errors";
+import type { Adjustment } from "../pricing";
+import { centsToMoney, moneyToCents } from "./money";
 import {
   ORDER_STATUSES,
   type OrderContact,
@@ -88,11 +90,15 @@ export interface CreateOrderInput {
   externalId?: string | null;
   /** server-resolved lines (see OrderItemRecord) — the ONLY trusted source */
   items: OrderItemRecord[];
-  /** server-recomputed grand total, numeric(12,2) string */
+  /** server-recomputed POST-adjustment grand total, numeric(12,2) string */
   total: string;
   currency: string;
   contact: OrderContact;
   actor?: OrderActor;
+  /** §2 applyPromotions itemization persisted VERBATIM (defaults to []). */
+  adjustments?: Adjustment[];
+  /** the validated UPPERCASE coupon that actually applied, else null. */
+  couponCode?: string | null;
 }
 
 /**
@@ -125,6 +131,8 @@ export async function insertOrderTx(
         items: input.items,
         total: input.total,
         currency: input.currency,
+        adjustments: input.adjustments ?? [],
+        couponCode: input.couponCode ?? null,
         customerName: input.contact.name ?? null,
         phone: input.contact.phone ?? null,
         email: input.contact.email ?? null,
@@ -138,6 +146,14 @@ export async function insertOrderTx(
   const order = inserted[0];
   if (!order) throw new CoreError("validation", "insertOrderTx: insert returned no row");
 
+  // §2: the sum of adjustment amounts (integer cents → money string), recorded
+  // on the audit event alongside the post-adjustment total.
+  let adjCents = 0;
+  for (const a of input.adjustments ?? []) {
+    const c = moneyToCents(a.amount);
+    if (c !== null) adjCents += c;
+  }
+
   await insertEventTx(tx, tenantId, order.id, "created", {
     via: input.actor?.via ?? source,
     by_user_id: input.actor?.userId ?? null,
@@ -145,6 +161,7 @@ export async function insertOrderTx(
     status,
     total: input.total,
     currency: input.currency,
+    adjustment_total: centsToMoney(adjCents),
     line_count: input.items.length,
   });
   return order;

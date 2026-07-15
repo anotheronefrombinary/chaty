@@ -9,8 +9,10 @@
  */
 import { orderConfirmTokens, tenants, withTenant, type TenantTx } from "@chaty/db";
 import { drizzleOperators } from "../products/operators";
+import type { Adjustment } from "../pricing";
 import { cleanContact, previewOrderInputSchema } from "./schemas";
 import { resolveByOptions, type LineIssue, type ResolvedLine } from "./resolve";
+import { priceAndPromote } from "./promote";
 import {
   computePayloadHash,
   mintConfirmationToken,
@@ -36,6 +38,7 @@ export type PreviewOrderResult =
   | {
       ok: true;
       currency: string;
+      /** POST-adjustment grand total (§2) */
       total: string;
       lines: PreviewLine[];
       /** HMAC token the agent passes to create_order a turn later. */
@@ -44,6 +47,14 @@ export type PreviewOrderResult =
       expiresAt: number;
       /** short human summary the agent reads back verbatim */
       summary: string;
+      /** §2 applyPromotions itemization behind the post-adjustment total */
+      adjustments: Adjustment[];
+      /** engine PromoFlags + 'backorder' — e.g. coupon_invalid, bxgy_eligible */
+      flags: string[];
+      /** chaty-templated §2 step-5 evidence, e.g. "free shipping: Summer promo" */
+      evidence: string[];
+      /** normalized UPPERCASE coupon that actually applied, else null */
+      couponCode: string | null;
     }
   | { ok: false; issues: LineIssue[] }
   | { ok: false; mixedCurrency: true };
@@ -90,7 +101,12 @@ function lineTotalOf(line: ResolvedLine): string {
   return `${Math.floor(total / 100)}.${(total % 100).toString().padStart(2, "0")}`;
 }
 
-function buildSummary(lines: ResolvedLine[], total: string, currency: string): string {
+function buildSummary(
+  lines: ResolvedLine[],
+  total: string,
+  currency: string,
+  adjustments: readonly Adjustment[],
+): string {
   const parts = lines.map((l) => {
     const opts = Object.entries(l.options)
       .map(([k, v]) => `${k}: ${v}`)
@@ -98,7 +114,11 @@ function buildSummary(lines: ResolvedLine[], total: string, currency: string): s
     const label = opts ? `${l.name} (${opts})` : l.name;
     return `${l.qty} × ${label} @ ${l.unitPrice} ${currency}`;
   });
-  return `${parts.join("; ")}. Total: ${total} ${currency}.`;
+  // Every displayed amount is the post-adjustment truth (§2): itemize each
+  // discount, then the post-adjustment Total.
+  const adjParts = adjustments.map((a) => `− ${a.amount} ${currency} (${a.name})`);
+  const body = adjParts.length > 0 ? `${parts.join("; ")}. ${adjParts.join("; ")}.` : `${parts.join("; ")}.`;
+  return `${body} Total: ${total} ${currency}.`;
 }
 
 /**
@@ -119,8 +139,10 @@ export async function previewOrder(
     readTenantOrderSettings(tx, tenantId),
   );
 
+  const now = new Date();
   const resolved = await resolveByOptions(tenantId, input.items, {
-    allowBackorders: settings.allowBackorders,
+    tenantAllowBackorders: settings.allowBackorders,
+    now,
   });
   if (!resolved.ok) {
     return "mixedCurrency" in resolved
@@ -129,16 +151,18 @@ export async function previewOrder(
   }
 
   const exp = nowSec() + settings.ttlSec;
-  const payloadHash = computePayloadHash(
-    resolved.lines,
-    resolved.total,
-    resolved.currency,
-    exp,
-  );
+  const couponInput = input.couponCode;
 
-  // Insert-first: the nonce row exists before the token is handed out, so the
-  // token can never reference a row that isn't there (SPEC §11.3 / audit M4).
-  const tokenId = await withTenant(tenantId, async (tx) => {
+  // ONE withTenant for pricing + the insert-first nonce, so priceAndPromote
+  // receives an open tx and never acquires a nested pool connection (§11.3): the
+  // nonce row exists before the token is handed out (audit M4), and the payload
+  // hash is taken over the SAME priced result the token carries.
+  const built = await withTenant(tenantId, async (tx) => {
+    const applyOpts: { couponCode?: string; now: Date } = { now };
+    if (couponInput !== undefined) applyOpts.couponCode = couponInput;
+    const p = await priceAndPromote(tx, tenantId, resolved.lines, applyOpts);
+    if (p === null) return null;
+    const payloadHash = computePayloadHash(p.lines, p.total, p.currency, exp, p.couponCode);
     const [row] = await tx
       .insert(orderConfirmTokens)
       .values({
@@ -149,23 +173,28 @@ export async function previewOrder(
       })
       .returning({ tokenId: orderConfirmTokens.tokenId });
     if (!row) throw new Error("previewOrder: confirm-token insert returned no row");
-    return row.tokenId;
+    return { priced: p, tokenId: row.tokenId };
   });
+  // A corrupt effective price / unpriceable line fails the whole preview closed.
+  if (built === null) return { ok: false, mixedCurrency: true };
+  const { priced, tokenId } = built;
 
   const payload: ConfirmTokenPayload = {
     v: 1,
     tokenId,
     tenantId,
     conversationId,
-    lines: resolved.lines,
-    total: resolved.total,
-    currency: resolved.currency,
+    lines: priced.lines,
+    total: priced.total,
+    currency: priced.currency,
     contact,
+    couponCode: priced.couponCode,
+    adjustments: priced.adjustments,
     exp,
   };
   const confirmationToken = mintConfirmationToken(payload);
 
-  const lines: PreviewLine[] = resolved.lines.map((l) => ({
+  const lines: PreviewLine[] = priced.lines.map((l) => ({
     productId: l.productId,
     variantId: l.variantId,
     name: l.name,
@@ -177,11 +206,15 @@ export async function previewOrder(
 
   return {
     ok: true,
-    currency: resolved.currency,
-    total: resolved.total,
+    currency: priced.currency,
+    total: priced.total,
     lines,
     confirmationToken,
     expiresAt: exp,
-    summary: buildSummary(resolved.lines, resolved.total, resolved.currency),
+    summary: buildSummary(priced.lines, priced.total, priced.currency, priced.adjustments),
+    adjustments: priced.adjustments,
+    flags: priced.flags,
+    evidence: priced.evidence,
+    couponCode: priced.couponCode,
   };
 }

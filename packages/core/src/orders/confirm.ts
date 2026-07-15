@@ -25,13 +25,24 @@ import {
   withTenant,
 } from "@chaty/db";
 import { drizzleOperators } from "../products/operators";
+import type { Adjustment } from "../pricing";
 import { insertOrderTx, type OrderItemRecord } from "./service";
 import { reResolveByVariantId, type TokenLine } from "./resolve";
+import { priceAndPromote } from "./promote";
 import { computePayloadHash, verifyConfirmationToken } from "./token";
 import type { ConfirmRejectReason } from "./errors";
 
 export type ConfirmOrderResult =
-  | { ok: true; orderId: string; status: "new"; total: string; currency: string }
+  | {
+      ok: true;
+      orderId: string;
+      status: "new";
+      /** POST-adjustment grand total (§2), equal to preview's */
+      total: string;
+      currency: string;
+      /** the §2 itemization persisted on the order + fed to OrderPlacedEvent */
+      adjustments: Adjustment[];
+    }
   | { ok: false; reason: ConfirmRejectReason };
 
 function nowSec(): number {
@@ -97,20 +108,33 @@ export async function confirmOrder(
       .limit(1);
     if (laterUser.length === 0) return { ok: false, reason: "not_confirmed" };
 
-    // (4) Re-resolve against the CURRENT catalog and re-hash.
+    // (4) Re-resolve against the CURRENT catalog, RE-PRICE through the SAME §2
+    // engine preview used (shared priceAndPromote, ON THIS tx — one connection,
+    // one snapshot for re-resolve + promotions + consume + insert), then re-hash.
+    const now = new Date();
     const tokenLines: TokenLine[] = payload.lines.map((l) => ({
       productId: l.productId,
       variantId: l.variantId,
       qty: l.qty,
     }));
-    const fresh = await reResolveByVariantId(tx, tenantId, tokenLines);
+    const fresh = await reResolveByVariantId(tx, tenantId, tokenLines, now);
     if (!fresh.ok) {
       return { ok: false, reason: fresh.reason === "mixed_currency" ? "mixed_currency" : "changed" };
     }
-    const freshHash = computePayloadHash(fresh.lines, fresh.total, fresh.currency, payload.exp);
+    const promoteOpts: { couponCode?: string; now: Date } = { now };
+    if (payload.couponCode !== null) promoteOpts.couponCode = payload.couponCode;
+    const repriced = await priceAndPromote(tx, tenantId, fresh.lines, promoteOpts);
+    if (repriced === null) return { ok: false, reason: "changed" }; // fail closed
+    const freshHash = computePayloadHash(
+      repriced.lines,
+      repriced.total,
+      repriced.currency,
+      payload.exp,
+      payload.couponCode,
+    );
     if (freshHash !== row.payloadHash) {
-      // catalog moved (price/variant/currency) OR a tampered token that slipped
-      // the MAC — either way the previewed order no longer holds.
+      // catalog/promotion moved (price/variant/currency/discount) OR a tampered
+      // token that slipped the MAC — either way the previewed order no longer holds.
       return { ok: false, reason: "changed" };
     }
 
@@ -138,7 +162,7 @@ export async function confirmOrder(
       .limit(1);
     const endUserId = convRows[0]?.endUserId ?? null;
 
-    const items: OrderItemRecord[] = fresh.lines.map((l) => ({
+    const items: OrderItemRecord[] = repriced.lines.map((l) => ({
       variant_id: l.variantId,
       name: l.name,
       option_values: l.options,
@@ -152,12 +176,21 @@ export async function confirmOrder(
       status: "new",
       source: "agent",
       items,
-      total: fresh.total,
-      currency: fresh.currency,
+      total: repriced.total,
+      currency: repriced.currency,
       contact: payload.contact,
       actor: { via: "agent" },
+      adjustments: repriced.adjustments,
+      couponCode: repriced.couponCode,
     });
 
-    return { ok: true, orderId: order.id, status: "new", total: fresh.total, currency: fresh.currency };
+    return {
+      ok: true,
+      orderId: order.id,
+      status: "new",
+      total: repriced.total,
+      currency: repriced.currency,
+      adjustments: repriced.adjustments,
+    };
   });
 }

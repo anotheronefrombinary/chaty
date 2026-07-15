@@ -224,6 +224,8 @@ describe("two-phase confirm (nonce + turn boundary)", () => {
       return { o, evs };
     });
     expect(orderRow.o!.total).toBe("12.00");
+    // §8: the confirm ok-result total (fed to OrderPlacedEvent) equals orders.total.
+    expect(placed.total).toBe(orderRow.o!.total);
     expect(orderRow.o!.status).toBe("new");
     expect(orderRow.o!.customerName).toBe("Jane");
     const items = orderRow.o!.items as Array<{ variant_id: string; unit_price: string; qty: number }>;
@@ -252,6 +254,8 @@ describe("two-phase confirm (nonce + turn boundary)", () => {
       total: resolved.total,
       currency: resolved.currency,
       contact: {},
+      couponCode: null,
+      adjustments: [],
       exp,
     };
     const token = mintConfirmationToken(payload);

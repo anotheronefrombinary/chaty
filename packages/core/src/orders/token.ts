@@ -22,6 +22,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import type { OrderContact } from "./schemas";
 import type { ResolvedLine } from "./resolve";
+import type { Adjustment } from "../pricing";
 
 /** Payload carried inside the token — the whole previewed order, server-built. */
 export interface ConfirmTokenPayload {
@@ -33,6 +34,10 @@ export interface ConfirmTokenPayload {
   total: string;
   currency: string;
   contact: OrderContact;
+  /** normalized UPPERCASE coupon that actually applied at preview, else null */
+  couponCode: string | null;
+  /** the §2 applyPromotions itemization carried across the turn boundary */
+  adjustments: Adjustment[];
   /** absolute expiry, unix seconds (in BOTH the MAC and the payloadHash) */
   exp: number;
 }
@@ -45,6 +50,14 @@ const resolvedLineSchema = z.object({
   qty: z.number().int().positive(),
   unitPrice: z.string(),
   currency: z.string(),
+});
+
+const adjustmentSchema = z.object({
+  promotionId: z.string(),
+  name: z.string(),
+  type: z.string(),
+  amount: z.string(),
+  lines: z.array(z.number().int()),
 });
 
 const payloadSchema = z.object({
@@ -62,6 +75,8 @@ const payloadSchema = z.object({
     address: z.string().optional(),
     comment: z.string().optional(),
   }),
+  couponCode: z.string().nullable(),
+  adjustments: z.array(adjustmentSchema),
   exp: z.number().int().positive(),
 });
 
@@ -89,18 +104,27 @@ function constEq(a: Buffer, b: Buffer): boolean {
  * Digest over ONLY the money-critical fields, canonicalized and order-independent
  * on variantId. Stored as order_confirm_tokens.payload_hash at preview and
  * re-checked against the confirm-time re-resolution. Identical inputs (same
- * variants, prices, qty, total, currency, expiry) → identical hash.
+ * variants, prices, qty, POST-adjustment total, currency, expiry, applied
+ * coupon) → identical hash; a moved sale window or promotion changes the
+ * post-adjustment total → hash mismatch → the §11.3 re-preview path.
  */
 export function computePayloadHash(
   lines: readonly ResolvedLine[],
   total: string,
   currency: string,
   exp: number,
+  couponCode: string | null,
 ): string {
   const canonicalLines = lines
     .map((l) => ({ v: l.variantId, q: l.qty, p: l.unitPrice }))
     .sort((a, b) => (a.v < b.v ? -1 : a.v > b.v ? 1 : a.q - b.q));
-  const canonical = JSON.stringify({ lines: canonicalLines, total, currency, exp });
+  const canonical = JSON.stringify({
+    lines: canonicalLines,
+    total,
+    currency,
+    exp,
+    coupon: couponCode ?? null,
+  });
   return createHmac("sha256", getSecret()).update(canonical).digest("hex");
 }
 

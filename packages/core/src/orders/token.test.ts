@@ -51,6 +51,7 @@ function line(overrides: Partial<ResolvedLine> = {}): ResolvedLine {
     qty: 2,
     unitPrice: "12.00",
     currency: "USD",
+    backorder: false,
     ...overrides,
   };
 }
@@ -65,6 +66,8 @@ function payload(overrides: Partial<ConfirmTokenPayload> = {}): ConfirmTokenPayl
     total: "24.00",
     currency: "USD",
     contact: { name: "Jane" },
+    couponCode: null,
+    adjustments: [],
     exp: Math.floor(Date.now() / 1000) + 600,
     ...overrides,
   };
@@ -116,18 +119,22 @@ describe("computePayloadHash (money-critical digest)", () => {
     const a = line({ variantId: "aaaaaaaa-0000-0000-0000-000000000000", unitPrice: "10.00", qty: 1 });
     const b = line({ variantId: "bbbbbbbb-0000-0000-0000-000000000000", unitPrice: "12.00", qty: 2 });
     const exp = 1_800_000_000;
-    const h1 = computePayloadHash([a, b], "34.00", "USD", exp);
-    const h2 = computePayloadHash([b, a], "34.00", "USD", exp);
+    const h1 = computePayloadHash([a, b], "34.00", "USD", exp, null);
+    const h2 = computePayloadHash([b, a], "34.00", "USD", exp, null);
     expect(h1).toBe(h2);
   });
 
-  it("changes when a price, total, currency, or expiry moves", () => {
+  it("changes when a price, total, currency, expiry, or coupon moves", () => {
     const base = [line({ unitPrice: "12.00", qty: 2 })];
     const exp = 1_800_000_000;
-    const h = computePayloadHash(base, "24.00", "USD", exp);
-    expect(computePayloadHash([line({ unitPrice: "13.00", qty: 2 })], "24.00", "USD", exp)).not.toBe(h);
-    expect(computePayloadHash(base, "25.00", "USD", exp)).not.toBe(h);
-    expect(computePayloadHash(base, "24.00", "EUR", exp)).not.toBe(h);
-    expect(computePayloadHash(base, "24.00", "USD", exp + 1)).not.toBe(h);
+    const h = computePayloadHash(base, "24.00", "USD", exp, null);
+    expect(computePayloadHash([line({ unitPrice: "13.00", qty: 2 })], "24.00", "USD", exp, null)).not.toBe(h);
+    expect(computePayloadHash(base, "25.00", "USD", exp, null)).not.toBe(h);
+    expect(computePayloadHash(base, "24.00", "EUR", exp, null)).not.toBe(h);
+    expect(computePayloadHash(base, "24.00", "USD", exp + 1, null)).not.toBe(h);
+    // The applied coupon is MAC-covered (§2 canonical JSON): swapping it changes the hash.
+    expect(computePayloadHash(base, "24.00", "USD", exp, "TEN")).not.toBe(
+      computePayloadHash(base, "24.00", "USD", exp, null),
+    );
   });
 });

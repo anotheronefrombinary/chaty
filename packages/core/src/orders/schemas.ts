@@ -42,6 +42,8 @@ export function cleanContact(raw: OrderContact | undefined): OrderContact {
 export const previewOrderInputSchema = z.object({
   items: z.array(orderItemInputSchema).min(1).max(50),
   contact: orderContactSchema.optional(),
+  /** §2 coupon: matched case-insensitively against code-bearing promotions. */
+  couponCode: z.string().trim().min(1).max(64).optional(),
 });
 export type PreviewOrderInput = z.infer<typeof previewOrderInputSchema>;
 
