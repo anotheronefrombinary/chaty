@@ -12,11 +12,22 @@ import { ShopifyAdapter } from "./adapter";
 import {
   buildEndpoint,
   normalizeShopDomain,
+  SHOPIFY_PRODUCTS_PAGE,
+  SHOPIFY_SECONDARY_PAGE,
+  SHOPIFY_VARIANTS_PAGE,
   ShopifyError,
   ShopifyGraphQLClient,
+  shopifyWorstCaseQueryCost,
 } from "./client";
 import { registerShopifyAdapter, shopifyAdapter } from "./index";
-import type { ShopifyProductNode, ShopifyVariantNode } from "./types";
+import type {
+  ShopifyCollectionNode,
+  ShopifyMediaImageNode,
+  ShopifyMetafieldNode,
+  ShopifyProductNode,
+  ShopifyVariantInventoryNode,
+  ShopifyVariantNode,
+} from "./types";
 
 const CREDS = { shop: "acme", accessToken: "shpat_test" };
 
@@ -32,17 +43,33 @@ interface VariantPage {
   endCursor: string | null;
   hasNextPage: boolean;
 }
+/** One paged secondary connection (media/collections/metafields/variants). */
+interface DetailPage<T> {
+  after: string | null;
+  nodes: T[];
+  endCursor: string | null;
+  hasNextPage: boolean;
+}
+interface DetailRoute {
+  media?: DetailPage<ShopifyMediaImageNode>[];
+  collections?: DetailPage<ShopifyCollectionNode>[];
+  metafields?: DetailPage<ShopifyMetafieldNode>[];
+  variants?: DetailPage<ShopifyVariantInventoryNode>[];
+}
 interface Routes {
   currency?: string;
   currencyStatus?: number;
   currencyGraphqlError?: boolean;
   productPages?: ProductPage[];
   variantContinuations?: Record<string, VariantPage[]>;
+  /** keyed by product gid → the four secondary connections' pages. */
+  productDetails?: Record<string, DetailRoute>;
 }
 interface Call {
   url: string;
   headers: Record<string, string>;
   op: string;
+  query: string;
   variables: Record<string, unknown>;
 }
 
@@ -58,13 +85,38 @@ function makeHttp(routes: Routes, calls: Call[] = []): CatalogFetchLike {
       ? "currency"
       : query.includes("CatalogProductVariants")
         ? "variants"
-        : "products";
-    calls.push({ url, headers: (init?.headers ?? {}) as Record<string, string>, op, variables });
+        : query.includes("CatalogProductDetails")
+          ? "details"
+          : "products";
+    calls.push({ url, headers: (init?.headers ?? {}) as Record<string, string>, op, query, variables });
     const reply = (body: unknown, status = 200) => ({
       ok: status >= 200 && status < 300,
       status,
       text: async () => JSON.stringify(body),
     });
+
+    if (op === "details") {
+      const id = String(variables["id"]);
+      const det = routes.productDetails?.[id];
+      const conn = <T>(pages: DetailPage<T>[] | undefined, afterVar: string) => {
+        const after = (variables[afterVar] ?? null) as string | null;
+        const page = (pages ?? []).find((p) => p.after === after);
+        return {
+          nodes: page?.nodes ?? [],
+          pageInfo: { hasNextPage: page?.hasNextPage ?? false, endCursor: page?.endCursor ?? null },
+        };
+      };
+      return reply({
+        data: {
+          product: {
+            media: conn(det?.media, "mediaAfter"),
+            collections: conn(det?.collections, "collectionsAfter"),
+            metafields: conn(det?.metafields, "metafieldsAfter"),
+            variants: conn(det?.variants, "variantsAfter"),
+          },
+        },
+      });
+    }
 
     if (op === "currency") {
       if (routes.currencyStatus && routes.currencyStatus >= 400) return reply(null, routes.currencyStatus);
@@ -250,6 +302,140 @@ describe("ShopifyAdapter.fetchProducts", () => {
       ctx(makeHttp({ currency: "USD", productPages: [{ after: null, nodes: [], endCursor: null, hasNextPage: false }] })),
     );
     expect(out).toEqual([]);
+  });
+});
+
+describe("§3 GraphQL cost budget", () => {
+  it("§3 budget: worst-case main-page cost recomputed from the node-cost constants stays ≤ 900", () => {
+    expect(
+      shopifyWorstCaseQueryCost(SHOPIFY_PRODUCTS_PAGE, SHOPIFY_VARIANTS_PAGE),
+    ).toBeLessThanOrEqual(900); // 372 with 10/10
+    // Secondary query worst case, recomputed from SHOPIFY_SECONDARY_PAGE:
+    //   media nodes cost 2 (MediaImage + image), collections 1, metafields 1,
+    //   inventoryItem variant chain 4 (variant + inventoryItem + measurement + weight).
+    const secondary =
+      1 + // product object
+      (2 + SHOPIFY_SECONDARY_PAGE * 2) + // media
+      (2 + SHOPIFY_SECONDARY_PAGE) + // collections
+      (2 + SHOPIFY_SECONDARY_PAGE) + // metafields
+      (2 + SHOPIFY_SECONDARY_PAGE * 4); // variants inventoryItem chain
+    expect(secondary).toBeLessThanOrEqual(900); // 169 with page 20
+  });
+});
+
+const DETAIL_PRODUCT: ShopifyProductNode = {
+  id: "gid://shopify/Product/50",
+  title: "Detailed",
+  status: "ACTIVE",
+  hasOnlyDefaultVariant: true,
+  variants: variantsConn([
+    {
+      id: "gid://shopify/ProductVariant/500",
+      price: "5.00",
+      availableForSale: true,
+      barcode: "BC1",
+      inventoryPolicy: "CONTINUE",
+      selectedOptions: [],
+    },
+  ]),
+};
+
+describe("§3 secondary per-product query", () => {
+  it("main page query drops nested metafields and adds barcode + inventoryPolicy", async () => {
+    const calls: Call[] = [];
+    const http = makeHttp(
+      { currency: "USD", productPages: [{ after: null, nodes: [DETAIL_PRODUCT], endCursor: null, hasNextPage: false }] },
+      calls,
+    );
+    await new ShopifyAdapter().fetchProducts(CREDS, ctx(http));
+    const productsCall = calls.find((c) => c.op === "products")!;
+    expect(productsCall.query).not.toContain("metafields(");
+    expect(productsCall.query).toContain("barcode");
+    expect(productsCall.query).toContain("inventoryPolicy");
+  });
+
+  it("threads media/metafields secondary cursors to exhaustion and merges all nodes", async () => {
+    const calls: Call[] = [];
+    const http = makeHttp(
+      {
+        currency: "USD",
+        productPages: [{ after: null, nodes: [DETAIL_PRODUCT], endCursor: null, hasNextPage: false }],
+        productDetails: {
+          "gid://shopify/Product/50": {
+            media: [
+              { after: null, nodes: [{ image: { url: "https://cdn/m1.jpg", altText: "one" } }], endCursor: "M0", hasNextPage: true },
+              { after: "M0", nodes: [{ image: { url: "https://cdn/m2.jpg" } }], endCursor: "M1", hasNextPage: false },
+            ],
+            metafields: [
+              { after: null, nodes: [{ namespace: "custom", key: "a", value: "1", type: "single_line_text_field" }], endCursor: "MF0", hasNextPage: true },
+              { after: "MF0", nodes: [{ namespace: "custom", key: "b", value: "2", type: "single_line_text_field" }], endCursor: null, hasNextPage: false },
+            ],
+          },
+        },
+      },
+      calls,
+    );
+    const out = await new ShopifyAdapter().fetchProducts(CREDS, ctx(http));
+    const p = out[0]!;
+    expect(p.images?.map((i) => i.url)).toEqual(["https://cdn/m1.jpg", "https://cdn/m2.jpg"]);
+    expect(p.images?.[0]).toMatchObject({ position: 0, alt: "one" });
+    expect(p.attributes).toEqual({ a: "1", b: "2" });
+    // barcode + inventoryPolicy come off the MAIN page variant node.
+    expect(p.variants[0]).toMatchObject({ barcode: "BC1", backorderPolicy: "allow" });
+
+    const details = calls.filter((c) => c.op === "details");
+    expect(details.length).toBe(2);
+    expect(details[1]!.variables["mediaAfter"]).toBe("M0");
+    expect(details[1]!.variables["metafieldsAfter"]).toBe("MF0");
+  });
+
+  it("caps metafields at 100 nodes with a per-product warning", async () => {
+    const logs: CatalogSyncLogRecord[] = [];
+    const pages = Array.from({ length: 6 }, (_, i) => ({
+      after: i === 0 ? null : `C${i - 1}`,
+      nodes: Array.from({ length: 20 }, (__, j) => ({
+        namespace: "custom",
+        key: `k${i}_${j}`,
+        value: "v",
+        type: "single_line_text_field",
+      })),
+      endCursor: `C${i}`,
+      hasNextPage: true,
+    }));
+    const http = makeHttp({
+      currency: "USD",
+      productPages: [{ after: null, nodes: [{ ...DETAIL_PRODUCT, id: "gid://shopify/Product/60" }], endCursor: null, hasNextPage: false }],
+      productDetails: { "gid://shopify/Product/60": { metafields: pages } },
+    });
+    const out = await new ShopifyAdapter().fetchProducts(CREDS, ctx(http, { logger: (r) => logs.push(r) }));
+    expect(Object.keys(out[0]!.attributes ?? {}).length).toBe(100);
+    expect(logs.some((l) => String(l["message"]).includes("capped"))).toBe(true);
+  });
+
+  it("maps flat collections → categories and variant weight from inventoryItem", async () => {
+    const http = makeHttp({
+      currency: "USD",
+      productPages: [{ after: null, nodes: [DETAIL_PRODUCT], endCursor: null, hasNextPage: false }],
+      productDetails: {
+        "gid://shopify/Product/50": {
+          collections: [
+            { after: null, nodes: [{ id: "gid://shopify/Collection/7", title: "Sale" }], endCursor: null, hasNextPage: false },
+          ],
+          variants: [
+            {
+              after: null,
+              nodes: [{ id: "gid://shopify/ProductVariant/500", inventoryItem: { tracked: true, measurement: { weight: { unit: "KILOGRAMS", value: 1.5 } } } }],
+              endCursor: null,
+              hasNextPage: false,
+            },
+          ],
+        },
+      },
+    });
+    const out = await new ShopifyAdapter().fetchProducts(CREDS, ctx(http));
+    const p = out[0]!;
+    expect(p.categories).toEqual([{ name: "Sale", externalId: "7" }]);
+    expect(p.variants[0]!.weightG).toBe(1500);
   });
 });
 

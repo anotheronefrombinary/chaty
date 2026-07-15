@@ -94,6 +94,43 @@ function stockQty(raw: number | null | undefined): number | null {
 }
 
 /**
+ * §3: Shopify `inventoryPolicy` → our optional backorder policy. CONTINUE is
+ * oversellable (allow), DENY stops at 0 (deny); absent stays undefined so the
+ * value is persisted NULL (inherit tenant setting — never defaulted, §3).
+ */
+export function mapInventoryPolicy(
+  raw: "DENY" | "CONTINUE" | null | undefined,
+): "deny" | "allow" | undefined {
+  if (raw === "CONTINUE") return "allow";
+  if (raw === "DENY") return "deny";
+  return undefined;
+}
+
+/**
+ * §3: Shopify measurement weight → integer grams. GRAMS→×1, KILOGRAMS→×1000,
+ * POUNDS→×453.59237, OUNCES→×28.349523125 (rounded). An unknown/absent unit or a
+ * non-numeric/negative value → null (no guessing — Shopify always reports a unit).
+ */
+export function shopifyWeightToGrams(
+  value: number | null | undefined,
+  unit: string | null | undefined,
+): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
+  switch ((unit ?? "").trim().toUpperCase()) {
+    case "GRAMS":
+      return Math.round(value);
+    case "KILOGRAMS":
+      return Math.round(value * 1000);
+    case "POUNDS":
+      return Math.round(value * 453.59237);
+    case "OUNCES":
+      return Math.round(value * 28.349523125);
+    default:
+      return null;
+  }
+}
+
+/**
  * Extract the numeric id from a Shopify gid ("gid://shopify/Product/123" → "123").
  * Falls back to the raw string when it is not a recognizable gid.
  */
@@ -228,6 +265,12 @@ export function mapVariant(
   const optionValues = simple ? {} : variantOptionValues(variant);
   const stockStatus = mapShopifyStockStatus(variant.availableForSale);
   const imageUrl = variantImageUrl(variant);
+  const barcode = variant.barcode?.trim();
+  const backorderPolicy = mapInventoryPolicy(variant.inventoryPolicy);
+  const weightG = shopifyWeightToGrams(
+    variant.inventoryItem?.measurement?.weight?.value,
+    variant.inventoryItem?.measurement?.weight?.unit,
+  );
   return {
     externalId: gidToId(variant.id),
     ...(variant.sku?.trim() ? { sku: variant.sku.trim() } : {}),
@@ -237,7 +280,47 @@ export function mapVariant(
     ...(stockStatus !== undefined ? { stockStatus } : {}),
     stockQty: stockQty(variant.inventoryQuantity),
     ...(imageUrl !== null ? { imageUrl } : {}),
+    ...(barcode ? { barcode } : {}),
+    ...(backorderPolicy !== undefined ? { backorderPolicy } : {}),
+    ...(weightG !== null ? { weightG } : {}),
   };
+}
+
+/** §3: Shopify collections → FLAT categories ({name, externalId}); no tree. */
+function mapCollections(product: ShopifyProductNode): NonNullable<NormalizedProduct["categories"]> {
+  const out: NonNullable<NormalizedProduct["categories"]> = [];
+  for (const c of product.collections ?? []) {
+    const name = c.title?.trim();
+    if (!name) continue;
+    const externalId = gidToId(c.id);
+    out.push({ name, ...(externalId ? { externalId } : {}) });
+  }
+  return out;
+}
+
+/** §3: product tags → tag name strings (dropping empties). */
+function mapTags(product: ShopifyProductNode): string[] {
+  const out: string[] = [];
+  for (const t of product.tags ?? []) {
+    const name = typeof t === "string" ? t.trim() : "";
+    if (name) out.push(name);
+  }
+  return out;
+}
+
+/**
+ * §3: media → ordered images[]. position = array order (first = featured). Media
+ * is an interface — only MediaImage nodes carry an `image`; the rest are skipped.
+ */
+function buildImages(product: ShopifyProductNode): NonNullable<NormalizedProduct["images"]> {
+  const out: NonNullable<NormalizedProduct["images"]> = [];
+  for (const m of product.media ?? []) {
+    const url = m.image?.url?.trim();
+    if (!url) continue;
+    const alt = m.image?.altText?.trim();
+    out.push({ url, position: out.length, ...(alt ? { alt } : {}) });
+  }
+  return out;
 }
 
 function commonFields(
@@ -250,6 +333,10 @@ function commonFields(
   const imageUrl = product.featuredImage?.url?.trim();
   const url = product.onlineStoreUrl?.trim();
   const attributes = mapMetafields(product.metafields?.edges?.map((e) => e.node));
+  const categories = mapCollections(product);
+  const tags = mapTags(product);
+  const images = buildImages(product);
+  const slug = product.handle?.trim();
   return {
     externalId: gidToId(product.id),
     name: (product.title ?? "").trim(),
@@ -260,6 +347,10 @@ function commonFields(
     ...(url ? { url } : {}),
     ...(Object.keys(attributes).length > 0 ? { attributes } : {}),
     ...(currency !== null ? { currency } : {}),
+    ...(categories.length > 0 ? { categories } : {}),
+    ...(tags.length > 0 ? { tags } : {}),
+    ...(images.length > 0 ? { images } : {}),
+    ...(slug ? { seo: { slug } } : {}),
   };
 }
 

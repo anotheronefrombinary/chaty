@@ -6,11 +6,13 @@ import { describe, expect, it, vi } from "vitest";
 import {
   cleanDescription,
   gidToId,
+  mapInventoryPolicy,
   mapMetafields,
   mapShopifyPrice,
   mapShopifyProduct,
   mapShopifyStockStatus,
   mapVariant,
+  shopifyWeightToGrams,
   toMoney,
 } from "./map";
 import type { ShopifyMetafieldNode, ShopifyProductNode, ShopifyVariantNode } from "./types";
@@ -214,5 +216,51 @@ describe("mapVariant", () => {
   it("drops option_values for a simple default variant", () => {
     const v = mapVariant(MUG_VARIANT, true, vi.fn())!;
     expect(v.optionValues).toEqual({});
+  });
+
+  it("maps barcode, inventoryPolicy → backorderPolicy, and inventoryItem weight", () => {
+    const v = mapVariant(
+      {
+        ...MUG_VARIANT,
+        barcode: " 0123456 ",
+        inventoryPolicy: "CONTINUE",
+        inventoryItem: { tracked: true, measurement: { weight: { unit: "POUNDS", value: 1 } } },
+      },
+      true,
+      vi.fn(),
+    )!;
+    expect(v.barcode).toBe("0123456");
+    expect(v.backorderPolicy).toBe("allow");
+    expect(v.weightG).toBe(454); // 1 lb rounded
+  });
+
+  it("omits backorderPolicy/weight when Shopify reports neither", () => {
+    const v = mapVariant(MUG_VARIANT, true, vi.fn())!;
+    expect(v.backorderPolicy).toBeUndefined();
+    expect(v.weightG).toBeUndefined();
+  });
+});
+
+describe("mapInventoryPolicy", () => {
+  it("maps CONTINUE→allow, DENY→deny, absent→undefined", () => {
+    expect(mapInventoryPolicy("CONTINUE")).toBe("allow");
+    expect(mapInventoryPolicy("DENY")).toBe("deny");
+    expect(mapInventoryPolicy(undefined)).toBeUndefined();
+    expect(mapInventoryPolicy(null)).toBeUndefined();
+  });
+});
+
+describe("shopifyWeightToGrams", () => {
+  it("converts each Shopify weight unit to integer grams", () => {
+    expect(shopifyWeightToGrams(250, "GRAMS")).toBe(250);
+    expect(shopifyWeightToGrams(1.5, "KILOGRAMS")).toBe(1500);
+    expect(shopifyWeightToGrams(1, "POUNDS")).toBe(454);
+    expect(shopifyWeightToGrams(2, "OUNCES")).toBe(57);
+  });
+  it("returns null for an unknown unit or a bad value (no guessing)", () => {
+    expect(shopifyWeightToGrams(1, "STONES")).toBeNull();
+    expect(shopifyWeightToGrams(1, undefined)).toBeNull();
+    expect(shopifyWeightToGrams(-1, "GRAMS")).toBeNull();
+    expect(shopifyWeightToGrams(null, "GRAMS")).toBeNull();
   });
 });

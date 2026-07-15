@@ -76,8 +76,31 @@ export class ShopifyAdapter implements CatalogAdapter {
       });
     }
 
-    // (3)+(4) products (variants completed inline) → NormalizedProduct[].
+    // (3) main pages (variants completed inline) — cost-free scalars only.
     const fetched = await client.listAllProducts();
+
+    // (3b) SECONDARY per-product fetch (media/collections/metafields/inventory),
+    // bounded concurrency, merged back onto each product by gid before mapping.
+    const details = await client.listAllProductDetails(
+      fetched.map((f) => f.product.id),
+      4,
+      warn,
+    );
+    for (const { product, variants } of fetched) {
+      const d = details.get(product.id);
+      if (!d) continue;
+      product.media = d.media;
+      product.collections = d.collections;
+      // Repopulate metafields as an edges connection so the mapper reads them uniformly.
+      product.metafields = { edges: d.metafields.map((node) => ({ node })) };
+      const inventoryById = new Map(d.variantInventory.map((v) => [v.id, v.inventoryItem]));
+      for (const variant of variants) {
+        const inv = inventoryById.get(variant.id);
+        if (inv !== undefined) variant.inventoryItem = inv;
+      }
+    }
+
+    // (4) map each product per §11.2 (map.ts).
     const out: NormalizedProduct[] = [];
     for (const { product, variants } of fetched) {
       const normalized = mapShopifyProduct(product, variants, currency, warn);
