@@ -26,6 +26,7 @@ import { CardMedia } from "./card-media";
 import { CardOrganization } from "./card-organization";
 import { CardPricing } from "./card-pricing";
 import { CardShipping } from "./card-shipping";
+import { CardVariants } from "./card-variants";
 import {
   buildCreatePayload,
   buildPatchPayload,
@@ -207,7 +208,7 @@ export function ProductEditor({ productId }: { productId: string | null }) {
           <CardPricing form={form} product={product} />
           <CardInventory form={form} product={product} />
           <CardShipping form={form} product={product} />
-          {/* Task 5 mounts <CardVariants /> here (variable products) */}
+          <CardVariants form={form} product={product} />
           {/* Task 6 mounts <CardRelated /> + <CardTranslations /> here */}
         </div>
         <div className="flex min-w-0 flex-col gap-5">
