@@ -159,7 +159,7 @@ export interface AdminProduct {
   /** Filter-only per SPEC §4 — never display; the shown range is `priceRange` below. */
   priceMin: string | null;
   priceMax: string | null;
-  /** Server-computed effective-now range (Plan A canonical §6, §2/§7) — rendered verbatim; the UI never derives a money range. null when the product has no priced active variants. */
+  /** Optional server-computed effective-now range (Plan A canonical §6, §2/§7). The shipped list/detail serializers do NOT emit this yet, so it is null in practice and `displayPriceRange` selects the min/max of active variants' server `effectivePrice`. When present it is rendered verbatim. */
   priceRange: { min: string; max: string } | null;
   currency: string;
   slug: string | null;
@@ -230,8 +230,10 @@ export function buildProductListQuery(
 // each product with `categoryLinks` ({categoryId,name,slug,isPrimary}[]) and
 // `tagIds` (string[]) and does NOT emit a product-level `priceRange`. We map
 // that wire shape onto the AdminProduct contract HERE (and only here) so every
-// component/test sees the canonical field names. `priceRange` is passed through
-// when present and null otherwise — the UI never derives a money range.
+// component/test sees the canonical field names. A product-level `priceRange` is
+// NOT emitted by the shipped serializers, so it maps to null; the displayed range
+// is resolved from the active variants' server-computed `effectivePrice`
+// (`displayPriceRange`) — a selection of server strings, never client arithmetic.
 // ---------------------------------------------------------------------------
 
 interface WireCategoryLink {
@@ -300,9 +302,13 @@ export function moneyCents(value: string): number | null {
 
 /**
  * Displayed price range for the list/detail row. Plan A canonical §6 (§2/§7):
- * the effective-now range is SERVER-computed (per-product `priceRange`, derived
- * from effective prices) and rendered verbatim — the UI never selects or derives
- * a money range client-side, and never falls back to the stored price_min/max.
+ * each active variant's `effectivePrice` is SERVER-computed at read time (the
+ * effective-now unit price) and shipped verbatim. The shown range is the min/max
+ * of those server strings across ACTIVE, priced variants — this is a SELECTION
+ * (compare two server-formatted strings, return the untouched winners), never
+ * arithmetic, and never a fallback to the stored price_min/max (filter-only).
+ * When the server ships a product-level `priceRange` (currently it does not),
+ * it takes precedence and is rendered verbatim.
  * `onSale` folds the server per-variant `onSale` flags over ACTIVE variants
  * (a boolean OR — not money math).
  */
@@ -312,11 +318,29 @@ export function displayPriceRange(product: AdminProduct): {
   onSale: boolean;
 } {
   const onSale = product.variants.some((v) => v.active && v.onSale);
-  return {
-    min: product.priceRange?.min ?? null,
-    max: product.priceRange?.max ?? null,
-    onSale,
-  };
+  if (product.priceRange) {
+    return { min: product.priceRange.min, max: product.priceRange.max, onSale };
+  }
+  // Select the extremes of the server-computed effective prices over active,
+  // priced variants — no arithmetic; the chosen strings are returned untouched.
+  let min: string | null = null;
+  let max: string | null = null;
+  let minCents = Number.POSITIVE_INFINITY;
+  let maxCents = Number.NEGATIVE_INFINITY;
+  for (const v of product.variants) {
+    if (!v.active || v.effectivePrice == null) continue;
+    const cents = moneyCents(v.effectivePrice);
+    if (cents == null) continue;
+    if (cents < minCents) {
+      minCents = cents;
+      min = v.effectivePrice;
+    }
+    if (cents > maxCents) {
+      maxCents = cents;
+      max = v.effectivePrice;
+    }
+  }
+  return { min, max, onSale };
 }
 
 /** Aggregate stock across active variants (plain integer math — not money). */

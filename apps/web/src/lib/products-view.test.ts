@@ -121,6 +121,30 @@ describe("displayPriceRange", () => {
     });
   });
 
+  it("selects the range from active variants' effectivePrice when the server ships no priceRange (production shape)", () => {
+    const p = product([
+      variant({ id: "v1", price: "20.00", effectivePrice: "15.00", onSale: true }),
+      variant({ id: "v2", price: "30.00", effectivePrice: "30.00" }),
+      variant({ id: "v3", price: "5.00", effectivePrice: "5.00", active: false }),
+    ]);
+    p.priceRange = null;
+    expect(displayPriceRange(p)).toEqual({
+      min: "15.00",
+      max: "30.00",
+      onSale: true,
+    });
+  });
+
+  it("returns the exact server string for a single-variant product (no reformatting)", () => {
+    const p = product([variant({ id: "v1", effectivePrice: "1234.50" })]);
+    p.priceRange = null;
+    expect(displayPriceRange(p)).toEqual({
+      min: "1234.50",
+      max: "1234.50",
+      onSale: false,
+    });
+  });
+
   it("renders nulls when the server returns no range (no priced active variants)", () => {
     const p = product([]);
     p.priceRange = null;
