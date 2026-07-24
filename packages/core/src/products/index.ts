@@ -1,3 +1,4 @@
+export * from "./categories";
 export * from "./errors";
 export * from "./normalize";
 export * from "./operators";
