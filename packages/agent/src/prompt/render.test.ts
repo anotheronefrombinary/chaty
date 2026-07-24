@@ -111,3 +111,31 @@ describe("renderSystemPrompt — cache breakpoints", () => {
     expect(cacheBreakpoints[1]).toBe(system.length);
   });
 });
+
+describe("renderSystemPrompt — order-flow nudge (tenant block, cache-stable)", () => {
+  const NUDGE =
+    "When the customer wants to buy: confirm the product and any options plus " +
+    "quantity, then call preview_order to get a server-priced summary, read that " +
+    "summary back, and only after an explicit yes call create_order. Never quote a " +
+    "total you did not get from preview_order.";
+
+  it("puts the preview_order → create_order nudge in the tenant section", () => {
+    const { sections } = renderSystemPrompt({ name: "S" }, {});
+    expect(sections.tenant).toContain("preview_order");
+    expect(sections.tenant).toContain("create_order");
+    expect(sections.tenant).toContain(NUDGE);
+  });
+
+  it("does NOT put the nudge in the constitution (global cache prefix untouched)", () => {
+    const { sections } = renderSystemPrompt({ name: "S" }, {});
+    expect(sections.constitution).toBe(PLATFORM_CONSTITUTION);
+    expect(sections.constitution).not.toContain(NUDGE);
+    expect(sections.constitution).not.toContain("preview_order");
+  });
+
+  it("stays byte-identical across renders with the same inputs", () => {
+    const a = renderSystemPrompt({ name: "S" }, {});
+    const b = renderSystemPrompt({ name: "S" }, {});
+    expect(b.sections.tenant).toBe(a.sections.tenant);
+  });
+});

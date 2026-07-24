@@ -144,6 +144,17 @@ function renderTenantBlock(
     );
   }
 
+  // Order-flow nudge (§4 ordering path). Lives in the TENANT block, not the
+  // constitution, so editing it never busts the global cache prefix. Pure text —
+  // no per-request content — so the tenant prefix stays byte-stable.
+  lines.push(
+    ``,
+    `When the customer wants to buy: confirm the product and any options plus ` +
+      `quantity, then call preview_order to get a server-priced summary, read that ` +
+      `summary back, and only after an explicit yes call create_order. Never quote a ` +
+      `total you did not get from preview_order.`,
+  );
+
   // Trailing newline so the block ends cleanly at its cache breakpoint.
   return lines.join("\n") + "\n";
 }
