@@ -134,6 +134,13 @@
       "when": 1784080797564,
       "tag": "0018_catalog_parity_backfill",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1784200000000,
+      "tag": "0019_search_latin_romanize",
+      "breakpoints": true
     }
   ]
 }

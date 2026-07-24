@@ -248,6 +248,15 @@ export const products = pgTable(
     search: tsvector("search").generatedAlwaysAs(
       sql`to_tsvector('simple', coalesce(name,'') || ' ' || coalesce(brand,'') || ' ' || coalesce(description,'') || ' ' || coalesce(category,''))`,
     ),
+    /**
+     * v1.4 §0 Georgian↔latin transliteration search: the SAME source text run
+     * through chaty_romanize, so a customer typing the latin of a
+     * Georgian-script name matches. Generated STORED; migration 0019 creates
+     * chaty_romanize BEFORE this column. Kept ALONGSIDE `search`, never replaces it.
+     */
+    searchLatin: tsvector("search_latin").generatedAlwaysAs(
+      sql`to_tsvector('simple', chaty_romanize(coalesce(name,'') || ' ' || coalesce(brand,'') || ' ' || coalesce(description,'') || ' ' || coalesce(category,'')))`,
+    ),
     /** sync mark-and-sweep stamp (§11.2) */
     lastSeenAt: timestamp("last_seen_at", { withTimezone: true }),
     updatedAt: timestamp("updated_at", { withTimezone: true })
@@ -257,7 +266,9 @@ export const products = pgTable(
   (t) => [
     index("products_tenant_idx").on(t.tenantId).where(sql`active`),
     index("products_search_idx").using("gin", t.search),
+    index("products_search_latin_idx").using("gin", t.searchLatin),
     index("products_name_trgm").using("gin", t.name.op("gin_trgm_ops")),
+    index("products_name_latin_trgm").using("gin", sql`chaty_romanize(name) gin_trgm_ops`),
     index("products_attrs_idx").using("gin", t.attributes.op("jsonb_path_ops")),
     uniqueIndex("products_external_idx")
       .on(t.tenantId, t.source, t.externalId)
@@ -713,6 +724,9 @@ export const chunks = pgTable(
     search: tsvector("search").generatedAlwaysAs(
       sql`to_tsvector('simple', content)`,
     ),
+    searchLatin: tsvector("search_latin").generatedAlwaysAs(
+      sql`to_tsvector('simple', chaty_romanize(content))`,
+    ),
   },
   (t) => [
     index("chunks_tenant_idx").on(t.tenantId),
@@ -720,6 +734,7 @@ export const chunks = pgTable(
     // with this hash?" must be an index hit.
     index("chunks_doc_hash_idx").on(t.documentId, t.contentHash),
     index("chunks_search_idx").using("gin", t.search),
+    index("chunks_search_latin_idx").using("gin", t.searchLatin),
     // pgvector 0.8+: hnsw.iterative_scan = 'relaxed_order' is set at the
     // database level in the hand-written RLS/FORCE migration so
     // tenant-filtered scans keep recall as tenant count grows.
