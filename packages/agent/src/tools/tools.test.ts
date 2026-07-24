@@ -6,6 +6,7 @@
  */
 import { closePools, conversations, messages, orders, getAppDb, tenants, withTenant } from "@chaty/db";
 import {
+  type CategoryOverview,
   createProduct,
   createPromotion,
   drizzleOperators,
@@ -585,5 +586,30 @@ describe("v1.3 search_products locale substitution (§5)", () => {
     const res2 = await call<SearchProductsResult>(plain, "search_products", { query: "localizeme" });
     const hit2 = res2.products.find((x) => x.id === p.id);
     expect(hit2?.localizedName).toBeUndefined();
+  });
+});
+
+// v1.3 browse: list_categories groups ACTIVE, priceable products by their
+// products.category denorm, with a count and a starting (min price_min) price.
+// Seeds a category unique to this test so the shared-tenant products (all
+// category-less) never leak into the assertion.
+describe("list_categories (browse)", () => {
+  it("groups active priced products by category with productCount + priceFrom", async () => {
+    await createProduct(tenantId, {
+      name: "Browse Lamp One",
+      category: "Zqcat Lighting",
+      variants: [{ price: "77.00", stockStatus: "in_stock" }],
+    });
+    await createProduct(tenantId, {
+      name: "Browse Lamp Two",
+      category: "Zqcat Lighting",
+      variants: [{ price: "88.00", stockStatus: "in_stock" }],
+    });
+
+    const res = await call<{ categories: CategoryOverview[] }>(tools(), "list_categories", {});
+    const cat = res.categories.find((c) => c.category === "Zqcat Lighting");
+    expect(cat).toBeDefined();
+    expect(cat!.productCount).toBe(2);
+    expect(cat!.priceFrom).toBe("77.00"); // min(price_min) over the two, as a numeric string
   });
 });

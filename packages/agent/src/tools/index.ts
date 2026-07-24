@@ -22,6 +22,7 @@ import {
   getLocalizedFields,
   getProduct,
   listActivePromotionSummaries,
+  listCategories,
   listProducts,
   listPromotionsForProduct,
   noopOrderNotifier,
@@ -563,6 +564,23 @@ export function makeTools(ctx: MakeToolsContext): ToolSet {
       inputSchema: z.object({}),
       execute: async () => ({
         promotions: await listActivePromotionSummaries(ctx.tenantId),
+      }),
+    }),
+
+    // ---- list_categories (browse) --------------------------------------
+    // Orient the customer before searching: what this store sells, grouped by
+    // the products.category denorm (ACTIVE, priceable products only) with a
+    // product count and a starting price. Tenant-scoped inside @chaty/core's
+    // listCategories (withTenant + belt-and-suspenders tenant_id predicate);
+    // returns plain JSON like every other tool.
+    list_categories: tool({
+      description:
+        "List what this store sells, grouped by category (with product counts and starting " +
+        "price). Use when the customer asks generally what you have / what you sell, or to " +
+        "orient before searching.",
+      inputSchema: z.object({}),
+      execute: async () => ({
+        categories: await listCategories(ctx.tenantId),
       }),
     }),
 
