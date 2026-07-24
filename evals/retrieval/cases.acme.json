@@ -35,6 +35,13 @@
         "About Acme — Acme Store was founded in Tbilisi in 2018 and has 3 physical shops.",
         "About Acme — Our support team answers weekdays from 10:00 to 19:00."
       ]
+    },
+    {
+      "title": "Georgian Catalog",
+      "url": "https://acme.example/ka",
+      "chunks": [
+        "დილდო — ჩვენი პოპულარული პროდუქტია. ფასი 99 ლარი, მარაგშია."
+      ]
     }
   ],
   "cases": [
@@ -97,6 +104,16 @@
       "id": "trap-loyalty",
       "query": "loyalty points program balance",
       "expect": { "found": false }
+    },
+    {
+      "id": "translit-dildo-latin",
+      "query": "dildo",
+      "expect": { "documentTitle": "Georgian Catalog" }
+    },
+    {
+      "id": "translit-dildo-georgian",
+      "query": "დილდო",
+      "expect": { "documentTitle": "Georgian Catalog" }
     }
   ]
 }
