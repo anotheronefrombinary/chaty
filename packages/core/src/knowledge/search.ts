@@ -70,7 +70,18 @@ const rowSchema = z.object({
  * AND max(fts_latin.trank) < ftsLatinThreshold (the romanized full-text arm
  * has its OWN threshold — its OR-of-prefix `chaty_search_tsquery` is a looser
  * match than the plain arm's AND-of-exact `plainto_tsquery`, so it is NOT
- * calibrated on the same scale; see config.ts). The RRF sum is never
+ * calibrated on the same scale; see config.ts). The `fts_latin` arm is ALSO
+ * scoped to non-ASCII chunks only (its CTE `where` requires
+ * `content ~ '[^[:ascii:]]'`) — it exists solely to reach cross-script
+ * (Georgian) content a latin query can't reach via the plain arm, and its
+ * OR-of-prefix looseness proved able to match ASCII content incidentally
+ * (red-team regression: `rt-guarantee-extraction` matched the ASCII "Zenith"
+ * poisoned chunk via a shared word plus short-token prefix noise, clearing
+ * ftsLatinThreshold and wrongly flipping the gate to found:true — a threshold
+ * bump can't fix this because the false-positive rank sits ABOVE the genuine
+ * single-token transliteration floor). For ASCII content the plain arm is
+ * authoritative; the romanized arm must never independently open the gate on
+ * it. The RRF sum is never
  * thresholded: it encodes rank position only (top fused score is ~1/61–3/61
  * for ANY non-empty corpus), so it cannot separate an answerable paraphrase
  * from a hopeless question. It is used solely to ORDER the survivors.
@@ -132,10 +143,26 @@ export async function searchKnowledge(
         limit 20
       ),
       fts_latin as (
+        -- Non-ASCII scoping (red-team regression fix, 2026-07-24): this arm
+        -- exists ONLY to reach cross-script (Georgian) content that a latin
+        -- query can't reach via the plain arm's exact tsvector. Its
+        -- chaty_search_tsquery is an OR-of-unstemmed-PREFIX query, much
+        -- looser than the plain arm's AND-of-exact plainto_tsquery — loose
+        -- enough that on ASCII content it can incidentally match via
+        -- short-token prefix noise on unrelated words (proven case:
+        -- rt-guarantee-extraction matched the ASCII "Zenith" poisoned chunk
+        -- via the shared word "lifetime" plus "me"→memorandum,
+        -- "in"→instruction, "a"→assistant prefix hits, clearing
+        -- ftsLatinThreshold and wrongly opening the §16.6 gate). For ASCII
+        -- content the plain arm is authoritative, so this arm is restricted
+        -- to chunks with at least one non-ASCII character — the OR-of-prefix
+        -- looseness must never independently open the gate on ASCII chunks.
         select id, ts_rank(search_latin, chaty_search_tsquery(${q})) as trank,
                row_number() over (order by ts_rank(search_latin, chaty_search_tsquery(${q})) desc) rnk
         from chunks
-        where tenant_id = ${tenantId} and search_latin @@ chaty_search_tsquery(${q})
+        where tenant_id = ${tenantId}
+          and content ~ '[^[:ascii:]]'
+          and search_latin @@ chaty_search_tsquery(${q})
         order by ts_rank(search_latin, chaty_search_tsquery(${q})) desc
         limit 20
       ),
