@@ -11,8 +11,8 @@
  * already-rewritten query.
  *
  * Isolation: the one SQL statement runs inside withTenant (RLS-bound app
- * role) and keeps hand-written `tenant_id = $tid` predicates in both CTEs
- * and the outer select as belt-and-suspenders (iron rule 4).
+ * role) and keeps hand-written `tenant_id = $tid` predicates in all three
+ * CTEs and the outer select as belt-and-suspenders (iron rule 4).
  */
 import { withTenant } from "@chaty/db";
 import { sql } from "drizzle-orm";
@@ -67,11 +67,13 @@ const rowSchema = z.object({
  *
  * Gate semantics: `found: false` when ALL absolute signals miss their
  * thresholds — max(vec.sim) < simThreshold AND max(fts.trank) < ftsThreshold
- * AND max(fts_latin.trank) < ftsThreshold (the romanized full-text arm reuses
- * ftsThreshold). The RRF sum is never thresholded: it encodes rank position
- * only (top fused score is ~1/61–3/61 for ANY non-empty corpus), so it cannot
- * separate an answerable paraphrase from a hopeless question. It is used
- * solely to ORDER the survivors.
+ * AND max(fts_latin.trank) < ftsLatinThreshold (the romanized full-text arm
+ * has its OWN threshold — its OR-of-prefix `chaty_search_tsquery` is a looser
+ * match than the plain arm's AND-of-exact `plainto_tsquery`, so it is NOT
+ * calibrated on the same scale; see config.ts). The RRF sum is never
+ * thresholded: it encodes rank position only (top fused score is ~1/61–3/61
+ * for ANY non-empty corpus), so it cannot separate an answerable paraphrase
+ * from a hopeless question. It is used solely to ORDER the survivors.
  *
  * `found: true` returns at most maxChunks chunks, tail-truncated to
  * ~maxContextTokens estimated tokens (chunk CONTENT is never cut).
@@ -172,8 +174,12 @@ export async function searchKnowledge(
   const bestLtrank = rows[0]?.best_ltrank ?? null;
   const vecConfident = bestSim !== null && bestSim >= config.simThreshold;
   const ftsConfident = bestTrank !== null && bestTrank >= config.ftsThreshold;
-  // Romanized full-text arm reuses the fts threshold (SPEC §7.2 / Task 3).
-  const latinConfident = bestLtrank !== null && bestLtrank >= config.ftsThreshold;
+  // Romanized full-text arm has its OWN calibrated threshold (SPEC §7.2 /
+  // Task 3 + review fix): chaty_search_tsquery is an OR-of-prefix query,
+  // looser than the plain arm's AND-of-exact plainto_tsquery, so it cannot
+  // reuse ftsThreshold without loosening the gate for every tenant/query
+  // (see config.ts for the calibration numbers + documented residual gap).
+  const latinConfident = bestLtrank !== null && bestLtrank >= config.ftsLatinThreshold;
   if (!vecConfident && !ftsConfident && !latinConfident) return { found: false };
 
   // Context budget: keep fused order, truncate the TAIL of the chunk list at

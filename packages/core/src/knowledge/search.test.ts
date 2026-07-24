@@ -204,7 +204,11 @@ describe("searchKnowledge — fts arm (token overlap, no vec help under fake emb
   it("fts arm alone cannot open the gate when its threshold is raised (absolute-signal AND gate)", async () => {
     const result = await searchKnowledge(tenantId, "days delivery", {
       ...PRE_CALIBRATION_DEFAULTS,
-      ftsThreshold: 99, // fts confident? no
+      ftsThreshold: 99, // plain fts confident? no
+      // chaty_romanize() is a no-op on plain ASCII, so the latin arm also
+      // sees ordinary English queries (looser OR-of-prefix) — raise its
+      // OWN dedicated threshold too, or it alone would rescue this query.
+      ftsLatinThreshold: 99,
       // simThreshold untouched — vec arm has nothing for non-identical text
     });
     expect(result).toEqual({ found: false });
@@ -282,8 +286,27 @@ describe("searchKnowledge — romanized fts arm (Georgian script ↔ latin trans
   it("returns { found: false } when the latin query hits nothing in any arm", async () => {
     const result = await searchKnowledge(tenantId, "dildo", {
       ...PRE_CALIBRATION_DEFAULTS,
-      ftsThreshold: 99, // raise both fts arms (they share ftsThreshold) out of reach
+      ftsThreshold: 99, // raise the plain fts threshold out of reach…
+      ftsLatinThreshold: 99, // …and the latin arm's OWN threshold too (dedicated, not shared)
     });
+    expect(result).toEqual({ found: false });
+  });
+
+  // Locks the §16.6 gate-threshold review fix (commit e8675bc follow-up): the
+  // romanized `fts_latin` arm uses chaty_search_tsquery, an OR-of-PREFIX
+  // query — looser than the plain arm's AND-of-exact plainto_tsquery. A
+  // multi-word latin query where only a MINORITY of terms actually match
+  // ranks well below a full single-term match (ts_rank divides by total
+  // query weight), so it is exactly the kind of weak/spurious partial-prefix
+  // match the dedicated ftsLatinThreshold must reject even though the old
+  // shared ftsThreshold (0.05) would also have rejected it — this guards
+  // against a FUTURE recalibration accidentally loosening ftsLatinThreshold
+  // back down into that range. Measured on chaty_test: this query against
+  // SHIPPING_CHUNK ranks ~0.03 (well under the 0.06 default), while plain
+  // fts never sees it (no Georgian/latin split content for plain `search`
+  // to match token-for-token here — only the latin arm even attempts it).
+  it("rejects a weak partial-match latin query below the dedicated threshold (calibration lock)", async () => {
+    const result = await searchKnowledge(tenantId, "day zzzznonexistentfragment");
     expect(result).toEqual({ found: false });
   });
 });
@@ -295,10 +318,12 @@ describe("getKnowledgeSearchConfig", () => {
       KNOWLEDGE_MAX_DISTANCE: "0.5",
       KNOWLEDGE_SIM_THRESHOLD: "0.42",
       KNOWLEDGE_FTS_THRESHOLD: "0.1",
+      KNOWLEDGE_FTS_LATIN_THRESHOLD: "0.12",
     });
     expect(overridden.maxDistance).toBe(0.5);
     expect(overridden.simThreshold).toBe(0.42);
     expect(overridden.ftsThreshold).toBe(0.1);
+    expect(overridden.ftsLatinThreshold).toBe(0.12);
     expect(overridden.maxChunks).toBe(PRE_CALIBRATION_DEFAULTS.maxChunks);
   });
 
