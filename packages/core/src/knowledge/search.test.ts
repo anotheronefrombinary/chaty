@@ -22,6 +22,8 @@ let tenantId: string;
 /** Second tenant with zero chunks — isolation probe. */
 let otherTenantId: string;
 let shippingDocId: string;
+/** Georgian-script chunk — chaty_romanize() maps it to latin "dildo vibratori". */
+let georgianDocId: string;
 
 const RETURNS_CHUNK =
   "Returns are accepted within 30 days of delivery with the original receipt.";
@@ -29,6 +31,13 @@ const SHIPPING_CHUNK =
   "Shipping to Tbilisi takes 2 business days; Batumi takes 3 business days.";
 const LOYALTY_CHUNK =
   "Our loyalty program grants 5 points for every purchase over 100 lari.";
+
+/**
+ * Georgian script for "dildo vibratori": each glyph is in the 1:1 translate
+ * set (დ→d ი→i ლ→l დ→d ო→o | ვ→v ი→i ბ→b რ→r ა→a ტ→t ო→o რ→r ი→i), so
+ * chaty_romanize() yields the exact latin tokens a customer types.
+ */
+const GEORGIAN_CHUNK = "დილდო ვიბრატორი";
 
 /** Number of ~600-token chunks seeded for the context-budget test. */
 const BIG_CHUNK_COUNT = 6;
@@ -123,6 +132,23 @@ beforeAll(async () => {
       (_, i) => `${BIG_TOKEN_MARKER} section${i} ${filler}`,
     ),
   );
+
+  // Georgian-script document: exercises the romanized `search_latin` arm — a
+  // latin query ("dildo") reaches Georgian content only via chaty_romanize().
+  georgianDocId = await withTenant(tenantId, async (tx) => {
+    const inserted = await tx
+      .insert(documents)
+      .values({
+        tenantId,
+        type: "text",
+        title: "Georgian Catalog",
+        sourceUrl: "https://acme.example/ka",
+        status: "synced",
+      })
+      .returning({ id: documents.id });
+    return inserted[0]!.id;
+  });
+  await seedChunks(tenantId, georgianDocId, [GEORGIAN_CHUNK]);
 });
 
 afterAll(async () => {
@@ -230,6 +256,35 @@ describe("searchKnowledge — result shaping (§7.2 caps)", () => {
     expect(result.found).toBe(true);
     if (!result.found) return;
     expect(result.chunks.length).toBeLessThanOrEqual(4);
+  });
+});
+
+describe("searchKnowledge — romanized fts arm (Georgian script ↔ latin transliteration)", () => {
+  it("finds a Georgian-script chunk from the romanized latin query (vec + plain fts inert)", async () => {
+    const result = await searchKnowledge(tenantId, "dildo");
+    expect(result.found).toBe(true);
+    if (!result.found) return;
+    const top = result.chunks[0]!;
+    expect(top.content).toBe(GEORGIAN_CHUNK);
+    expect(top.document_id).toBe(georgianDocId);
+    expect(top.title).toBe("Georgian Catalog");
+    expect(top.url).toBe("https://acme.example/ka");
+    // plain fts runs on the Georgian-script `search` tsvector — a latin query
+    // never matches it, so the plain-fts rank (f.trank) is null…
+    expect(top.trank).toBeNull();
+    // …and under fake embeddings the vec arm is inert for non-identical text
+    // (distance ≈ 1.0 > maxDistance floor). The romanized `search_latin` arm
+    // is therefore the ONLY thing that opened the gate.
+    expect(top.sim ?? 0).toBeLessThan(0.35);
+    expect(top.score).toBeGreaterThan(0);
+  });
+
+  it("returns { found: false } when the latin query hits nothing in any arm", async () => {
+    const result = await searchKnowledge(tenantId, "dildo", {
+      ...PRE_CALIBRATION_DEFAULTS,
+      ftsThreshold: 99, // raise both fts arms (they share ftsThreshold) out of reach
+    });
+    expect(result).toEqual({ found: false });
   });
 });
 

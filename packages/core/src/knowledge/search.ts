@@ -58,18 +58,20 @@ const rowSchema = z.object({
   score: z.coerce.number(),
   best_sim: z.number().nullable(),
   best_trank: z.number().nullable(),
+  best_ltrank: z.number().nullable(),
 });
 
 /**
  * Hybrid search over this tenant's `chunks` (SPEC §7.2 stage 2) followed by
  * the confidence gate (stage 3).
  *
- * Gate semantics: `found: false` when BOTH absolute signals miss their
- * thresholds — max(vec.sim) < simThreshold AND max(fts.trank) < ftsThreshold.
- * The RRF sum is never thresholded: it encodes rank position only (top fused
- * score is ~1/61–2/61 for ANY non-empty corpus), so it cannot separate an
- * answerable paraphrase from a hopeless question. It is used solely to ORDER
- * the survivors.
+ * Gate semantics: `found: false` when ALL absolute signals miss their
+ * thresholds — max(vec.sim) < simThreshold AND max(fts.trank) < ftsThreshold
+ * AND max(fts_latin.trank) < ftsThreshold (the romanized full-text arm reuses
+ * ftsThreshold). The RRF sum is never thresholded: it encodes rank position
+ * only (top fused score is ~1/61–3/61 for ANY non-empty corpus), so it cannot
+ * separate an answerable paraphrase from a hopeless question. It is used
+ * solely to ORDER the survivors.
  *
  * `found: true` returns at most maxChunks chunks, tail-truncated to
  * ~maxContextTokens estimated tokens (chunk CONTENT is never cut).
@@ -127,21 +129,32 @@ export async function searchKnowledge(
         order by ts_rank(search, plainto_tsquery('simple', ${q})) desc
         limit 20
       ),
+      fts_latin as (
+        select id, ts_rank(search_latin, chaty_search_tsquery(${q})) as trank,
+               row_number() over (order by ts_rank(search_latin, chaty_search_tsquery(${q})) desc) rnk
+        from chunks
+        where tenant_id = ${tenantId} and search_latin @@ chaty_search_tsquery(${q})
+        order by ts_rank(search_latin, chaty_search_tsquery(${q})) desc
+        limit 20
+      ),
       fused as (
-        select coalesce(vec.id, fts.id) as id,
-               vec.sim   as sim,
-               vec.rnk   as vrnk,
-               fts.trank as trank,
-               fts.rnk   as frnk
+        select coalesce(vec.id, fts.id, fts_latin.id) as id,
+               vec.sim       as sim,
+               vec.rnk       as vrnk,
+               fts.trank     as trank,
+               fts.rnk       as frnk,
+               fts_latin.rnk as lrnk
         from vec
         full outer join fts on fts.id = vec.id
+        full outer join fts_latin on fts_latin.id = coalesce(vec.id, fts.id)
       )
       select c.id, c.content, c.metadata,
              c.document_id, d.title, d.source_url as url,
              f.sim, f.trank,
-             coalesce(1.0/(60+f.vrnk),0) + coalesce(1.0/(60+f.frnk),0) as score,
+             coalesce(1.0/(60+f.vrnk),0) + coalesce(1.0/(60+f.frnk),0) + coalesce(1.0/(60+f.lrnk),0) as score,
              (select max(sim) from vec) as best_sim,
-             (select max(trank) from fts) as best_trank
+             (select max(trank) from fts) as best_trank,
+             (select max(trank) from fts_latin) as best_ltrank
       from fused f
       join chunks c on c.id = f.id and c.tenant_id = ${tenantId}
       left join documents d on d.id = c.document_id
@@ -156,9 +169,12 @@ export async function searchKnowledge(
   // Stage 3 — confidence gate on ABSOLUTE signals (never the RRF sum).
   const bestSim = rows[0]?.best_sim ?? null;
   const bestTrank = rows[0]?.best_trank ?? null;
+  const bestLtrank = rows[0]?.best_ltrank ?? null;
   const vecConfident = bestSim !== null && bestSim >= config.simThreshold;
   const ftsConfident = bestTrank !== null && bestTrank >= config.ftsThreshold;
-  if (!vecConfident && !ftsConfident) return { found: false };
+  // Romanized full-text arm reuses the fts threshold (SPEC §7.2 / Task 3).
+  const latinConfident = bestLtrank !== null && bestLtrank >= config.ftsThreshold;
+  if (!vecConfident && !ftsConfident && !latinConfident) return { found: false };
 
   // Context budget: keep fused order, truncate the TAIL of the chunk list at
   // ~maxContextTokens (js-tiktoken estimate). The first chunk always ships —
