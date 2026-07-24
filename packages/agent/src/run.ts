@@ -353,6 +353,26 @@ export function buildMessages(
   return messages;
 }
 
+/**
+ * Assemble the classify pre-call's message array: the last 4 turns of recent
+ * history followed by the current customer message as the final user turn — so a
+ * bare number ("9"), a "yes"/"ok", or an option choice is classified IN CONTEXT
+ * of the prior question instead of being misrouted as smalltalk. Exported for
+ * unit testing: the mock provider never calls the classify model, so this
+ * assembly is otherwise unobservable.
+ */
+export function buildClassifyMessages(
+  recentHistory: readonly AgentHistoryMessage[],
+  message: string,
+): ModelMessage[] {
+  const recent = recentHistory.slice(-4).map((m): ModelMessage =>
+    m.role === "assistant"
+      ? { role: "assistant", content: m.content }
+      : { role: "user", content: m.content },
+  );
+  return [...recent, { role: "user", content: message }];
+}
+
 /** Heuristic classify+rewrite — deterministic, no model call (mock provider / fallback). */
 function heuristicClassify(message: string): { smalltalk: boolean; searchQuery: string } {
   const msg = message.trim();
@@ -361,13 +381,16 @@ function heuristicClassify(message: string): { smalltalk: boolean; searchQuery: 
 }
 
 const CLASSIFY_SYSTEM =
-  "You are a routing pre-processor for a customer-support assistant. Classify the " +
-  "customer's latest message and rewrite it as a retrieval query. Respond with ONLY a " +
-  'compact JSON object and no prose: {"smalltalk": boolean, "searchQuery": string, "locale": string}. ' +
-  "smalltalk=true ONLY for greetings, thanks, and chit-chat that need no business facts; " +
-  "smalltalk=false for anything about products, prices, stock, policies, delivery, hours, " +
-  "or the company. searchQuery: a concise query capturing the intent, in the customer's " +
-  "language and the documents' language when they differ (echo the message for smalltalk). " +
+  "You are a routing pre-processor for a customer-support assistant. The messages are the " +
+  "recent conversation; classify the LAST customer message IN THE CONTEXT of the prior turns " +
+  "and rewrite it as a retrieval query. Respond with ONLY a compact JSON object and no prose: " +
+  '{"smalltalk": boolean, "searchQuery": string, "locale": string}. ' +
+  "smalltalk=true ONLY for pure greetings, thanks, and chit-chat that need no business facts. " +
+  "A bare number, a yes/ok/short confirmation, or an option choice that CONTINUES a prior " +
+  "question is NOT smalltalk. Anything about products, prices, stock, policies, delivery, " +
+  "hours, or ordering means smalltalk=false. " +
+  "searchQuery: a concise query capturing the intent (resolved against the prior turns), in the " +
+  "customer's language and the documents' language when they differ (echo the message for smalltalk). " +
   "locale: the BCP-47 lowercase primary tag of the language the REPLY should be in " +
   '(mirror the customer), e.g. "en", "ka", "ru".';
 
@@ -383,6 +406,7 @@ export async function classifyAndRewrite(
   handle: ModelHandle,
   providerName: string,
   message: string,
+  recentHistory: readonly AgentHistoryMessage[],
   providerOptions: SharedV2ProviderOptions | undefined,
   timeoutMs: number,
 ): Promise<{ smalltalk: boolean; searchQuery: string; locale?: string }> {
@@ -396,7 +420,7 @@ export async function classifyAndRewrite(
       generateText({
         model: handle.model,
         system: CLASSIFY_SYSTEM,
-        messages: [{ role: "user", content: message }],
+        messages: buildClassifyMessages(recentHistory, message),
         temperature: 0,
         abortSignal,
         ...(providerOptions ? { providerOptions } : {}),
@@ -703,7 +727,14 @@ export async function runAgent(input: RunAgentInput): Promise<AgentRun> {
     smalltalk: classifiedSmalltalk,
     searchQuery,
     locale: detectedLocale,
-  } = await classifyAndRewrite(handle, mp.name, input.message, input.providerOptions, timeoutMs);
+  } = await classifyAndRewrite(
+    handle,
+    mp.name,
+    input.message,
+    input.history,
+    input.providerOptions,
+    timeoutMs,
+  );
 
   // (b) layered system prompt.
   const toolDesc = await resolveToolDesc(input);

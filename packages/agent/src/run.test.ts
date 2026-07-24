@@ -9,6 +9,7 @@ import { MockLanguageModelV4 } from "ai/test";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import {
+  buildClassifyMessages,
   buildMessages,
   classifyAndRewrite,
   modelRequestTimeoutMs,
@@ -230,7 +231,7 @@ describe("classifyAndRewrite locale parsing (litellm branch)", () => {
 
   it("parses a valid BCP-47 locale from the classify JSON", async () => {
     const handle = handleReturning('{"smalltalk":false,"searchQuery":"q","locale":"en"}');
-    const out = await classifyAndRewrite(handle, "litellm", "how much?", undefined, 5_000);
+    const out = await classifyAndRewrite(handle, "litellm", "how much?", [], undefined, 5_000);
     expect(out.locale).toBe("en");
     expect(out.smalltalk).toBe(false);
     expect(out.searchQuery).toBe("q");
@@ -238,13 +239,13 @@ describe("classifyAndRewrite locale parsing (litellm branch)", () => {
 
   it("drops an invalid locale value → undefined", async () => {
     const handle = handleReturning('{"smalltalk":false,"searchQuery":"q","locale":"English!"}');
-    const out = await classifyAndRewrite(handle, "litellm", "how much?", undefined, 5_000);
+    const out = await classifyAndRewrite(handle, "litellm", "how much?", [], undefined, 5_000);
     expect(out.locale).toBeUndefined();
   });
 
   it("garbage JSON degrades to the heuristic → no locale", async () => {
     const handle = handleReturning("not even json");
-    const out = await classifyAndRewrite(handle, "litellm", "how much?", undefined, 5_000);
+    const out = await classifyAndRewrite(handle, "litellm", "how much?", [], undefined, 5_000);
     expect(out.locale).toBeUndefined();
     expect(out.searchQuery).toBe("how much?"); // heuristic echo
   });
@@ -278,6 +279,39 @@ describe("buildMessages (§14.3 multimodal assembly)", () => {
     const content = (msgs[0] as { content: Array<Record<string, unknown>> }).content;
     expect(content).toHaveLength(1);
     expect(content[0]!.type).toBe("file");
+  });
+});
+
+describe("buildClassifyMessages (history-aware classify pre-call)", () => {
+  it("appends the current message as the LAST user turn after recent history", () => {
+    const history = [
+      { role: "user", content: "do you have the blue one?" },
+      { role: "assistant", content: "Yes. How many would you like?" },
+    ] as const;
+    const msgs = buildClassifyMessages(history, "9");
+    expect(msgs).toHaveLength(3);
+    // the prior turn survives (so "9" is classified in context, not as smalltalk)
+    expect(msgs[0]).toEqual({ role: "user", content: "do you have the blue one?" });
+    expect(msgs[1]).toEqual({ role: "assistant", content: "Yes. How many would you like?" });
+    // the bare number is the final user message
+    expect(msgs[msgs.length - 1]).toEqual({ role: "user", content: "9" });
+  });
+
+  it("keeps only the last 4 history turns before the current message", () => {
+    const history = Array.from({ length: 6 }, (_, i) => ({
+      role: (i % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
+      content: `m${i}`,
+    }));
+    const msgs = buildClassifyMessages(history, "9");
+    expect(msgs).toHaveLength(5); // 4 history + current
+    expect(msgs[0]).toEqual({ role: "user", content: "m2" });
+    expect(msgs[3]).toEqual({ role: "assistant", content: "m5" });
+    expect(msgs[4]).toEqual({ role: "user", content: "9" });
+  });
+
+  it("returns just the current message when history is empty", () => {
+    const msgs = buildClassifyMessages([], "how much is delivery?");
+    expect(msgs).toEqual([{ role: "user", content: "how much is delivery?" }]);
   });
 });
 
