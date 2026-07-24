@@ -1406,10 +1406,16 @@ export async function getProduct(
  *    scans a's trigrams over extents of b). The 0.3 threshold is explicit in
  *    the WHERE (function form) — no reliance on the pg_trgm
  *    similarity_threshold/word_similarity_threshold GUCs, which only drive
- *    the % / <% operators we deliberately don't use.
+ *    the % / <% operators we deliberately don't use. Also OR'd, since v1.4:
+ *    a romanized `search_latin @@ chaty_search_tsquery(query)` arm and a
+ *    romanized `word_similarity(chaty_romanize(name), chaty_romanize(query))
+ *    > 0.3` arm, so a customer typing a Latin transliteration of a
+ *    Georgian-script product name matches too.
  *  - ORDER: blended coalesce(ts_rank,0) + word_similarity DESC, not
  *    lexicographic — a strong fuzzy-only hit (misspelled exact name,
- *    ts_rank 0) must outrank five weak one-token prefix matches.
+ *    ts_rank 0) must outrank five weak one-token prefix matches. Since v1.4
+ *    the romanized search_latin ts_rank rides in the same blend (see the
+ *    ORDER-construction comment below for the full formula).
  *  - inStockOnly=true mirrors §4's EXISTS variant guard with the stock
  *    filter. When the flag is absent the guard is NOT applied: this is the
  *    ADMIN list, and un-priceable products (zero active variants) must stay
@@ -1455,7 +1461,9 @@ export async function listProducts(
                           tsq !== null
                             ? sql`ct.text_tsv @@ to_tsquery('simple', ${tsq})`
                             : sql`false`
-                        }))`,
+                        })
+          or ${products.searchLatin} @@ chaty_search_tsquery(${query.search})
+          or word_similarity(chaty_romanize(${products.name}), chaty_romanize(${query.search})) > 0.3)`,
       );
     }
     // stock: in_stock (the inStockOnly alias maps here) vs out_of_stock.
@@ -1530,17 +1538,21 @@ export async function listProducts(
     const dirSql = dir === "asc" ? sql`asc` : sql`desc`;
     let order: SqlExpr;
     if (query.search !== undefined) {
-      // §5 rank blend: the GREATER of the source-name ts_rank and the best
-      // translated-name ts_rank, plus the SOURCE-only trigram score (the
-      // word_similarity fallback stays source-only in v1.3).
+      // §5 rank blend: the GREATEST of the source-name ts_rank, the best
+      // translated-name ts_rank, and (since v1.4) the romanized
+      // search_latin ts_rank, plus BOTH trigram scores — the SOURCE-only
+      // word_similarity(name, query) and the romanized
+      // word_similarity(chaty_romanize(name), chaty_romanize(query)).
       order = sql`greatest(
                  coalesce(ts_rank(${products.search}, to_tsquery('simple', ${tsq})), 0),
                  coalesce((select max(ts_rank(ct.text_tsv, to_tsquery('simple', ${tsq})))
                              from catalog_translations ct
                             where ct.tenant_id = ${tenantId}
                               and ct.entity_type = 'product' and ct.entity_id = ${products.id}
-                              and ct.field = 'name'), 0)
-               ) + word_similarity(${products.name}, ${query.search}) desc,
+                              and ct.field = 'name'), 0),
+                 coalesce(ts_rank(${products.searchLatin}, chaty_search_tsquery(${query.search})), 0)
+               ) + word_similarity(${products.name}, ${query.search})
+                 + word_similarity(chaty_romanize(${products.name}), chaty_romanize(${query.search})) desc,
               ${products.updatedAt} desc, ${products.id} asc`;
     } else if (query.sort === "name") {
       order = sql`lower(${products.name}) ${dirSql}, ${products.id} asc`;
