@@ -4,7 +4,7 @@
  * Exercises the customer-facing search_products EXISTS guard, the
  * get_product_details full-coverage rule, the fact tools, and the handoff write.
  */
-import { closePools, conversations, messages, orders, getAppDb, tenants, withTenant } from "@chaty/db";
+import { chunks, closePools, conversations, documents, messages, orders, getAppDb, tenants, withTenant } from "@chaty/db";
 import {
   type CategoryOverview,
   createProduct,
@@ -13,7 +13,8 @@ import {
   updateProduct,
   upsertBusinessFact,
 } from "@chaty/core";
-import { randomUUID } from "node:crypto";
+import { estimateTokens, fakeVector } from "@chaty/core/embeddings";
+import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { ToolExecutionOptions, ToolSet } from "ai";
 import {
@@ -611,5 +612,66 @@ describe("list_categories (browse)", () => {
     expect(cat).toBeDefined();
     expect(cat!.productCount).toBe(2);
     expect(cat!.priceFrom).toBe("77.00"); // min(price_min) over the two, as a numeric string
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Task 6: search_knowledge prefers the MODEL's own query arg; ctx.searchQuery
+// (the handler's §7.2 stage-1 rewrite) is ONLY the fallback. Both chunks are
+// seeded with a fakeVector of their own content, so an exact-content query
+// gives cosine sim 1.0 and opens the gate independent of any fts threshold —
+// the top hit's content proves which query actually drove retrieval.
+// ---------------------------------------------------------------------------
+describe("search_knowledge — model query wins over ctx.searchQuery (Task 6)", () => {
+  const MODELQ_CHUNK =
+    "Warranty claims are handled by the modelq desk within five business days.";
+  const PRECALL_CHUNK =
+    "Gift wrapping is available at checkout for the precall holiday season.";
+
+  type KnowledgeToolResult =
+    | { found: false }
+    | {
+        found: true;
+        chunks: Array<{ content: string; title: string | null; url: string | null; score: number }>;
+      };
+
+  beforeAll(async () => {
+    const docId = await withTenant(tenantId, async (tx) => {
+      const [d] = await tx
+        .insert(documents)
+        .values({ tenantId, type: "text", title: "KB", status: "synced" })
+        .returning({ id: documents.id });
+      return d!.id;
+    });
+    await withTenant(tenantId, async (tx) => {
+      await tx.insert(chunks).values(
+        [MODELQ_CHUNK, PRECALL_CHUNK].map((content) => ({
+          documentId: docId,
+          tenantId,
+          content,
+          contentHash: createHash("sha256").update(content, "utf8").digest("hex"),
+          embedding: fakeVector(content),
+          tokenCount: estimateTokens(content),
+          metadata: {},
+        })),
+      );
+    });
+  }, 60_000);
+
+  it("uses the MODEL's query when it is non-empty (ctx.searchQuery is only a fallback)", async () => {
+    const t = makeTools({ tenantId, conversationId, mode: "widget", searchQuery: PRECALL_CHUNK });
+    const r = await call<KnowledgeToolResult>(t, "search_knowledge", { query: MODELQ_CHUNK });
+    expect(r.found).toBe(true);
+    if (!r.found) return;
+    // Model query won: top hit is the MODELQ chunk, NOT the PRECALL fallback.
+    expect(r.chunks[0]!.content).toBe(MODELQ_CHUNK);
+  });
+
+  it("falls back to ctx.searchQuery when the model passes an empty query", async () => {
+    const t = makeTools({ tenantId, conversationId, mode: "widget", searchQuery: PRECALL_CHUNK });
+    const r = await call<KnowledgeToolResult>(t, "search_knowledge", { query: "" });
+    expect(r.found).toBe(true);
+    if (!r.found) return;
+    expect(r.chunks[0]!.content).toBe(PRECALL_CHUNK);
   });
 });

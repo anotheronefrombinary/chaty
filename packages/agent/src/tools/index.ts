@@ -157,7 +157,8 @@ export interface MakeToolsContext {
   conversationId: string;
   /**
    * The handler's §7.2 stage-1 rewrite (classifyAndRewrite). search_knowledge
-   * prefers it over the model's own query arg so retrieval is never re-derived.
+   * uses it ONLY as a fallback — the model's own query arg wins when non-empty
+   * (Task 6), so the model drives its own retrieval and the rewrite backstops it.
    */
   searchQuery?: string;
   /** 'widget' | 'playground' — reserved for future is_playground tagging; not read here. */
@@ -515,13 +516,15 @@ export function makeTools(ctx: MakeToolsContext): ToolSet {
     }),
 
     // ---- search_knowledge ----------------------------------------------
-    // Fronts the full §7.2 pipeline. Prefers the handler's rewritten query; the
+    // Fronts the full §7.2 pipeline. Prefers the MODEL's own query arg so the
+    // model can drive its retrieval; ctx.searchQuery (the handler's stage-1
+    // rewrite) is only the fallback when the model passes an empty query. The
     // { found: false } contract is load-bearing (§16.6 + the prompt rules).
     search_knowledge: tool({
       description: "Search company documents: policies, services, delivery, FAQs, about.",
       inputSchema: z.object({ query: z.string() }),
       execute: async ({ query }) => {
-        const q = (ctx.searchQuery ?? query ?? "").trim();
+        const q = ((query ?? "").trim() || (ctx.searchQuery ?? "").trim());
         if (q === "") return { found: false as const };
         const result = await searchKnowledge(ctx.tenantId, q);
         if (!result.found) return { found: false as const };
