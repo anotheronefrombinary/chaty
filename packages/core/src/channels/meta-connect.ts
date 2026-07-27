@@ -11,20 +11,41 @@
  *   1. exchangeCode(code)               -> short-lived user token
  *   2. getLongLivedToken(shortToken)    -> long-lived user token (~60d)
  *   3. listManagedPages(longLivedToken) -> every Page granted in this signup
- *   4. per Page, in its OWN try/catch (C7 — one Page's Graph failure must
- *      never discard another Page's already-successful connection):
+ *   4. per Page, TWO SEPARATE try/catch blocks (C7 — one Page's Graph failure
+ *      must never discard another Page's already-successful connection; AND,
+ *      within a single Page, the optional IG probe must never re-touch,
+ *      duplicate, or downgrade the messenger row already emitted — a prior
+ *      version shared one try/catch across both calls, so a `subscribePageApp`
+ *      SUCCESS followed by a `getPageInstagram` failure pushed a SECOND row
+ *      keyed `(messenger, pageId)` with status "failed", and
+ *      upsertChannelConnection's upsert-by-`(tenant, platform, external_ref)`
+ *      let that later row silently overwrite the genuinely active one — fixed
+ *      by isolating the probe below):
  *        a. subscribePageApp(pageId, pageToken) — MANDATORY (design §3: no
  *           subscribed_apps call means Messenger/IG webhooks never arrive).
- *           Called even when the page has no linked IG account.
- *        b. emit a `messenger` row: externalRef = pageId, credentials =
- *           {pageId, pageAccessToken} (C3), status "active"
- *        c. getPageInstagram(pageId, pageToken) — if a Professional account is
- *           linked, emit an `instagram` row: externalRef = igId, credentials =
- *           {pageId, pageAccessToken, igId} (C3 — SAME pageToken drives both
- *           surfaces, design §3).
- *      On ANY failure in that Page's block, push ONE `messenger` row with
- *      status "failed" and metadata.error set (secret-free — Error#message
- *      only), and continue to the NEXT Page.
+ *           Called even when the page has no linked IG account. On failure,
+ *           push ONE `messenger` row with status "failed" and metadata.error
+ *           set, then move to the NEXT Page (the IG probe below never runs).
+ *        b. on success, emit a `messenger` row: externalRef = pageId,
+ *           credentials = {pageId, pageAccessToken} (C3), status "active".
+ *        c. in its OWN nested try/catch, getPageInstagram(pageId, pageToken)
+ *           — if a Professional account is linked, emit an `instagram` row:
+ *           externalRef = igId, credentials = {pageId, pageAccessToken, igId}
+ *           (C3 — SAME pageToken drives both surfaces, design §3). If the
+ *           probe throws, treat it like "no IG linked" — skip the instagram
+ *           row and record a secret-free note on the ALREADY-EMITTED
+ *           messenger row's own metadata (never a new/duplicate row, never a
+ *           status downgrade).
+ *      metadata.error/metadata.instagramProbeError only ever carry a
+ *      `MetaGraphError#message` (the one module that contractually promises a
+ *      secret-free message — see ./meta-graph) or the fixed reason code
+ *      "connect_failed"; a generic `Error#message` (e.g. from a raw
+ *      network/fetch failure) is NEVER trusted verbatim, because
+ *      exchangeCode/getLongLivedToken put client_secret/code/
+ *      fb_exchange_token in the request URL by Graph's own design, and
+ *      `metadata` — unlike `credentials` — is persisted to the DB
+ *      UNENCRYPTED (connections.ts only runs `credentials` through
+ *      encryptCredential).
  *
  * C6 — every row's expiresAt is ALWAYS `null`. The long-lived exchange's
  * `expiresInSec` describes the USER token, not the derived Page access token
@@ -41,7 +62,7 @@
  * unit-testable against MockMetaGraphClient.
  */
 import type { ConnectedEndpoint } from "./connections";
-import type { MetaGraphClient } from "./meta-graph";
+import { MetaGraphError, type MetaGraphClient } from "./meta-graph";
 
 export interface CompleteMetaConnectInput {
   /** The short-lived code the Meta JS SDK (Login for Business) returned. */
@@ -64,20 +85,53 @@ export async function completeMetaConnect(
   const rows: ConnectedEndpoint[] = [];
 
   for (const page of pages) {
+    // Hoisted once per Page (Minor fix) so the messenger and instagram rows
+    // for the SAME Page carry an identical timestamp instead of two
+    // millisecond-apart `new Date().toISOString()` calls.
+    const subscribedAt = new Date().toISOString();
+    let messengerRow: ConnectedEndpoint;
+
     try {
       // Mandatory per design §3 — without this call NO Messenger/IG webhook for
       // this Page ever arrives, regardless of whether IG is linked.
       await client.subscribePageApp(page.pageId, page.pageAccessToken);
 
+      messengerRow = {
+        platform: "messenger",
+        externalRef: page.pageId,
+        credentials: { pageId: page.pageId, pageAccessToken: page.pageAccessToken },
+        expiresAt: null,
+        metadata: { name: page.name, subscribedAt },
+        status: "active",
+      };
+      rows.push(messengerRow);
+    } catch (err) {
+      // C7: one Page's Graph failure must never discard another Page's
+      // already-successful connection — record this Page as failed and keep
+      // going. Trust boundary (Important fix): only a MetaGraphError's
+      // message is contractually secret-free (./meta-graph) — any other
+      // Error (e.g. a raw network/fetch failure, which can echo the request
+      // URL, and exchangeCode/getLongLivedToken put client_secret/code in
+      // that URL by Graph's own design) collapses to a fixed, safe reason —
+      // metadata is persisted UNENCRYPTED (see module doc).
       rows.push({
         platform: "messenger",
         externalRef: page.pageId,
         credentials: { pageId: page.pageId, pageAccessToken: page.pageAccessToken },
         expiresAt: null,
-        metadata: { name: page.name, subscribedAt: new Date().toISOString() },
-        status: "active",
+        metadata: { name: page.name, error: err instanceof MetaGraphError ? err.message : "connect_failed" },
+        status: "failed",
       });
+      continue;
+    }
 
+    // Critical fix: the IG probe gets its OWN nested try/catch, entirely
+    // separate from the subscribePageApp+messenger-row block above. A probe
+    // failure here must NEVER re-touch, duplicate, or downgrade the
+    // messenger row already pushed for this Page — it is treated exactly
+    // like "no IG linked" (skip the instagram row), with only a secret-free
+    // note added to the EXISTING messenger row's metadata.
+    try {
       const ig = await client.getPageInstagram(page.pageId, page.pageAccessToken);
       if (ig) {
         rows.push({
@@ -86,22 +140,13 @@ export async function completeMetaConnect(
           // SAME page token drives both surfaces (design §3).
           credentials: { pageId: page.pageId, pageAccessToken: page.pageAccessToken, igId: ig.igId },
           expiresAt: null,
-          metadata: { name: page.name, pageId: page.pageId, subscribedAt: new Date().toISOString() },
+          metadata: { name: page.name, pageId: page.pageId, subscribedAt },
           status: "active",
         });
       }
     } catch (err) {
-      // C7: one Page's Graph failure must never discard another Page's
-      // already-successful connection — record this Page as failed
-      // (secret-free: Error#message only, never a token) and keep going.
-      rows.push({
-        platform: "messenger",
-        externalRef: page.pageId,
-        credentials: { pageId: page.pageId, pageAccessToken: page.pageAccessToken },
-        expiresAt: null,
-        metadata: { name: page.name, error: err instanceof Error ? err.message : "graph_error" },
-        status: "failed",
-      });
+      messengerRow.metadata["instagramProbeError"] =
+        err instanceof MetaGraphError ? err.message : "connect_failed";
     }
   }
 
