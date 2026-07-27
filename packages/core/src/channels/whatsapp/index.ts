@@ -21,6 +21,7 @@ import { WhatsAppChannelAdapter, type WhatsAppChannelAdapterOptions } from "./ad
 import { DEFAULT_GRAPH_API_VERSION } from "./client";
 
 export * from "./client";
+export * from "./signup";
 export * from "./verify";
 export * from "./parse";
 export * from "./adapter";
