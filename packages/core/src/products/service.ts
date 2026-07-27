@@ -39,6 +39,7 @@ import {
 } from "./normalize";
 import { drizzleOperators, type Operators, type SqlExpr } from "./operators";
 import { effectiveUnitPrice, priceBounds, type EffectiveTier } from "../pricing";
+import { moneyToCents, centsToMoney } from "../orders/money";
 import { resolveCategoryFilter } from "../taxonomy/categories";
 import {
   createProductInputSchema,
@@ -101,12 +102,27 @@ export interface VariantWithExtras extends ProductVariantRecord {
  * excludes them, same as today — except the existing imageUrl denorm).
  * `categoryLinks`/`tagIds` are populated on both.
  */
+/**
+ * Effective-now display range (§2/§7): the min/max of the active variants'
+ * server-computed `effectivePrice` (a SELECTION of already-computed money
+ * strings — never client arithmetic). `null` when no active variant has a
+ * parseable effective price. This is the authoritative source for the admin
+ * list/detail price column; the Plan-B `displayPriceRange` fallback (which
+ * derives the same value from the per-variant `effectivePrice` fields) is now
+ * belt-and-suspenders rather than load-bearing.
+ */
+export interface PriceRange {
+  min: string;
+  max: string;
+}
+
 export interface ProductWithVariants extends ProductRecord {
   variants: VariantWithExtras[];
   categoryLinks: CategoryLink[];
   tagIds: string[];
   images: ProductImageView[];
   relations: ProductRelationView[];
+  priceRange: PriceRange | null;
 }
 
 export interface ProductListResult {
@@ -712,6 +728,37 @@ function enrichVariant(
   return { ...v, tiers, effectivePrice: eff.money, onSale: eff.onSale };
 }
 
+/**
+ * Product-level effective-now price range = min/max of the ACTIVE variants'
+ * `effectivePrice` (already computed by enrichVariant via the §2 engine).
+ * Comparison is on integer cents (moneyToCents) — the returned bounds are
+ * verbatim variant `effectivePrice` strings, so this is a pure selection, not
+ * money arithmetic. Returns null when no active variant has a parseable price
+ * (mirrors the Plan-B fallback exactly, so backend and UI never disagree).
+ */
+function computePriceRange(variants: readonly VariantWithExtras[]): PriceRange | null {
+  let min: string | null = null;
+  let max: string | null = null;
+  let minCents = 0;
+  let maxCents = 0;
+  for (const v of variants) {
+    if (!v.active || v.effectivePrice === null) continue;
+    const cents = moneyToCents(v.effectivePrice);
+    if (cents === null) continue;
+    if (min === null || cents < minCents) {
+      min = v.effectivePrice;
+      minCents = cents;
+    }
+    if (max === null || cents > maxCents) {
+      max = v.effectivePrice;
+      maxCents = cents;
+    }
+  }
+  if (min === null || max === null) return null;
+  // Normalize through cents so "80" and "80.00" never read as different bounds.
+  return { min: centsToMoney(minCents), max: centsToMoney(maxCents) };
+}
+
 /** Batch-load category links (primary first) keyed by product id. */
 async function loadCategoryLinks(
   tx: TenantTx,
@@ -861,7 +908,15 @@ async function fetchProductWithVariants(
     source: r.source,
   }));
 
-  return { ...product, variants, categoryLinks, tagIds, images, relations };
+  return {
+    ...product,
+    variants,
+    categoryLinks,
+    tagIds,
+    images,
+    relations,
+    priceRange: computePriceRange(variants),
+  };
 }
 
 /**
@@ -1617,15 +1672,19 @@ export async function listProducts(
     }
 
     return {
-      items: items.map((product) => ({
-        ...product,
-        variants: variantsByProduct.get(product.id) ?? [],
-        categoryLinks: categoryLinksByProduct.get(product.id) ?? [],
-        tagIds: tagIdsByProduct.get(product.id) ?? [],
-        // LIST excludes image/relation CONTENT — always empty here.
-        images: [],
-        relations: [],
-      })),
+      items: items.map((product) => {
+        const variants = variantsByProduct.get(product.id) ?? [];
+        return {
+          ...product,
+          variants,
+          categoryLinks: categoryLinksByProduct.get(product.id) ?? [],
+          tagIds: tagIdsByProduct.get(product.id) ?? [],
+          // LIST excludes image/relation CONTENT — always empty here.
+          images: [],
+          relations: [],
+          priceRange: computePriceRange(variants),
+        };
+      }),
       total,
       page: query.page,
       pageSize: query.pageSize,

@@ -159,7 +159,7 @@ export interface AdminProduct {
   /** Filter-only per SPEC §4 — never display; the shown range is `priceRange` below. */
   priceMin: string | null;
   priceMax: string | null;
-  /** Optional server-computed effective-now range (Plan A canonical §6, §2/§7). The shipped list/detail serializers do NOT emit this yet, so it is null in practice and `displayPriceRange` selects the min/max of active variants' server `effectivePrice`. When present it is rendered verbatim. */
+  /** Server-computed effective-now range (Plan A canonical §6, §2/§7): the list/detail serializers emit min/max of active variants' `effectivePrice`, or null when no active variant has a price. Rendered verbatim by `displayPriceRange`; its per-variant selection is now a belt-and-suspenders fallback for the null case. */
   priceRange: { min: string; max: string } | null;
   currency: string;
   slug: string | null;

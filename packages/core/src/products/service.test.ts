@@ -290,6 +290,44 @@ describe("deactivateProduct / getProduct", () => {
   });
 });
 
+describe("priceRange (effective-now display range, list + detail)", () => {
+  it("emits min/max of active variants' effectivePrice — reflecting sale prices, not base", async () => {
+    const marker = randomUUID().slice(0, 8);
+    const product = await createProduct(tenantId, {
+      name: `Range Probe ${marker}`,
+      productType: "variable",
+      options: [{ name: "Size", values: ["S", "M"] }],
+      variants: [
+        { optionValues: { Size: "S" }, price: "100.00", salePrice: "80.00" }, // effective 80 (no dates = always in window)
+        { optionValues: { Size: "M" }, price: "120.00" }, // effective 120
+      ],
+    });
+
+    // DETAIL: range spans the sale-adjusted low to the base-priced high.
+    const detail = await getProduct(tenantId, product.id);
+    expect(detail!.priceRange).toEqual({ min: "80.00", max: "120.00" });
+    // and it is exactly a selection of the per-variant effectivePrice fields.
+    const effs = detail!.variants
+      .filter((v) => v.active && v.effectivePrice !== null)
+      .map((v) => v.effectivePrice);
+    expect(effs).toEqual(expect.arrayContaining(["80.00", "120.00"]));
+
+    // LIST: same range (the list serializer aggregates the same way).
+    const list = await listProducts(tenantId, { search: `Range Probe ${marker}` });
+    const listed = list.items.find((p) => p.id === product.id);
+    expect(listed!.priceRange).toEqual({ min: "80.00", max: "120.00" });
+  });
+
+  it("collapses to a single point for a one-variant product", async () => {
+    const product = await createProduct(tenantId, {
+      name: "Single Range",
+      variants: [{ price: "42.00" }],
+    });
+    const detail = await getProduct(tenantId, product.id);
+    expect(detail!.priceRange).toEqual({ min: "42.00", max: "42.00" });
+  });
+});
+
 describe("tenant isolation (belt-and-suspenders check on top of the RLS suite)", () => {
   it("a product is invisible to another tenant — read, update, deactivate", async () => {
     const product = await createProduct(tenantId, {
