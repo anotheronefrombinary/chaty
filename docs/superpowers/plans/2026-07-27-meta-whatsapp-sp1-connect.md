@@ -17,13 +17,72 @@
 - **Tenant isolation (SPEC §3):** all `channel_connections` reads/writes go through `withTenant(tenantId, fn)` (RLS app role) with belt-and-suspenders `tenant_id` predicates. The token-refresh sweep uses the BYPASSRLS ops role ONLY to discover due rows (id+tenant), then `withTenant(tenant)` to update each. No new tenant tables (only columns on `channel_connections`, which already has ENABLE+FORCE RLS) → no new `FORCE ROW LEVEL SECURITY` clause.
 - **Credentials are encrypted at rest** with the existing AES-256-GCM `encryptCredential` / `decryptCredential` (`packages/core/src/crypto/credential.ts:128/165`). Never store or log a plaintext token; reuse the secret-free logger.
 - **`subscribed_apps` is mandatory** at connect (Page for messenger/IG; WABA for whatsapp); **disconnect unsubscribes** then sets `status='disabled'`.
-- **Status vocabulary** (`text`, no DB enum): `pending | active | needs_reauth | disabled | failed`. `maxChannels` counts `active`+`pending`+`needs_reauth`; **excludes `disabled`+`failed`** (fixing the current lockout bug where `countChannels` counts everything).
+- **Status vocabulary** (`text`, no DB enum; see C9 for the authoritative reconciliation): `active | pending_review | needs_reauth | disabled | failed` — `pending_review` is the pre-existing legacy manual-paste marker; SP1 never writes a bare `pending`. `maxChannels` counts `active`+`pending_review`+`needs_reauth`; **excludes `disabled`+`failed`** (fixing the current lockout bug where `countChannels` counts everything).
 - **One row per messaging endpoint:** a connected Page → up to two rows: `messenger` (`external_ref` = page_id) and `instagram` (`external_ref` = linked IG business account id), **both sharing the page access token**; WhatsApp → one `whatsapp` row (`external_ref` = phone_number_id).
 - **All Meta Graph HTTP is behind the injectable `MetaGraphClient`.** Unit tests use `MockMetaGraphClient` — **no test hits the network**. The `HttpMetaGraphClient` uses the standard Graph endpoints (spec §10); where a response field name is genuinely uncertain, use the documented standard name + a `// verify vs Graph <version> at build` comment. **This is the ONLY spot allowed a build-time verification** — everything else is exact.
 - **No dependency changes:** do NOT run `pnpm add/install/dlx` or edit any `package.json`. All libs present.
 - **Migrations** are hand-written SQL in `packages/db/drizzle/NNNN_*.sql` with `--> statement-breakpoint` + a `meta/_journal.json` entry; new columns also declared in `packages/db/src/schema.ts`.
 - **Run all package tests against `chaty_test`** (never prod), with the exact env prefix in each task. `pnpm --filter <pkg> typecheck` green before each commit. TDD + one commit per task.
 - **Founder / Meta-app inputs (env; from the app the founder creates — Dev mode suffices to build/test):** `META_APP_ID`, `META_APP_SECRET`, `META_LOGIN_CONFIG_ID`, `META_WHATSAPP_CONFIG_ID`, `META_GRAPH_VERSION`. The client-side SDK popup is validated manually in Dev mode against the founder's own test Page/IG/number; **everything else in this plan is unit-testable with the mock.**
+
+## SHARED CONTRACT v2 (AUTHORITATIVE — overrides any task body that disagrees)
+
+*Added 2026-07-27 after an adversarial pre-flight review found 19 blocking seam defects. Where a task body contradicts this section, **this section wins** — conform the task to it.*
+
+**C1. Graph client module.** ONE file: `packages/core/src/channels/meta-graph.ts`, exporting `MetaGraphClient` (interface), `HttpMetaGraphClient`, `MetaGraphError` (carries `.code: number | null`), and `MockMetaGraphClient`. Core-internal imports use `"./meta-graph"` (or `"../meta-graph"` from a subdir); `apps/web`/`apps/worker` import from `"@chaty/core"`. Task 3 also adds a **targeted named re-export** block (`export { HttpMetaGraphClient, MetaGraphError, MockMetaGraphClient, type MetaGraphClient, ... } from "./meta-graph";`) to `packages/core/src/channels/index.ts` — a bare `export * from "./meta-graph"` is NOT used because `messenger/meta.ts` already exports its own, different `MetaGraphClient` re-exported into the same barrel, and two same-named star-exports there is a verified `TS2308` compile error; the named form resolves unambiguously with no rename. **No file named `meta-graph-client.ts` exists.**
+
+**C2. `MockMetaGraphClient`** is a class exported from the same file, constructed as `new MockMetaGraphClient(overrides?)` where `overrides` is a `Partial<MetaGraphClient>` plus optional `failOn?: { method: keyof MetaGraphClient; error: MetaGraphError }`. It records calls in a public `calls: Array<{ method: string; args: unknown[] }>` so tests assert invocation. Every task's tests use exactly this shape.
+
+**C3. Credential field names are FIXED by the already-built adapters — do not invent new ones.** `upsertChannelConnection` encrypts exactly:
+- `messenger` → `{ pageId, pageAccessToken }`
+- `instagram` → `{ pageId, pageAccessToken, igId }`
+- `whatsapp` → `{ accessToken, phoneNumberId }`
+
+(verified: `packages/core/src/channels/messenger/meta.ts:128-141`, `packages/core/src/channels/whatsapp/adapter.ts:48-54,122-125`, and the legacy path in `apps/web/src/app/api/admin/channels/_lib.ts:240-253`). **There is no generic `token` field.** Any read of `creds.token` is a bug — decrypt and read the platform-exact field.
+
+**C4. The endpoint row type** produced by the completions and consumed by the route:
+```ts
+export interface ConnectedEndpoint {
+  platform: "messenger" | "instagram" | "whatsapp";
+  externalRef: string;                   // page_id | ig business account id | phone_number_id
+  credentials: Record<string, unknown>;  // EXACTLY the C3 shape for that platform
+  expiresAt: Date | null;                // see C6
+  metadata: Record<string, unknown>;     // { name?, wabaId?, igId?, subscribedAt, error? }
+  status: "active" | "failed";           // per-endpoint outcome (see C7)
+}
+```
+`completeMetaConnect` returns `ConnectedEndpoint[]`; `completeWhatsAppConnect` returns a single `ConnectedEndpoint`. This one type covers Meta **and** WhatsApp — no separate narrower type.
+
+**C5. Core helper signatures** (`packages/core/src/channels/connections.ts`):
+```ts
+upsertChannelConnection(tenantId: string, endpoint: ConnectedEndpoint): Promise<string>  // returns the row id
+disconnectChannelConnection(tenantId: string, connectionId: string): Promise<boolean>
+activeConnectionCount(tenantId: string): Promise<number>
+markNeedsReauth(tenantId: string, connectionId: string): Promise<void>
+```
+`upsertChannelConnection` returns the **id as a bare string** (callers write `const id = await upsertChannelConnection(...)`, never `saved.id`). It must be **atomic**: a single `insert ... onConflictDoUpdate` targeting the partial unique index `(tenant_id, platform, external_ref) where external_ref is not null`, so two concurrent connects cannot duplicate.
+
+**C6. Token expiry — set `expiresAt` ONLY from an `expires_in` Meta returned for THAT stored token.** A Page access token derived from a long-lived user token does **not** carry its own expiry and cannot be refreshed with `grant_type=fb_exchange_token`; WhatsApp business/system-user tokens are likewise non-expiring. **Therefore `messenger`, `instagram`, and `whatsapp` rows are written with `expiresAt: null`.** Never inherit the user token's expiry onto a Page/IG/WhatsApp row. The refresh sweep consequently no-ops for them by design — that is correct, not a bug. The real lifecycle mechanism is C8 (`needs_reauth` → merchant reconnects).
+
+**C7. Per-endpoint failure isolation.** In `completeMetaConnect`, each Page is processed inside its own `try/catch`: on failure push a `ConnectedEndpoint` with `status:"failed"` and `metadata.error = <short, secret-free reason>` and **continue to the next Page** — one Page's Graph failure must never discard another Page's successful connection. The route persists each row with its own status. A test must script `MockMetaGraphClient` to fail `subscribePageApp` for exactly one of two Pages and assert the other persists `active` while the failing one persists `failed`.
+
+**C8. `needs_reauth` wiring (this is a real deliverable, not just a helper).** `refreshDueTokens` processes rows in a per-row `try/catch`: on a `MetaGraphError` with `.code === 190` (invalid/expired token) it calls `markNeedsReauth(tenantId, id)`; on any other error it counts the row failed. **One bad row must never abort the sweep.** Result type:
+```ts
+export interface RefreshDueTokensResult { refreshed: number; needsReauth: number; failed: number }
+```
+Task 7's worker handler logs exactly these three fields.
+
+**C9. Status vocabulary — reconciled with existing code.** The DB `status` text column carries: `active` | `pending_review` | `needs_reauth` | `disabled` | `failed`. A successful SP1 connect writes **`active`** (the webhook resolver at `packages/core/src/channels/resolve.ts` only accepts `active`). `pending_review` is the pre-existing marker written by the legacy manual-paste path and already rendered by `channels-panel.tsx:44,60` — keep it, do not rename it, and **do not introduce a bare `pending`**. `activeConnectionCount` counts `active + pending_review + needs_reauth` and excludes `disabled + failed`.
+
+**C10. Disconnect is best-effort on Graph, authoritative in the DB.** Decrypt using the C3 field names, attempt `unsubscribePageApp` / `unsubscribeWabaApp`, and **whatever happens, still set `status='disabled'`** — a Graph failure (revoked token, network) must never strand a row as undeletable. Log the Graph failure secret-free.
+
+**C11. API envelope.** `POST /api/admin/channels/meta/connect` responds `201 { items: ChannelConnection[] }`; `channels-api.ts` `connectMeta()` is typed `Promise<{ items: ChannelConnection[] }>`. One shape, both sides.
+
+**C12. `subscribed_apps` requires `subscribed_fields`.** Page subscribe sends `subscribed_fields=messages,messaging_postbacks,messaging_optins,message_deliveries,message_reads`; WABA subscribe sends `subscribed_fields=messages`. Instagram DMs are delivered via the linked **Page** subscription using the **Page** token — no separate IG subscribe call. *(Mark these field lists `// verify vs Graph <META_GRAPH_VERSION> at build` — they are the one sanctioned build-time verification.)*
+
+**C13. Out of scope for SP1 (do not build):** removing/altering the legacy manual-paste connect path (it writes the same C3 shapes, so it stays consistent); wiring `markNeedsReauth` into the live *send* paths (that is SP4 robustness). Note both in the plan's scope note rather than half-doing them.
+
+---
 
 ## Task dependency order
 
@@ -32,6 +91,8 @@
 ## Scope note
 
 This is **SP1 of the 5-sub-project Meta/WhatsApp program**. Out of scope here (own specs/plans): SP2 Data-Deletion/deauthorize callbacks (required to flip the app *Live*), SP3 human handoff (Telegram bridge), SP4 send robustness/media/dropped message types, SP5 WhatsApp 24h-window/templates/opt-out/proactive. The inbound webhook→dispatch path already works once a connection exists — SP1 does not touch it.
+
+Two more things are **deliberately NOT in SP1** (C13): removing/altering the legacy manual-paste connect path (`connectChannelSchema`/`upsertDormantChannel` in `apps/web/src/app/api/admin/channels/_lib.ts`) — it already writes the same platform-exact credential shapes (C3) as the Embedded-Signup flow, so the two paths stay consistent and it is left reachable; and wiring `markNeedsReauth` into the live **send** paths (`MetaChannelAdapter.sendMessage` / `WhatsAppChannelAdapter` calling it on a Graph 190 during an actual customer send) — that is SP4 robustness. SP1's `needs_reauth` signal comes only from the token-refresh sweep (Task 6/C8); a send-time 190 is not yet wired to it.
 
 ---
 
@@ -133,8 +194,10 @@ This is **SP1 of the 5-sub-project Meta/WhatsApp program**. Out of scope here (o
   -- subscribed_at, page name — schemaless per platform, jsonb NOT NULL default
   -- '{}' so every existing row (and every future insert) has a well-formed value.
   -- status stays `text` (no DB enum): the app now writes
-  -- pending | active | needs_reauth | disabled | failed; existing rows keep
-  -- their current 'active' value untouched — no backfill needed.
+  -- active | pending_review | needs_reauth | disabled | failed (pending_review
+  -- is the pre-existing legacy-manual-paste marker, kept as-is — SP1 never
+  -- writes a bare 'pending'); existing rows keep their current 'active' value
+  -- untouched — no backfill needed.
   -- No RLS changes: channel_connections already has ENABLE+FORCE ROW LEVEL
   -- SECURITY (0000/0001) — this migration only adds columns.
   ALTER TABLE "channel_connections" ADD COLUMN "expires_at" timestamp with time zone;--> statement-breakpoint
@@ -178,7 +241,7 @@ This is **SP1 of the 5-sub-project Meta/WhatsApp program**. Out of scope here (o
       credentials: jsonb("credentials").$type<string>().notNull(),
       /** platform public handle: bot username | phone_number_id | page_id (NULL until known) */
       externalRef: text("external_ref"),
-      /** pending | active | needs_reauth | disabled | failed */
+      /** active | pending_review | needs_reauth | disabled | failed */
       status: text("status").notNull().default("active"),
       /** null = non-expiring token (WhatsApp / derived Page tokens); set when Meta returns expires_in. Read by the token-refresh job. */
       expiresAt: timestamp("expires_at", { withTimezone: true }),
@@ -239,39 +302,43 @@ Consumes —
 - `./messenger/meta`: `metaChannelCredentialsSchema` (zod, `{pageId, pageAccessToken, igId?}`) + `type MetaChannelCredentials` (messenger/meta.ts:138).
 - `./whatsapp/adapter`: `whatsappCredentialsSchema` (zod, `{accessToken, phoneNumberId}`) + `type WhatsAppCredentials` (whatsapp/adapter.ts:52).
 
-Produces (later tasks — meta-connect.ts/whatsapp/signup.ts Task 3/4, token-refresh.ts Task 5, the web route Task 7 — import these VERBATIM from `@chaty/core`) —
+Produces (later tasks — meta-connect.ts/whatsapp/signup.ts Task 4/5, token-refresh.ts Task 6, the web route Task 8, disconnect Task 9 — import these VERBATIM from `@chaty/core`; this is the SHARED CONTRACT v2 `ConnectedEndpoint`/C5 shape, authoritative over anything a later task's own draft assumes) —
 - `type MetaWhatsAppPlatform = Extract<ChannelPlatform, "whatsapp"|"messenger"|"instagram">`
-- `type ChannelConnectionStatus = "pending"|"active"|"needs_reauth"|"disabled"|"failed"`
-- `ACTIVE_CHANNEL_STATUSES: readonly ChannelConnectionStatus[]` (= `["active","pending","needs_reauth"]`)
-- `interface UpsertChannelConnectionInput { platform: MetaWhatsAppPlatform; externalRef: string; token: string; expiresAt?: Date|null; metadata: Record<string,unknown>; status: ChannelConnectionStatus }`
-- `upsertChannelConnection(tenantId: string, input: UpsertChannelConnectionInput): Promise<string>`
-- `disconnectChannel(tenantId: string, id: string): Promise<boolean>`
+- `type ChannelConnectionStatus = "active"|"pending_review"|"needs_reauth"|"disabled"|"failed"` (the DB column's full vocabulary — `pending_review` is the pre-existing legacy manual-paste marker, never a bare `"pending"`)
+- `ACTIVE_CHANNEL_STATUSES: readonly ChannelConnectionStatus[]` (= `["active","pending_review","needs_reauth"]`)
+- `interface ConnectedEndpoint { platform: MetaWhatsAppPlatform; externalRef: string; credentials: Record<string,unknown>; expiresAt: Date | null; metadata: Record<string,unknown>; status: "active" | "failed" }` — `credentials` must ALREADY be shaped exactly per C3 (`{pageId, pageAccessToken}` / `{pageId, pageAccessToken, igId}` / `{accessToken, phoneNumberId}`) by the caller (the Task 4/5 completion functions); `upsertChannelConnection` validates that shape with the existing adapter zod schemas and throws — writing nothing — if it's wrong. `expiresAt` is always explicitly `Date` or `null` (never omitted — C6: Meta/WhatsApp connect rows are always `null`, non-expiring by design).
+- `upsertChannelConnection(tenantId: string, endpoint: ConnectedEndpoint): Promise<string>` — returns the bare row id string (never `{id}`); **atomic**: a single `insert ... onConflictDoUpdate` targeting the partial unique index `channel_connections_ref_idx` (`tenant_id, platform, external_ref` where `external_ref is not null`), so two concurrent connects for the same endpoint cannot race into a duplicate-row error.
+- `disconnectChannelConnection(tenantId: string, id: string): Promise<boolean>` (named to not collide with the web-layer's own `disconnectChannel` in `apps/web/src/app/api/admin/channels/_lib.ts`, a different function Task 9 owns)
 - `activeConnectionCount(tenantId: string): Promise<number>`
-- `markNeedsReauth(tenantId: string, id: string): Promise<boolean>`
+- `markNeedsReauth(tenantId: string, id: string): Promise<void>` — a no-op (not an error) when `id` is missing/foreign for this tenant
 
 - [ ] **Step 1: Write the failing test**
 
 ```ts
 // packages/core/src/channels/connections.test.ts
 /**
- * upsertChannelConnection / disconnectChannel / activeConnectionCount /
- * markNeedsReauth — DB-backed (SP1, SPEC §11.1/§14.6). Same posture as the
- * sibling telegram/connect.test.ts: a throwaway tenant per test (tenants FK
- * cascade cleanup), real Postgres (chaty_test), nothing mocked — these helpers
- * have no live-HTTP surface of their own (that's meta-connect.ts / whatsapp/
- * signup.ts, tested separately against a mock MetaGraphClient).
+ * upsertChannelConnection / disconnectChannelConnection / activeConnectionCount /
+ * markNeedsReauth — DB-backed (SP1, SPEC §11.1/§14.6, SHARED CONTRACT v2 C4/C5).
+ * Same posture as the sibling telegram/connect.test.ts: a throwaway tenant per
+ * test (tenants FK cascade cleanup), real Postgres (chaty_test), nothing
+ * mocked — these helpers have no live-HTTP surface of their own (that's
+ * meta-connect.ts / whatsapp/signup.ts, tested separately against a mock
+ * MetaGraphClient). `upsertChannelConnection` takes a `ConnectedEndpoint`
+ * whose `credentials` field is ALREADY shaped per-platform (C3) by the
+ * caller — this module only validates + encrypts it, it does not build it
+ * from a bare token anymore.
  */
 import { randomUUID } from "node:crypto";
 import { channelConnections, closePools, getAppDb, tenants, withTenant } from "@chaty/db";
 import { afterAll, describe, expect, it } from "vitest";
-import { decryptCredential } from "../crypto/credential";
+import { decryptCredential, encryptCredential } from "../crypto/credential";
 import { drizzleOperators } from "../products/operators";
 import type { MetaChannelCredentials } from "./messenger/meta";
 import type { WhatsAppCredentials } from "./whatsapp/adapter";
 import {
   ACTIVE_CHANNEL_STATUSES,
   activeConnectionCount,
-  disconnectChannel,
+  disconnectChannelConnection,
   markNeedsReauth,
   upsertChannelConnection,
 } from "./connections";
@@ -302,6 +369,27 @@ async function readConnection(tenantId: string, connectionId: string) {
   });
 }
 
+/** Seed a row with an arbitrary DB status (pending_review/disabled/failed) that
+ * upsertChannelConnection itself can never write (its ConnectedEndpoint.status
+ * is narrowed to "active"|"failed") — mirrors how the legacy manual-paste path
+ * and markNeedsReauth/disconnectChannelConnection produce those statuses. */
+async function seedRawConnection(
+  tenantId: string,
+  platform: string,
+  externalRef: string,
+  status: string,
+): Promise<void> {
+  await withTenant(tenantId, async (tx) => {
+    await tx.insert(channelConnections).values({
+      tenantId,
+      platform,
+      credentials: encryptCredential({ seed: true }),
+      externalRef,
+      status,
+    });
+  });
+}
+
 afterAll(async () => {
   if (createdTenantIds.length > 0) {
     const { inArray } = drizzleOperators();
@@ -318,7 +406,7 @@ describe("upsertChannelConnection", () => {
     const id = await upsertChannelConnection(tenantId, {
       platform: "whatsapp",
       externalRef: "1234567890",
-      token: "wa-system-user-token",
+      credentials: { accessToken: "wa-system-user-token", phoneNumberId: "1234567890" },
       expiresAt,
       metadata: { wabaId: "waba-1", displayName: "Acme Support" },
       status: "active",
@@ -347,24 +435,26 @@ describe("upsertChannelConnection", () => {
     const id = await upsertChannelConnection(tenantId, {
       platform: "messenger",
       externalRef: "page-42",
-      token: "page-access-token",
+      credentials: { pageId: "page-42", pageAccessToken: "page-access-token" },
+      expiresAt: null,
       metadata: { pageName: "Acme Shop" },
-      status: "pending",
+      status: "active",
     });
     const row = await readConnection(tenantId, id);
-    expect(row!.expiresAt).toBeNull(); // omitted expiresAt on insert -> column default null
+    expect(row!.expiresAt).toBeNull(); // explicit null in -> null out (C6: non-expiring Page token)
     const creds = decryptCredential<MetaChannelCredentials>(row!.credentials);
     expect(creds.pageId).toBe("page-42");
     expect(creds.pageAccessToken).toBe("page-access-token");
     expect(creds.igId).toBeUndefined();
   });
 
-  it("stores an instagram row carrying the linked pageId from metadata, keyed by igId", async () => {
+  it("stores an instagram row carrying the linked pageId in credentials, keyed by igId", async () => {
     const tenantId = await makeTenant();
     const id = await upsertChannelConnection(tenantId, {
       platform: "instagram",
       externalRef: "ig-99",
-      token: "page-access-token",
+      credentials: { pageId: "page-42", pageAccessToken: "page-access-token", igId: "ig-99" },
+      expiresAt: null,
       metadata: { pageId: "page-42", pageName: "Acme Shop" },
       status: "active",
     });
@@ -375,17 +465,18 @@ describe("upsertChannelConnection", () => {
     expect(creds.igId).toBe("ig-99");
   });
 
-  it("throws and writes nothing when an instagram row is missing metadata.pageId", async () => {
+  it("throws and writes nothing when an instagram endpoint's credentials are missing pageId", async () => {
     const tenantId = await makeTenant();
     await expect(
       upsertChannelConnection(tenantId, {
         platform: "instagram",
         externalRef: "ig-100",
-        token: "page-access-token",
+        credentials: { pageAccessToken: "page-access-token", igId: "ig-100" }, // pageId omitted
+        expiresAt: null,
         metadata: {},
         status: "active",
       }),
-    ).rejects.toThrow(/metadata\.pageId/);
+    ).rejects.toThrow(/pageId/);
 
     const rows = await withTenant(tenantId, async (tx) => {
       const { eq } = drizzleOperators();
@@ -394,19 +485,21 @@ describe("upsertChannelConnection", () => {
     expect(rows).toHaveLength(0);
   });
 
-  it("reconnecting the same (tenant, platform, external_ref) rotates fields in place, not a new row", async () => {
+  it("reconnecting the same (tenant, platform, external_ref) rotates fields in place via onConflictDoUpdate, not a new row", async () => {
     const tenantId = await makeTenant();
     const first = await upsertChannelConnection(tenantId, {
       platform: "whatsapp",
       externalRef: "5551234",
-      token: "old-token",
+      credentials: { accessToken: "old-token", phoneNumberId: "5551234" },
+      expiresAt: null,
       metadata: { wabaId: "waba-a" },
-      status: "pending",
+      status: "active",
     });
     const second = await upsertChannelConnection(tenantId, {
       platform: "whatsapp",
       externalRef: "5551234",
-      token: "new-token",
+      credentials: { accessToken: "new-token", phoneNumberId: "5551234" },
+      expiresAt: null,
       metadata: { wabaId: "waba-a", subscribedAt: "2026-07-27T00:00:00Z" },
       status: "active",
     });
@@ -425,19 +518,13 @@ describe("upsertChannelConnection", () => {
 });
 
 describe("activeConnectionCount", () => {
-  it("counts active + pending + needs_reauth, excludes disabled + failed", async () => {
+  it("counts active + pending_review + needs_reauth, excludes disabled + failed", async () => {
     const tenantId = await makeTenant();
-    expect(ACTIVE_CHANNEL_STATUSES).toEqual(["active", "pending", "needs_reauth"]);
+    expect(ACTIVE_CHANNEL_STATUSES).toEqual(["active", "pending_review", "needs_reauth"]);
 
-    const statuses = ["active", "pending", "needs_reauth", "disabled", "failed"] as const;
+    const statuses = ["active", "pending_review", "needs_reauth", "disabled", "failed"] as const;
     for (const [i, status] of statuses.entries()) {
-      await upsertChannelConnection(tenantId, {
-        platform: "whatsapp",
-        externalRef: `555000${i}`,
-        token: `token-${i}`,
-        metadata: {},
-        status,
-      });
+      await seedRawConnection(tenantId, "whatsapp", `555000${i}`, status);
     }
 
     await expect(activeConnectionCount(tenantId)).resolves.toBe(3);
@@ -445,41 +532,43 @@ describe("activeConnectionCount", () => {
 });
 
 describe("markNeedsReauth", () => {
-  it("flips status to needs_reauth; returns false for a foreign id", async () => {
+  it("flips status to needs_reauth; is a no-op for a foreign id", async () => {
     const tenantId = await makeTenant();
     const otherTenantId = await makeTenant();
     const id = await upsertChannelConnection(tenantId, {
       platform: "whatsapp",
       externalRef: "7770001",
-      token: "token",
+      credentials: { accessToken: "token", phoneNumberId: "7770001" },
+      expiresAt: null,
       metadata: {},
       status: "active",
     });
 
-    await expect(markNeedsReauth(otherTenantId, id)).resolves.toBe(false);
+    await markNeedsReauth(otherTenantId, id); // void — no throw, no visible effect on tenantId's row
     const untouched = await readConnection(tenantId, id);
     expect(untouched!.status).toBe("active");
 
-    await expect(markNeedsReauth(tenantId, id)).resolves.toBe(true);
+    await markNeedsReauth(tenantId, id);
     const flipped = await readConnection(tenantId, id);
     expect(flipped!.status).toBe("needs_reauth");
   });
 });
 
-describe("disconnectChannel", () => {
+describe("disconnectChannelConnection", () => {
   it("sets status disabled and keeps the row; returns false for a foreign id", async () => {
     const tenantId = await makeTenant();
     const otherTenantId = await makeTenant();
     const id = await upsertChannelConnection(tenantId, {
       platform: "whatsapp",
       externalRef: "7770002",
-      token: "token",
+      credentials: { accessToken: "token", phoneNumberId: "7770002" },
+      expiresAt: null,
       metadata: {},
       status: "active",
     });
 
-    await expect(disconnectChannel(otherTenantId, id)).resolves.toBe(false);
-    await expect(disconnectChannel(tenantId, id)).resolves.toBe(true);
+    await expect(disconnectChannelConnection(otherTenantId, id)).resolves.toBe(false);
+    await expect(disconnectChannelConnection(tenantId, id)).resolves.toBe(true);
 
     const row = await readConnection(tenantId, id);
     expect(row).not.toBeNull(); // kept, not deleted (history stays attributable)
@@ -488,20 +577,22 @@ describe("disconnectChannel", () => {
 });
 
 describe("tenant isolation", () => {
-  it("activeConnectionCount, markNeedsReauth, and disconnectChannel never see another tenant's rows", async () => {
+  it("activeConnectionCount, markNeedsReauth, and disconnectChannelConnection never see another tenant's rows", async () => {
     const tenantA = await makeTenant();
     const tenantB = await makeTenant();
     const idA = await upsertChannelConnection(tenantA, {
       platform: "whatsapp",
       externalRef: "8880001",
-      token: "token-a",
+      credentials: { accessToken: "token-a", phoneNumberId: "8880001" },
+      expiresAt: null,
       metadata: {},
       status: "active",
     });
     await upsertChannelConnection(tenantB, {
       platform: "whatsapp",
       externalRef: "8880002",
-      token: "token-b",
+      credentials: { accessToken: "token-b", phoneNumberId: "8880002" },
+      expiresAt: null,
       metadata: {},
       status: "active",
     });
@@ -509,8 +600,8 @@ describe("tenant isolation", () => {
     await expect(activeConnectionCount(tenantA)).resolves.toBe(1);
     await expect(activeConnectionCount(tenantB)).resolves.toBe(1);
 
-    await expect(markNeedsReauth(tenantB, idA)).resolves.toBe(false);
-    await expect(disconnectChannel(tenantB, idA)).resolves.toBe(false);
+    await markNeedsReauth(tenantB, idA); // void — cross-tenant call, no effect
+    await expect(disconnectChannelConnection(tenantB, idA)).resolves.toBe(false);
     const rowA = await readConnection(tenantA, idA);
     expect(rowA!.status).toBe("active"); // untouched by tenant B's calls
   });
@@ -538,7 +629,8 @@ exit code 1.
 // packages/core/src/channels/connections.ts
 /**
  * Core channel_connections read/write helpers (SPEC §11.1 / §14.6, SP1 —
- * docs/superpowers/specs/2026-07-27-meta-whatsapp-sp1-connect-design.md §6).
+ * docs/superpowers/specs/2026-07-27-meta-whatsapp-sp1-connect-design.md §6,
+ * SHARED CONTRACT v2 C4/C5).
  *
  * The generic persistence layer the Meta/WhatsApp Embedded-Signup completion
  * functions (packages/core/src/channels/meta-connect.ts, .../whatsapp/signup.ts)
@@ -549,16 +641,18 @@ exit code 1.
  * transaction (iron rule 2); a hand-written tenant_id predicate rides along RLS
  * (iron rule 4).
  *
- * §14.6 SECURITY: `token` is NEVER stored as-is. upsertChannelConnection shapes
- * it into the platform-specific credentials object the EXISTING send adapters
- * already decrypt and validate — metaChannelCredentialsSchema (messenger/meta.ts:
+ * §14.6 SECURITY: the CALLER (the Task 4/5 completion functions) builds
+ * `ConnectedEndpoint.credentials` ALREADY shaped exactly as the EXISTING send
+ * adapters decrypt and validate — metaChannelCredentialsSchema (messenger/meta.ts:
  * {pageId, pageAccessToken, igId?}) for messenger/instagram, whatsappCredentialsSchema
- * (whatsapp/adapter.ts: {accessToken, phoneNumberId}) for whatsapp — then
- * encrypts it with encryptCredential (AES-256-GCM). This keeps
- * MetaChannelAdapter.sendMessage / WhatsAppChannelAdapter unchanged: SP1 does
- * not touch the inbound/send path, only how a row gets created (design §4:
- * "webhooks now arrive → resolveChannelConnection routes to the right
- * tenant/row (unchanged)"). An `instagram` row's metadata MUST carry `pageId`
+ * (whatsapp/adapter.ts: {accessToken, phoneNumberId}) for whatsapp.
+ * upsertChannelConnection's only job on the credentials side is to VALIDATE
+ * that shape (`.parse()` — throws, writing nothing, if it's wrong) and encrypt
+ * it with encryptCredential (AES-256-GCM). This keeps MetaChannelAdapter.
+ * sendMessage / WhatsAppChannelAdapter unchanged: SP1 does not touch the
+ * inbound/send path, only how a row gets created (design §4: "webhooks now
+ * arrive → resolveChannelConnection routes to the right tenant/row
+ * (unchanged)"). An `instagram` endpoint's credentials MUST carry `pageId`
  * (the linked Facebook Page id) — sendMessage itself only reads
  * pageAccessToken, but metaChannelCredentialsSchema still requires the field,
  * and a later disconnect needs the real Page id to unsubscribe the right asset.
@@ -567,18 +661,23 @@ exit code 1.
  * (telegram/connect.ts: connectTelegramChannel/disconnectTelegramChannel), so
  * this module's platform type is deliberately narrower than ChannelPlatform.
  *
- * Status vocabulary (text column, no DB enum — design §3/§6): pending | active
- * | needs_reauth | disabled | failed. active+pending+needs_reauth count toward
- * the tenant's maxChannels plan limit (design §3); disabled+failed do not —
+ * Status vocabulary (text column, no DB enum — design §3/§6, C9): active |
+ * pending_review | needs_reauth | disabled | failed (`pending_review` is the
+ * pre-existing legacy manual-paste marker — this module never writes a bare
+ * "pending"). active+pending_review+needs_reauth count toward the tenant's
+ * maxChannels plan limit (design §3); disabled+failed do not —
  * activeConnectionCount is that count (the fix for the "counts everything
  * forever" lockout bug the call site, packages/core/src/plans/entitlements.ts
- * countChannels, carries today).
+ * countChannels, carries today). A `ConnectedEndpoint` (what a completion
+ * function returns and upsertChannelConnection consumes) can only ever be
+ * "active" or "failed" — pending_review/needs_reauth/disabled are written by
+ * other paths (legacy manual-paste, markNeedsReauth, disconnectChannelConnection).
  *
- * Upsert follows the SAME manual select-then-write-inside-one-withTenant-
- * transaction posture as connectTelegramChannel (telegram/connect.ts:118-150)
- * — deliberately avoids drizzle's onConflictDoUpdate because the unique index
- * (channel_connections_ref_idx) is PARTIAL (`where external_ref is not null`),
- * which is fiddly as an onConflictDoUpdate target.
+ * Upsert is a single atomic `insert ... onConflictDoUpdate` (C5) targeting the
+ * PARTIAL unique index channel_connections_ref_idx (`tenant_id, platform,
+ * external_ref` where `external_ref is not null`) — two concurrent connects
+ * for the same endpoint race safely into one row instead of a raw Postgres
+ * unique-violation.
  */
 import { channelConnections, withTenant } from "@chaty/db";
 import { encryptCredential } from "../crypto/credential";
@@ -590,67 +689,67 @@ import { whatsappCredentialsSchema, type WhatsAppCredentials } from "./whatsapp/
 /** SP1's generic upsert only ever writes Meta/WhatsApp endpoints — telegram keeps its own dedicated connect flow. */
 export type MetaWhatsAppPlatform = Extract<ChannelPlatform, "whatsapp" | "messenger" | "instagram">;
 
-/** SP1 status vocabulary (design §3/§6) — channel_connections.status stays a plain text column. */
-export type ChannelConnectionStatus = "pending" | "active" | "needs_reauth" | "disabled" | "failed";
+/** The DB column's full status vocabulary (design §3/§6, C9) — channel_connections.status stays a plain text column. */
+export type ChannelConnectionStatus = "active" | "pending_review" | "needs_reauth" | "disabled" | "failed";
 
-/** Statuses that count toward the tenant's maxChannels plan limit (design §3). */
+/** Statuses that count toward the tenant's maxChannels plan limit (design §3, C9). */
 export const ACTIVE_CHANNEL_STATUSES: readonly ChannelConnectionStatus[] = [
   "active",
-  "pending",
+  "pending_review",
   "needs_reauth",
 ];
 
-export interface UpsertChannelConnectionInput {
+/**
+ * One messaging-endpoint row (SHARED CONTRACT v2 C4) — the return type of both
+ * completeMetaConnect (Task 4) and completeWhatsAppConnect (Task 5), and the
+ * input type of upsertChannelConnection. Covers Meta AND WhatsApp; there is no
+ * separate narrower row type anywhere else in SP1.
+ */
+export interface ConnectedEndpoint {
   platform: MetaWhatsAppPlatform;
   /** The messaging endpoint's stable public handle: phone_number_id | page_id | ig business account id. */
   externalRef: string;
   /**
-   * The access token to encrypt at rest. Shaped per platform before
-   * encryption (see module doc) so the existing send adapters keep decrypting
-   * the field names they already expect.
+   * ALREADY shaped exactly per-platform by the caller (C3): `{pageId,
+   * pageAccessToken}` (messenger), `{pageId, pageAccessToken, igId}`
+   * (instagram), `{accessToken, phoneNumberId}` (whatsapp). Validated here
+   * with the same zod schema the send adapters use before it is encrypted.
    */
-  token: string;
+  credentials: Record<string, unknown>;
   /**
-   * Absolute token expiry, or `null` for a non-expiring token (design §3: FB
-   * long-lived user token ~60d, Page/WhatsApp tokens typically non-expiring).
-   * Omit entirely to leave an existing row's expiry untouched on reconnect.
+   * Absolute token expiry, or `null` for a non-expiring token. C6: a Page
+   * token derived from the long-lived FB user token does not carry its own
+   * expiry (and cannot be refreshed with fb_exchange_token); WhatsApp
+   * Embedded-Signup tokens are likewise non-expiring here — so every SP1
+   * connect row is written with `expiresAt: null`. ALWAYS present (never
+   * omitted) so a caller cannot forget it.
    */
-  expiresAt?: Date | null;
+  expiresAt: Date | null;
   /**
    * Non-secret metadata (asset display name, waba_id, linked ig id,
-   * subscribed_at, page name — design §5). REQUIRED for an `instagram` row:
-   * must include `pageId` (the linked Facebook Page id).
+   * subscribed_at, page name, and — on a C7 per-endpoint failure — `error`).
    */
   metadata: Record<string, unknown>;
-  status: ChannelConnectionStatus;
+  /** Per-endpoint outcome (C7) — only what a completion function can determine; the DB's broader vocabulary is written elsewhere. */
+  status: "active" | "failed";
 }
 
 /**
- * Shape `token` (+ `externalRef`/`metadata`) into the credentials object the
- * EXISTING platform adapters decrypt (see module doc). Throws — never writes a
- * row an adapter cannot later parse — when a platform's required non-secret
- * field is missing from `metadata`.
+ * Validate `credentials` against the platform's EXISTING adapter zod schema
+ * (see module doc) — never writes a row an adapter cannot later parse. Throws
+ * when a platform's required field (e.g. an instagram endpoint's `pageId`) is
+ * missing.
  */
-function buildCredentials(
+function validatedCredentials(
   platform: MetaWhatsAppPlatform,
-  externalRef: string,
-  token: string,
-  metadata: Record<string, unknown>,
+  credentials: Record<string, unknown>,
 ): WhatsAppCredentials | MetaChannelCredentials {
   switch (platform) {
     case "whatsapp":
-      return whatsappCredentialsSchema.parse({ accessToken: token, phoneNumberId: externalRef });
+      return whatsappCredentialsSchema.parse(credentials);
     case "messenger":
-      return metaChannelCredentialsSchema.parse({ pageId: externalRef, pageAccessToken: token });
-    case "instagram": {
-      const pageId = metadata.pageId;
-      if (typeof pageId !== "string" || pageId.length === 0) {
-        throw new Error(
-          "upsertChannelConnection: an instagram row requires metadata.pageId (the linked Facebook Page id)",
-        );
-      }
-      return metaChannelCredentialsSchema.parse({ pageId, pageAccessToken: token, igId: externalRef });
-    }
+    case "instagram":
+      return metaChannelCredentialsSchema.parse(credentials);
     default: {
       const exhaustive: never = platform;
       throw new Error(`upsertChannelConnection: unsupported platform ${String(exhaustive)}`);
@@ -659,59 +758,42 @@ function buildCredentials(
 }
 
 /**
- * Upsert one channel_connections row by (tenant, platform, external_ref).
- * Reconnecting the same endpoint rotates the encrypted credentials/metadata/
- * status/expiry in place rather than duplicating the row; a new endpoint
- * inserts. Returns the row id.
+ * Upsert one channel_connections row by (tenant, platform, external_ref) —
+ * ATOMIC (C5): a single insert with onConflictDoUpdate targeting the partial
+ * unique index, so reconnecting the same endpoint rotates the encrypted
+ * credentials/metadata/status/expiry in place rather than racing into a
+ * duplicate-row error. Returns the row id (a bare string — never `{id}`).
  */
-export async function upsertChannelConnection(
-  tenantId: string,
-  input: UpsertChannelConnectionInput,
-): Promise<string> {
-  const credentials = buildCredentials(input.platform, input.externalRef, input.token, input.metadata);
-  const cipher = encryptCredential(credentials);
+export async function upsertChannelConnection(tenantId: string, endpoint: ConnectedEndpoint): Promise<string> {
+  const validated = validatedCredentials(endpoint.platform, endpoint.credentials);
+  const cipher = encryptCredential(validated);
 
   return withTenant(tenantId, async (tx) => {
-    const { and, eq } = drizzleOperators();
-    const existing = await tx
-      .select({ id: channelConnections.id })
-      .from(channelConnections)
-      .where(
-        and(
-          eq(channelConnections.tenantId, tenantId),
-          eq(channelConnections.platform, input.platform),
-          eq(channelConnections.externalRef, input.externalRef),
-        ),
-      )
-      .limit(1);
-
-    if (existing[0]) {
-      await tx
-        .update(channelConnections)
-        .set({
-          credentials: cipher,
-          status: input.status,
-          metadata: input.metadata,
-          ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
-        })
-        .where(eq(channelConnections.id, existing[0].id));
-      return existing[0].id;
-    }
-
-    const [created] = await tx
+    const { sql } = drizzleOperators();
+    const [row] = await tx
       .insert(channelConnections)
       .values({
         tenantId,
-        platform: input.platform,
+        platform: endpoint.platform,
         credentials: cipher,
-        externalRef: input.externalRef,
-        status: input.status,
-        metadata: input.metadata,
-        ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
+        externalRef: endpoint.externalRef,
+        status: endpoint.status,
+        metadata: endpoint.metadata,
+        expiresAt: endpoint.expiresAt,
+      })
+      .onConflictDoUpdate({
+        target: [channelConnections.tenantId, channelConnections.platform, channelConnections.externalRef],
+        targetWhere: sql`external_ref is not null`,
+        set: {
+          credentials: cipher,
+          status: endpoint.status,
+          metadata: endpoint.metadata,
+          expiresAt: endpoint.expiresAt,
+        },
       })
       .returning({ id: channelConnections.id });
-    if (!created) throw new Error("upsertChannelConnection: INSERT returned no row");
-    return created.id;
+    if (!row) throw new Error("upsertChannelConnection: insert/onConflictDoUpdate returned no row");
+    return row.id;
   });
 }
 
@@ -720,9 +802,13 @@ export async function upsertChannelConnection(
  * attributable; a later reconnect re-activates it) — the caller (the SP1 web
  * route) unsubscribes on the Graph side FIRST, then calls this. Returns false
  * when the id is missing/foreign for this tenant (→ uniform 404), never
- * throws on a not-found id.
+ * throws on a not-found id. Named `disconnectChannelConnection` (not
+ * `disconnectChannel`) so it does not collide in spirit with the web-layer's
+ * own `disconnectChannel` in apps/web/src/app/api/admin/channels/_lib.ts —
+ * that Task-9-owned function reimplements this same update inline and does
+ * NOT call this helper (it has its own Graph-unsubscribe orchestration first).
  */
-export async function disconnectChannel(tenantId: string, id: string): Promise<boolean> {
+export async function disconnectChannelConnection(tenantId: string, id: string): Promise<boolean> {
   return withTenant(tenantId, async (tx) => {
     const { and, eq } = drizzleOperators();
     const updated = await tx
@@ -735,8 +821,8 @@ export async function disconnectChannel(tenantId: string, id: string): Promise<b
 }
 
 /**
- * Count of this tenant's channel_connections rows in an active|pending|
- * needs_reauth status — the maxChannels plan-limit counter (design §3): a
+ * Count of this tenant's channel_connections rows in an active|pending_review|
+ * needs_reauth status — the maxChannels plan-limit counter (design §3, C9): a
  * disconnected/failed row must NOT keep counting against the limit forever.
  */
 export async function activeConnectionCount(tenantId: string): Promise<number> {
@@ -756,19 +842,19 @@ export async function activeConnectionCount(tenantId: string): Promise<number> {
 }
 
 /**
- * Flip a connection to `needs_reauth` (Graph error 190 / invalid token, from a
- * send/validate call elsewhere) so the admin panel can surface a Reconnect
- * prompt. Returns false when the id is missing/foreign for this tenant.
+ * Flip a connection to `needs_reauth` (Graph error 190 / invalid token, from
+ * the token-refresh sweep — Task 6/C8) so the admin panel can surface a
+ * Reconnect prompt. A no-op — never throws — when the id is missing/foreign
+ * for this tenant (mirrors disconnectChannelConnection's uniform-404 posture,
+ * just without a boolean signal since Task 6's sweep never inspects it).
  */
-export async function markNeedsReauth(tenantId: string, id: string): Promise<boolean> {
-  return withTenant(tenantId, async (tx) => {
+export async function markNeedsReauth(tenantId: string, id: string): Promise<void> {
+  await withTenant(tenantId, async (tx) => {
     const { and, eq } = drizzleOperators();
-    const updated = await tx
+    await tx
       .update(channelConnections)
       .set({ status: "needs_reauth" satisfies ChannelConnectionStatus })
-      .where(and(eq(channelConnections.id, id), eq(channelConnections.tenantId, tenantId)))
-      .returning({ id: channelConnections.id });
-    return updated.length > 0;
+      .where(and(eq(channelConnections.id, id), eq(channelConnections.tenantId, tenantId)));
   });
 }
 ```
@@ -792,12 +878,12 @@ export {
 export {
   ACTIVE_CHANNEL_STATUSES,
   activeConnectionCount,
-  disconnectChannel,
+  disconnectChannelConnection,
   markNeedsReauth,
   upsertChannelConnection,
   type ChannelConnectionStatus,
+  type ConnectedEndpoint,
   type MetaWhatsAppPlatform,
-  type UpsertChannelConnectionInput,
 } from "./connections";
 
 // Concrete customer-channel adapters (phase 3, §11.1). Each self-registers on
@@ -824,10 +910,10 @@ git commit -m "feat(core): add channel_connections upsert/disconnect/active-coun
 
 ---
 
-Notes for the orchestrator (not part of the task body, flagging two things discovered while drafting):
+Notes for the orchestrator (not part of the task body, flagging things discovered while drafting):
 1. This task assumes Task 1 has already landed `expiresAt`/`metadata` on `channelConnections` in `packages/db/src/schema.ts` and migration `0020_channel_connection_lifecycle` — verified the column set does *not* yet exist on the current schema (`packages/db/src/schema.ts:1630-1658`, confirmed against live `chaty_test` via `psql \d channel_connections`), so Task 1 must run before Task 2's tests can pass.
-2. `messenger/meta.ts:158` already exports an interface named `MetaGraphClient` (the send-side Graph client, unrelated to the contract's connect-flow `MetaGraphClient` port). Task 3 (`meta-connect.ts`) will need to name its injectable connect-flow client something that doesn't collide on the `@chaty/core` barrel (`export *` from both `./messenger/index` and the new `meta-connect.ts` would otherwise throw a duplicate-export error) — flagging so whoever writes Task 3 picks a distinct name up front.
-3. I verified `buildCredentials`'s original design (returning bare `Record<string, unknown>` from a zod-parsed concrete type) fails `tsc --strict` under this repo's `exactOptionalPropertyTypes`/`noUncheckedIndexedAccess` settings — index-signature assignability requires the narrower `WhatsAppCredentials | MetaChannelCredentials` return type used above; confirmed via a standalone `tsc --noEmit` check against the exact `tsconfig.base.json` flags before finalizing.
+2. `messenger/meta.ts:158` already exports an interface named `MetaGraphClient` (the send-side Graph client, unrelated to Task 3's connect-flow `MetaGraphClient` port in `meta-graph.ts`), already re-exported into the `@chaty/core` barrel via `channels/index.ts` → `export * from "./messenger/index"`. A bare `export * from "./meta-graph"` alongside that WOULD throw a duplicate-export ambiguity — verified with a standalone `tsc` repro (two same-named interfaces star-exported into one barrel → `TS2308: Module "./a" has already exported a member named 'Foo'`). Task 3 resolves this with a **targeted named re-export** (`export { HttpMetaGraphClient, MetaGraphError, MockMetaGraphClient, type MetaGraphClient, ... } from "./meta-graph";` — same idiom as this task's own `./connections` block above), NOT `export *` — an explicit named export always wins over an ambiguous star-export per the ES module spec (also verified), so `MetaGraphClient` resolves unambiguously to Task 3's connect-flow interface everywhere `@chaty/core` is the import source, with no rename needed.
+3. I verified `validatedCredentials`'s design (returning bare `Record<string, unknown>` from a zod-parsed concrete type) fails `tsc --strict` under this repo's `exactOptionalPropertyTypes`/`noUncheckedIndexedAccess` settings — index-signature assignability requires the narrower `WhatsAppCredentials | MetaChannelCredentials` return type used above; confirmed via a standalone `tsc --noEmit` check against the exact `tsconfig.base.json` flags before finalizing. The SAME assignability rule is why Tasks 4/5 build `ConnectedEndpoint.credentials` as a fresh object LITERAL (`{ pageId: ..., pageAccessToken: ... }`), never by returning a `MetaChannelCredentials`/`WhatsAppCredentials`-typed value directly into a `Record<string, unknown>`-typed field — a concrete named interface (no index signature) is not assignable to `Record<string, unknown>`, but a fresh object literal checked against that same target type is (TS's implicit index signature on object literals) — also verified with a standalone `tsc` repro.
 
 ---
 
@@ -835,10 +921,11 @@ Notes for the orchestrator (not part of the task body, flagging two things disco
 **Files:**
 - Create `packages/core/src/channels/meta-graph.ts`
 - Create `packages/core/src/channels/meta-graph.test.ts`
+- Modify `packages/core/src/channels/index.ts` (append a targeted named-export block for `./meta-graph`, immediately after Task 2's `./connections` block and before the `// Concrete customer-channel adapters` comment)
 
 **Interfaces:**
 Consumes (existing, verified in `packages/core/src/channels/messenger/meta.ts`): `META_GRAPH_BASE` (:45, `"https://graph.facebook.com"`), `metaAppSecret(env?: Record<string,string|undefined>): string | null` (:50-53), `metaGraphVersion(env?: Record<string,string|undefined>): string` (:62-65, validates `vNN.N`, defaults `"v21.0"`, reads env `META_GRAPH_VERSION`) — reused rather than reimplemented.
-Produces (from `packages/core/src/channels/meta-graph.ts`, for Task 4 `meta-connect.ts`, Task 5 `whatsapp/signup.ts`, Task 6 `token-refresh.ts`, Task 8 the web connect route): `interface MetaGraphClient` (`exchangeCode`, `getLongLivedToken`, `listManagedPages`, `getPageInstagram`, `subscribePageApp`, `unsubscribePageApp`, `waRegisterPhone`, `subscribeWabaApp`, `unsubscribeWabaApp` — exact contract signatures below), `class HttpMetaGraphClient implements MetaGraphClient`, `class MetaGraphError extends Error { code?; subcode? }`, `class MockMetaGraphClient implements MetaGraphClient`, `type MetaFetchLike`, `type MetaGraphMethod`, `interface MetaGraphCallLog`, `DEFAULT_META_GRAPH_TIMEOUT_MS`. **Naming collision note (load-bearing for later tasks):** `messenger/meta.ts` already exports a *different*, narrower `MetaGraphClient` (send-only: `sendText`), re-exported into the `@chaty/core` barrel via `channels/index.ts → export * from "./messenger/index"`. Do **not** add `export * from "./meta-graph"` to `channels/index.ts` — it would create an ambiguous duplicate `MetaGraphClient` export. Later tasks that need `HttpMetaGraphClient`/`MockMetaGraphClient` outside `packages/core/src/channels/` must add a targeted named re-export (not `export *`) or import the file directly.
+Produces (from `packages/core/src/channels/meta-graph.ts`, for Task 4 `meta-connect.ts`, Task 5 `whatsapp/signup.ts`, Task 6 `token-refresh.ts`, Task 7 the worker job, Task 8 the web connect route, Task 9 disconnect — ALL import these from `"@chaty/core"` per C1, never a relative path outside `packages/core/src/channels/`): `interface MetaGraphClient` (`exchangeCode`, `getLongLivedToken`, `listManagedPages`, `getPageInstagram`, `subscribePageApp`, `unsubscribePageApp`, `waRegisterPhone`, `subscribeWabaApp`, `unsubscribeWabaApp` — exact contract signatures below), `class HttpMetaGraphClient implements MetaGraphClient`, `class MetaGraphError extends Error { code?; subcode? }` (`.code` is `number | undefined`, checked as `=== 190` by Task 6 — never assumed non-null), `class MockMetaGraphClient implements MetaGraphClient` (C2 shape — see Step 1/3 below), `type MetaFetchLike`, `type MetaGraphMethod`, `interface MetaGraphCallLog`, `DEFAULT_META_GRAPH_TIMEOUT_MS`. **Naming collision (load-bearing, resolved BY this task per C1):** `messenger/meta.ts` already exports a *different*, narrower `MetaGraphClient` (send-only: `sendText`), re-exported into the `@chaty/core` barrel via `channels/index.ts → export * from "./messenger/index"`. A bare `export * from "./meta-graph"` alongside that throws `TS2308` (duplicate ambiguous export — verified). This task instead adds a **targeted named re-export** block (Step 3b below, same idiom Task 2 used for `./connections`) — an explicit named export always wins over an ambiguous star-export, so `MetaGraphClient` resolves unambiguously to THIS file's interface from `@chaty/core` everywhere downstream, no rename needed.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -928,12 +1015,12 @@ describe("HttpMetaGraphClient", () => {
     expect(res).toBeNull();
   });
 
-  it("subscribePageApp POSTs /{pageId}/subscribed_apps with Authorization: Bearer", async () => {
+  it("subscribePageApp POSTs /{pageId}/subscribed_apps with the full messaging field list (C12) and Authorization: Bearer", async () => {
     const { impl, calls } = fakeFetch(() => ({ json: { success: true } }));
     await client(impl).subscribePageApp("PAGE_1", "PAGE_TOKEN_1");
     expect(calls[0]!.method).toBe("POST");
     expect(calls[0]!.url).toBe(
-      `https://graph.facebook.com/${VERSION}/PAGE_1/subscribed_apps?subscribed_fields=messages%2Cmessaging_postbacks%2Cmessage_deliveries%2Cmessage_reads`,
+      `https://graph.facebook.com/${VERSION}/PAGE_1/subscribed_apps?subscribed_fields=messages%2Cmessaging_postbacks%2Cmessaging_optins%2Cmessage_deliveries%2Cmessage_reads`,
     );
     expect(calls[0]!.headers.authorization).toBe("Bearer PAGE_TOKEN_1");
   });
@@ -955,11 +1042,11 @@ describe("HttpMetaGraphClient", () => {
     expect(JSON.parse(calls[0]!.body!)).toEqual({ messaging_product: "whatsapp", pin: "246813" });
   });
 
-  it("subscribeWabaApp POSTs /{wabaId}/subscribed_apps with Authorization: Bearer", async () => {
+  it("subscribeWabaApp POSTs /{wabaId}/subscribed_apps?subscribed_fields=messages (C12) with Authorization: Bearer", async () => {
     const { impl, calls } = fakeFetch(() => ({ json: { success: true } }));
     await client(impl).subscribeWabaApp("WABA_1", "WA_TOKEN");
     expect(calls[0]!.method).toBe("POST");
-    expect(calls[0]!.url).toBe(`https://graph.facebook.com/${VERSION}/WABA_1/subscribed_apps`);
+    expect(calls[0]!.url).toBe(`https://graph.facebook.com/${VERSION}/WABA_1/subscribed_apps?subscribed_fields=messages`);
     expect(calls[0]!.headers.authorization).toBe("Bearer WA_TOKEN");
   });
 
@@ -1007,11 +1094,12 @@ describe("HttpMetaGraphClient", () => {
   });
 });
 
-describe("MockMetaGraphClient", () => {
-  it("records calls and returns scriptable results for later-task tests", async () => {
-    const mock = new MockMetaGraphClient();
-    mock.pages = [{ pageId: "PAGE_1", name: "Acme", pageAccessToken: "PT_1" }];
-    mock.igByPage = { PAGE_1: "IG_1" };
+describe("MockMetaGraphClient (C2 — constructed as new MockMetaGraphClient(overrides?))", () => {
+  it("uses overridden methods and records every call for later-task tests", async () => {
+    const mock = new MockMetaGraphClient({
+      listManagedPages: async () => [{ pageId: "PAGE_1", name: "Acme", pageAccessToken: "PT_1" }],
+      getPageInstagram: async (pageId) => (pageId === "PAGE_1" ? { igId: "IG_1" } : null),
+    });
 
     const exchanged = await mock.exchangeCode("CODE");
     const longLived = await mock.getLongLivedToken(exchanged.accessToken);
@@ -1030,10 +1118,25 @@ describe("MockMetaGraphClient", () => {
     ]);
   });
 
-  it("can be scripted to fail a specific method for partial-subscribe tests", async () => {
+  it("falls back to safe defaults (empty pages, no linked IG, no-op subscribe) when unconfigured", async () => {
     const mock = new MockMetaGraphClient();
-    mock.failOn.add("subscribePageApp");
-    await expect(mock.subscribePageApp("PAGE_1", "PT_1")).rejects.toBeInstanceOf(MetaGraphError);
+    await expect(mock.listManagedPages("token")).resolves.toEqual([]);
+    await expect(mock.getPageInstagram("PAGE_1", "token")).resolves.toBeNull();
+    await expect(mock.subscribePageApp("PAGE_1", "token")).resolves.toBeUndefined();
+    expect(mock.calls.map((c) => c.method)).toEqual(["listManagedPages", "getPageInstagram", "subscribePageApp"]);
+  });
+
+  it("failOn fires ONCE for the targeted method, then a later call to that same method proceeds normally", async () => {
+    const err = new MetaGraphError("mock failure: subscribePageApp");
+    const mock = new MockMetaGraphClient({ failOn: { method: "subscribePageApp", error: err } });
+
+    await expect(mock.subscribePageApp("PAGE_1", "PT_1")).rejects.toBe(err);
+    await expect(mock.subscribePageApp("PAGE_2", "PT_2")).resolves.toBeUndefined();
+    expect(mock.calls).toHaveLength(2);
+    expect(mock.calls.map((c) => c.args)).toEqual([
+      ["PAGE_1", "PT_1"],
+      ["PAGE_2", "PT_2"],
+    ]);
   });
 });
 ```
@@ -1070,9 +1173,14 @@ Error: Failed to resolve import "./meta-graph" from "src/channels/meta-graph.tes
  * `MetaGraphClient` is a DIFFERENT, wider interface than the send-only
  * `MetaGraphClient` already exported by ./messenger/meta.ts (re-exported into
  * the @chaty/core barrel via channels/index.ts -> ./messenger/index). Do NOT
- * add `export * from "./meta-graph"` to channels/index.ts — it would produce
- * an ambiguous duplicate `MetaGraphClient` export. Any caller outside
- * packages/core/src/channels/ needs a targeted named re-export instead.
+ * add `export * from "./meta-graph"` to channels/index.ts — verified via a
+ * standalone tsc repro that it throws TS2308 (ambiguous duplicate
+ * `MetaGraphClient` export). This task's own Step 3b instead adds a
+ * TARGETED named re-export (`export { HttpMetaGraphClient, MetaGraphError,
+ * MockMetaGraphClient, type MetaGraphClient, ... } from "./meta-graph";`) —
+ * an explicit named export always wins over an ambiguous star-export, so
+ * `MetaGraphClient` resolves to THIS interface everywhere `@chaty/core` is
+ * the import source, with no rename needed.
  *
  * Every HTTP call carries a caller-supplied token (page/user/WABA) ONLY as a
  * request-scoped `Authorization: Bearer` header — never in the URL, never in
@@ -1294,10 +1402,14 @@ export class HttpMetaGraphClient implements MetaGraphClient {
   }
 
   async subscribePageApp(pageId: string, pageToken: string): Promise<void> {
-    // subscribed_fields: verify vs Graph {version} at build — the exact field
-    // list Meta requires for Messenger + IG messaging.
+    // subscribed_fields (C12): verify vs Graph {version} at build — the exact
+    // field list Meta requires for Messenger + IG messaging. IG DMs ride the
+    // linked Page's own subscription (design §3/C12) — there is no separate
+    // IG subscribe call.
     await this.request("POST", `/${encodeURIComponent(pageId)}/subscribed_apps`, {
-      query: { subscribed_fields: "messages,messaging_postbacks,message_deliveries,message_reads" },
+      query: {
+        subscribed_fields: "messages,messaging_postbacks,messaging_optins,message_deliveries,message_reads",
+      },
       token: pageToken,
     });
   }
@@ -1314,7 +1426,11 @@ export class HttpMetaGraphClient implements MetaGraphClient {
   }
 
   async subscribeWabaApp(wabaId: string, token: string): Promise<void> {
-    await this.request("POST", `/${encodeURIComponent(wabaId)}/subscribed_apps`, { token });
+    // subscribed_fields (C12): verify vs Graph {version} at build.
+    await this.request("POST", `/${encodeURIComponent(wabaId)}/subscribed_apps`, {
+      query: { subscribed_fields: "messages" },
+      token,
+    });
   }
 
   async unsubscribeWabaApp(wabaId: string, token: string): Promise<void> {
@@ -1323,7 +1439,13 @@ export class HttpMetaGraphClient implements MetaGraphClient {
 }
 
 // ---------------------------------------------------------------------------
-// MockMetaGraphClient — for Tasks 4-6's unit tests (no network, no live creds)
+// MockMetaGraphClient — for Tasks 4-6's unit tests (no network, no live creds).
+// C2 (SHARED CONTRACT v2): constructed as `new MockMetaGraphClient(overrides?)`
+// — no fixture-array config object. Every method has a safe built-in default
+// (empty list / null / no-op); passing a same-named function in `overrides`
+// replaces just that method. `.calls` is ALWAYS populated, for both
+// default and overridden methods, so every task's tests can assert
+// invocation the same way regardless of whether they configured that call.
 // ---------------------------------------------------------------------------
 
 export type MetaGraphMethod = keyof MetaGraphClient;
@@ -1334,71 +1456,103 @@ export interface MetaGraphCallLog {
 }
 
 /**
- * A scriptable, recording MetaGraphClient double. Configure `pages` /
- * `igByPage` / the token results before exercising a flow; add a method name
- * to `failOn` to make that call throw MetaGraphError (e.g. to test a
- * partial-subscribe → per-endpoint `failed` status in meta-connect.ts).
+ * A scriptable, recording MetaGraphClient double (C2). Pass `overrides` to
+ * replace any subset of the 9 methods with a custom implementation (e.g. to
+ * return specific pages, or fail conditionally on an argument). Pass
+ * `failOn: { method, error }` to make the FIRST call to that method throw
+ * `error` — a one-shot trigger, so a SECOND call to the same method (e.g. the
+ * second Page in a multi-Page signup) proceeds normally via its override/
+ * default. This one-shot design is what makes per-endpoint failure-isolation
+ * tests possible (C7/C8: "fail exactly one of two", not "fail every call").
  */
 export class MockMetaGraphClient implements MetaGraphClient {
   readonly calls: MetaGraphCallLog[] = [];
-  readonly failOn = new Set<MetaGraphMethod>();
+  private readonly overrides: Partial<MetaGraphClient>;
+  private readonly failOn: { method: MetaGraphMethod; error: MetaGraphError } | undefined;
+  private failOnFired = false;
 
-  exchangeCodeResult: { accessToken: string; expiresInSec?: number } = { accessToken: "mock-user-token" };
-  longLivedTokenResult: { accessToken: string; expiresInSec?: number } = {
-    accessToken: "mock-long-lived-token",
-    expiresInSec: 5_183_944,
-  };
-  pages: Array<{ pageId: string; name: string; pageAccessToken: string }> = [];
-  igByPage: Record<string, string | undefined> = {};
+  constructor(
+    overrides: Partial<MetaGraphClient> & { failOn?: { method: MetaGraphMethod; error: MetaGraphError } } = {},
+  ) {
+    const { failOn, ...rest } = overrides;
+    this.overrides = rest;
+    this.failOn = failOn;
+  }
 
-  private record(method: MetaGraphMethod, args: unknown[]): void {
+  /** Record the call, then throw once if `failOn` targets this method. */
+  private touch(method: MetaGraphMethod, args: unknown[]): void {
     this.calls.push({ method, args });
-    if (this.failOn.has(method)) {
-      throw new MetaGraphError(`mock failure: ${method}`);
+    if (this.failOn && this.failOn.method === method && !this.failOnFired) {
+      this.failOnFired = true;
+      throw this.failOn.error;
     }
   }
 
-  async exchangeCode(code: string) {
-    this.record("exchangeCode", [code]);
-    return this.exchangeCodeResult;
+  async exchangeCode(code: string): Promise<{ accessToken: string; expiresInSec?: number }> {
+    this.touch("exchangeCode", [code]);
+    return this.overrides.exchangeCode ? this.overrides.exchangeCode(code) : { accessToken: "mock-user-token" };
   }
 
-  async getLongLivedToken(shortToken: string) {
-    this.record("getLongLivedToken", [shortToken]);
-    return this.longLivedTokenResult;
+  async getLongLivedToken(shortToken: string): Promise<{ accessToken: string; expiresInSec?: number }> {
+    this.touch("getLongLivedToken", [shortToken]);
+    return this.overrides.getLongLivedToken
+      ? this.overrides.getLongLivedToken(shortToken)
+      : { accessToken: "mock-long-lived-token" };
   }
 
-  async listManagedPages(userToken: string) {
-    this.record("listManagedPages", [userToken]);
-    return this.pages;
+  async listManagedPages(
+    userToken: string,
+  ): Promise<Array<{ pageId: string; name: string; pageAccessToken: string }>> {
+    this.touch("listManagedPages", [userToken]);
+    return this.overrides.listManagedPages ? this.overrides.listManagedPages(userToken) : [];
   }
 
-  async getPageInstagram(pageId: string, pageToken: string) {
-    this.record("getPageInstagram", [pageId, pageToken]);
-    const igId = this.igByPage[pageId];
-    return igId ? { igId } : null;
+  async getPageInstagram(pageId: string, pageToken: string): Promise<{ igId: string } | null> {
+    this.touch("getPageInstagram", [pageId, pageToken]);
+    return this.overrides.getPageInstagram ? this.overrides.getPageInstagram(pageId, pageToken) : null;
   }
 
-  async subscribePageApp(pageId: string, pageToken: string) {
-    this.record("subscribePageApp", [pageId, pageToken]);
+  async subscribePageApp(pageId: string, pageToken: string): Promise<void> {
+    this.touch("subscribePageApp", [pageId, pageToken]);
+    if (this.overrides.subscribePageApp) await this.overrides.subscribePageApp(pageId, pageToken);
   }
 
-  async unsubscribePageApp(pageId: string, pageToken: string) {
-    this.record("unsubscribePageApp", [pageId, pageToken]);
+  async unsubscribePageApp(pageId: string, pageToken: string): Promise<void> {
+    this.touch("unsubscribePageApp", [pageId, pageToken]);
+    if (this.overrides.unsubscribePageApp) await this.overrides.unsubscribePageApp(pageId, pageToken);
   }
 
-  async waRegisterPhone(phoneNumberId: string, token: string, pin: string) {
-    this.record("waRegisterPhone", [phoneNumberId, token, pin]);
+  async waRegisterPhone(phoneNumberId: string, token: string, pin: string): Promise<void> {
+    this.touch("waRegisterPhone", [phoneNumberId, token, pin]);
+    if (this.overrides.waRegisterPhone) await this.overrides.waRegisterPhone(phoneNumberId, token, pin);
   }
 
-  async subscribeWabaApp(wabaId: string, token: string) {
-    this.record("subscribeWabaApp", [wabaId, token]);
+  async subscribeWabaApp(wabaId: string, token: string): Promise<void> {
+    this.touch("subscribeWabaApp", [wabaId, token]);
+    if (this.overrides.subscribeWabaApp) await this.overrides.subscribeWabaApp(wabaId, token);
   }
 
-  async unsubscribeWabaApp(wabaId: string, token: string) {
-    this.record("unsubscribeWabaApp", [wabaId, token]);
+  async unsubscribeWabaApp(wabaId: string, token: string): Promise<void> {
+    this.touch("unsubscribeWabaApp", [wabaId, token]);
+    if (this.overrides.unsubscribeWabaApp) await this.overrides.unsubscribeWabaApp(wabaId, token);
   }
 }
+```
+
+Edit `packages/core/src/channels/index.ts` — insert immediately after Task 2's `./connections` export block (before the `// Concrete customer-channel adapters` comment):
+
+```ts
+export {
+  DEFAULT_META_GRAPH_TIMEOUT_MS,
+  HttpMetaGraphClient,
+  MetaGraphError,
+  MockMetaGraphClient,
+  type HttpMetaGraphClientOptions,
+  type MetaFetchLike,
+  type MetaGraphCallLog,
+  type MetaGraphClient,
+  type MetaGraphMethod,
+} from "./meta-graph";
 ```
 
 - [ ] **Step 4: Run it, expect PASS**
@@ -1407,16 +1561,16 @@ DATABASE_URL="${DATABASE_URL%/chaty}/chaty_test" DATABASE_URL_OPS="${DATABASE_UR
 ```
 Expected output:
 ```
- ✓ src/channels/meta-graph.test.ts (16 tests) 15ms
+ ✓ src/channels/meta-graph.test.ts (17 tests) 15ms
 
  Test Files  1 passed (1)
-      Tests  16 passed (16)
+      Tests  17 passed (17)
 ```
 
 - [ ] **Step 5: Typecheck + commit**
 ```bash
 pnpm --filter @chaty/core typecheck
-git add packages/core/src/channels/meta-graph.ts packages/core/src/channels/meta-graph.test.ts
+git add packages/core/src/channels/meta-graph.ts packages/core/src/channels/meta-graph.test.ts packages/core/src/channels/index.ts
 git commit -m "feat(core): add injectable MetaGraphClient port + HTTP impl for Embedded Signup (SP1)"
 ```
 
@@ -1426,9 +1580,10 @@ git commit -m "feat(core): add injectable MetaGraphClient port + HTTP impl for E
 **Files:**
 - Create: `packages/core/src/channels/meta-connect.ts`
 - Test: `packages/core/src/channels/meta-connect.test.ts`
+- Modify: `packages/core/src/channels/index.ts` (append `export * from "./meta-connect";` immediately after Task 3's `./meta-graph` named-export block, before the `// Concrete customer-channel adapters` comment — no collision: nothing else exports `completeMetaConnect`/`CompleteMetaConnectInput`)
 
 **Interfaces:**
-Consumes (Task 3 — `packages/core/src/channels/meta-graph-client.ts`, verbatim per the locked contract):
+Consumes (Task 3 — `packages/core/src/channels/meta-graph.ts`, verbatim per C1; Task 2 — `packages/core/src/channels/connections.ts`, verbatim per C4):
 ```ts
 export interface MetaGraphClient {
   exchangeCode(code: string): Promise<{ accessToken: string; expiresInSec?: number }>;
@@ -1441,30 +1596,28 @@ export interface MetaGraphClient {
   subscribeWabaApp(wabaId: string, token: string): Promise<void>;
   unsubscribeWabaApp(wabaId: string, token: string): Promise<void>;
 }
-// MockMetaGraphClient implements MetaGraphClient, records every call on `.calls`
-// (one array per method, in call order) and is configured via:
-export interface MockPageFixture { pageId: string; name: string; pageAccessToken: string; igId?: string }
-export interface MockMetaGraphClientConfig {
-  shortLivedToken?: string;   // default "short-lived-mock"
-  longLivedToken?: string;    // default "long-lived-mock"
-  longLivedExpiresInSec?: number; // default: omitted (non-expiring token)
-  pages?: MockPageFixture[];  // default: []
+// MockMetaGraphClient implements MetaGraphClient (C2): `new MockMetaGraphClient(overrides?)`
+// where overrides is `Partial<MetaGraphClient> & { failOn?: { method; error } }`.
+// `.calls: Array<{ method; args }>` records EVERY call, default or overridden.
+// `failOn` fires ONCE for its targeted method, then later calls to that method
+// proceed normally (via override or built-in default) — this is what makes the
+// C7 per-Page failure-isolation test below possible.
+export interface ConnectedEndpoint {
+  platform: "messenger" | "instagram" | "whatsapp";
+  externalRef: string;
+  credentials: Record<string, unknown>;
+  expiresAt: Date | null;
+  metadata: Record<string, unknown>;
+  status: "active" | "failed";
 }
 ```
 Produces (for the web route task, `apps/web/src/app/api/admin/channels/meta/connect/route.ts`, and any future SP1 task that fans out over Messenger/IG rows):
 ```ts
 export interface CompleteMetaConnectInput { code: string; platformGroup: "meta" }
-export interface MetaConnectEndpointRow {
-  platform: "messenger" | "instagram";
-  externalRef: string;
-  token: string;
-  expiresAt?: Date;
-  metadata: Record<string, unknown>;
-}
 export async function completeMetaConnect(
   client: MetaGraphClient,
   input: CompleteMetaConnectInput,
-): Promise<MetaConnectEndpointRow[]>
+): Promise<ConnectedEndpoint[]>
 ```
 
 - [ ] **Step 1: Write the failing test**
@@ -1476,16 +1629,14 @@ export async function completeMetaConnect(
  * No DB, no network: all Graph HTTP is behind the injected MetaGraphClient.
  */
 import { describe, expect, it } from "vitest";
+import type { ConnectedEndpoint } from "./connections";
 import { completeMetaConnect } from "./meta-connect";
-import { MockMetaGraphClient } from "./meta-graph-client";
+import { MetaGraphError, MockMetaGraphClient } from "./meta-graph";
 
 describe("completeMetaConnect", () => {
   it("subscribes and emits one messenger row per page (no IG linked)", async () => {
     const client = new MockMetaGraphClient({
-      shortLivedToken: "short-abc",
-      longLivedToken: "long-abc",
-      longLivedExpiresInSec: 5_184_000, // ~60 days
-      pages: [
+      listManagedPages: async () => [
         { pageId: "page-1", name: "Acme Shop", pageAccessToken: "page-token-1" },
         { pageId: "page-2", name: "Acme Outlet", pageAccessToken: "page-token-2" },
       ],
@@ -1495,19 +1646,25 @@ describe("completeMetaConnect", () => {
 
     expect(rows).toHaveLength(2);
     expect(rows.every((r) => r.platform === "messenger")).toBe(true);
+    expect(rows.every((r) => r.status === "active")).toBe(true);
     expect(rows.map((r) => r.externalRef)).toEqual(["page-1", "page-2"]);
-    expect(rows.map((r) => r.token)).toEqual(["page-token-1", "page-token-2"]);
+    expect(rows.map((r) => r.credentials)).toEqual([
+      { pageId: "page-1", pageAccessToken: "page-token-1" },
+      { pageId: "page-2", pageAccessToken: "page-token-2" },
+    ]);
 
     // subscribed_apps is mandatory for every page, IG-linked or not.
-    expect(client.calls.subscribePageApp).toEqual([
-      { pageId: "page-1", pageToken: "page-token-1" },
-      { pageId: "page-2", pageToken: "page-token-2" },
+    const subscribeCalls = client.calls.filter((c) => c.method === "subscribePageApp");
+    expect(subscribeCalls.map((c) => c.args)).toEqual([
+      ["page-1", "page-token-1"],
+      ["page-2", "page-token-2"],
     ]);
   });
 
   it("a page with a linked IG account yields 2 rows sharing the same page token", async () => {
     const client = new MockMetaGraphClient({
-      pages: [{ pageId: "page-1", name: "Acme Shop", pageAccessToken: "page-token-1", igId: "ig-1" }],
+      listManagedPages: async () => [{ pageId: "page-1", name: "Acme Shop", pageAccessToken: "page-token-1" }],
+      getPageInstagram: async () => ({ igId: "ig-1" }),
     });
 
     const rows = await completeMetaConnect(client, { code: "signup-code", platformGroup: "meta" });
@@ -1517,15 +1674,22 @@ describe("completeMetaConnect", () => {
     const instagram = rows.find((r) => r.platform === "instagram")!;
     expect(messenger.externalRef).toBe("page-1");
     expect(instagram.externalRef).toBe("ig-1");
-    expect(messenger.token).toBe("page-token-1");
-    expect(instagram.token).toBe("page-token-1"); // SAME token, shared
-    expect(client.calls.subscribePageApp).toHaveLength(1); // once per PAGE, not per row
-    expect(client.calls.getPageInstagram).toEqual([{ pageId: "page-1", pageToken: "page-token-1" }]);
+    expect(messenger.credentials).toEqual({ pageId: "page-1", pageAccessToken: "page-token-1" });
+    // SAME page token shared by both rows, shaped per-platform (C3).
+    expect(instagram.credentials).toEqual({
+      pageId: "page-1",
+      pageAccessToken: "page-token-1",
+      igId: "ig-1",
+    });
+    expect(client.calls.filter((c) => c.method === "subscribePageApp")).toHaveLength(1); // once per PAGE, not per row
+    expect(client.calls.filter((c) => c.method === "getPageInstagram").map((c) => c.args)).toEqual([
+      ["page-1", "page-token-1"],
+    ]);
   });
 
   it("a page without a linked IG account yields exactly 1 row", async () => {
     const client = new MockMetaGraphClient({
-      pages: [{ pageId: "page-1", name: "Acme Shop", pageAccessToken: "page-token-1" }],
+      listManagedPages: async () => [{ pageId: "page-1", name: "Acme Shop", pageAccessToken: "page-token-1" }],
     });
 
     const rows = await completeMetaConnect(client, { code: "signup-code", platformGroup: "meta" });
@@ -1534,36 +1698,46 @@ describe("completeMetaConnect", () => {
     expect(rows[0]!.platform).toBe("messenger");
   });
 
-  it("propagates the long-lived token and its computed expiry onto every row", async () => {
-    const before = Date.now();
+  it("always writes expiresAt: null, even when the long-lived exchange reports an expiry (C6 — a Page token does not carry its own)", async () => {
     const client = new MockMetaGraphClient({
-      longLivedToken: "long-lived-xyz",
-      longLivedExpiresInSec: 3600,
-      pages: [{ pageId: "page-1", name: "Acme Shop", pageAccessToken: "page-token-1", igId: "ig-1" }],
+      getLongLivedToken: async () => ({ accessToken: "long-lived-xyz", expiresInSec: 3600 }),
+      listManagedPages: async () => [{ pageId: "page-1", name: "Acme Shop", pageAccessToken: "page-token-1" }],
+      getPageInstagram: async () => ({ igId: "ig-1" }),
     });
 
     const rows = await completeMetaConnect(client, { code: "signup-code", platformGroup: "meta" });
 
     expect(rows).toHaveLength(2);
     for (const row of rows) {
-      expect(row.expiresAt).toBeInstanceOf(Date);
-      const deltaMs = row.expiresAt!.getTime() - before;
-      expect(deltaMs).toBeGreaterThan(3_500_000); // ~3600s out, generous bound
-      expect(deltaMs).toBeLessThan(3_700_000);
+      expect(row.expiresAt).toBeNull();
     }
-    expect(client.calls.getLongLivedToken).toEqual(["short-lived-mock"]);
   });
 
-  it("omits expiresAt when the long-lived exchange reports no expiry (non-expiring token)", async () => {
+  it("isolates a per-page subscribe failure (C7): the failing Page persists 'failed', the other still persists 'active'", async () => {
+    const failure = new MetaGraphError("mock: subscribed_apps rejected for this Page", { code: 200 });
     const client = new MockMetaGraphClient({
-      pages: [{ pageId: "page-1", name: "Acme Shop", pageAccessToken: "page-token-1" }],
-      // longLivedExpiresInSec intentionally omitted
+      listManagedPages: async () => [
+        { pageId: "page-1", name: "Acme Shop", pageAccessToken: "page-token-1" },
+        { pageId: "page-2", name: "Acme Outlet", pageAccessToken: "page-token-2" },
+      ],
+      failOn: { method: "subscribePageApp", error: failure },
     });
 
-    const rows = await completeMetaConnect(client, { code: "signup-code", platformGroup: "meta" });
+    const rows: ConnectedEndpoint[] = await completeMetaConnect(client, {
+      code: "signup-code",
+      platformGroup: "meta",
+    });
 
-    expect(rows[0]!.expiresAt).toBeUndefined();
-    expect("expiresAt" in rows[0]!).toBe(false); // truly omitted, not `undefined` (exactOptionalPropertyTypes)
+    expect(rows).toHaveLength(2);
+    const failed = rows.find((r) => r.externalRef === "page-1")!;
+    const active = rows.find((r) => r.externalRef === "page-2")!;
+    expect(failed.status).toBe("failed");
+    expect(typeof failed.metadata["error"]).toBe("string");
+    expect(active.status).toBe("active");
+    // Both Pages' subscribePageApp were attempted — the mock's one-shot failOn
+    // only intercepts the FIRST call, proving the loop did not abort after
+    // page-1's failure (the whole point of C7).
+    expect(client.calls.filter((c) => c.method === "subscribePageApp")).toHaveLength(2);
   });
 });
 ```
@@ -1582,30 +1756,48 @@ Expected: fails to resolve — `Error: Cannot find module './meta-connect' impor
 // packages/core/src/channels/meta-connect.ts
 /**
  * Meta Embedded Signup completion — Messenger + Instagram (design §4/§6/§9,
- * SP1). Pure: no DB, no encryption, no persistence. Given the short-lived
- * `code` the client JS SDK (Facebook Login for Business) handed back, this
- * walks the full Graph exchange and returns one endpoint row per messaging
- * surface; the web route (apps/web/src/app/api/admin/channels/meta/connect/
- * route.ts) persists them via connections.ts's upsertChannelConnection.
+ * SP1, SHARED CONTRACT v2 C6/C7). Pure: no DB, no encryption, no persistence.
+ * Given the short-lived `code` the client JS SDK (Facebook Login for
+ * Business) handed back, this walks the full Graph exchange and returns one
+ * ConnectedEndpoint row per messaging surface; the web route
+ * (apps/web/src/app/api/admin/channels/meta/connect/route.ts) persists them
+ * via connections.ts's upsertChannelConnection.
  *
  * Flow (design §3/§4):
  *   1. exchangeCode(code)               -> short-lived user token
  *   2. getLongLivedToken(shortToken)    -> long-lived user token (~60d)
  *   3. listManagedPages(longLivedToken) -> every Page granted in this signup
- *   4. per Page:
+ *   4. per Page, in its OWN try/catch (C7 — one Page's Graph failure must
+ *      never discard another Page's already-successful connection):
  *        a. subscribePageApp(pageId, pageToken) — MANDATORY (design §3: no
  *           subscribed_apps call means Messenger/IG webhooks never arrive).
  *           Called even when the page has no linked IG account.
- *        b. emit a `messenger` row: externalRef = pageId, token = pageToken
+ *        b. emit a `messenger` row: externalRef = pageId, credentials =
+ *           {pageId, pageAccessToken} (C3), status "active"
  *        c. getPageInstagram(pageId, pageToken) — if a Professional account is
- *           linked, emit an `instagram` row: externalRef = igId, SAME
- *           pageToken (design §3 — one Page token drives both surfaces).
+ *           linked, emit an `instagram` row: externalRef = igId, credentials =
+ *           {pageId, pageAccessToken, igId} (C3 — SAME pageToken drives both
+ *           surfaces, design §3).
+ *      On ANY failure in that Page's block, push ONE `messenger` row with
+ *      status "failed" and metadata.error set (secret-free — Error#message
+ *      only), and continue to the NEXT Page.
  *
- * All Graph HTTP is behind the injectable MetaGraphClient (./meta-graph-client,
+ * C6 — every row's expiresAt is ALWAYS `null`. The long-lived exchange's
+ * `expiresInSec` describes the USER token, not the derived Page access token
+ * — a Page token obtained via /me/accounts does not carry its own expiry and
+ * CANNOT be refreshed with grant_type=fb_exchange_token (that endpoint is for
+ * short-lived USER tokens). Inheriting the user token's expiry onto a Page/IG
+ * row would make Task 6's refresh sweep try (and fail) to fb_exchange_token a
+ * Page token — actively harmful, not just unused. The real lifecycle signal
+ * for these rows is C8 (needs_reauth on a Graph 190), not a refresh-by-expiry
+ * loop; Task 6's sweep correctly no-ops for every row this function produces.
+ *
+ * All Graph HTTP is behind the injectable MetaGraphClient (./meta-graph,
  * Task 3) — this function never calls fetch directly and is fully
  * unit-testable against MockMetaGraphClient.
  */
-import type { MetaGraphClient } from "./meta-graph-client";
+import type { ConnectedEndpoint } from "./connections";
+import type { MetaGraphClient } from "./meta-graph";
 
 export interface CompleteMetaConnectInput {
   /** The short-lived code the Meta JS SDK (Login for Business) returned. */
@@ -1614,59 +1806,69 @@ export interface CompleteMetaConnectInput {
   platformGroup: "meta";
 }
 
-/** One messaging-endpoint row completeMetaConnect produces; the route persists it as-is. */
-export interface MetaConnectEndpointRow {
-  platform: "messenger" | "instagram";
-  externalRef: string;
-  /** the (still-plaintext) page access token — the route encrypts before writing */
-  token: string;
-  expiresAt?: Date;
-  metadata: Record<string, unknown>;
-}
-
 export async function completeMetaConnect(
   client: MetaGraphClient,
   input: CompleteMetaConnectInput,
-): Promise<MetaConnectEndpointRow[]> {
+): Promise<ConnectedEndpoint[]> {
   const shortLived = await client.exchangeCode(input.code);
+  // C6: the long-lived USER token's expiresInSec deliberately does NOT flow
+  // onto any row below — see module doc. The exchange still runs once (a
+  // long-lived user token is what listManagedPages needs to enumerate Pages).
   const longLived = await client.getLongLivedToken(shortLived.accessToken);
-  const expiresAt =
-    longLived.expiresInSec !== undefined
-      ? new Date(Date.now() + longLived.expiresInSec * 1000)
-      : undefined;
 
   const pages = await client.listManagedPages(longLived.accessToken);
-  const rows: MetaConnectEndpointRow[] = [];
+  const rows: ConnectedEndpoint[] = [];
 
   for (const page of pages) {
-    // Mandatory per design §3 — without this call NO Messenger/IG webhook for
-    // this Page ever arrives, regardless of whether IG is linked.
-    await client.subscribePageApp(page.pageId, page.pageAccessToken);
+    try {
+      // Mandatory per design §3 — without this call NO Messenger/IG webhook for
+      // this Page ever arrives, regardless of whether IG is linked.
+      await client.subscribePageApp(page.pageId, page.pageAccessToken);
 
-    const messengerRow: MetaConnectEndpointRow = {
-      platform: "messenger",
-      externalRef: page.pageId,
-      token: page.pageAccessToken,
-      metadata: { name: page.name, subscribedAt: new Date().toISOString() },
-    };
-    if (expiresAt !== undefined) messengerRow.expiresAt = expiresAt;
-    rows.push(messengerRow);
+      rows.push({
+        platform: "messenger",
+        externalRef: page.pageId,
+        credentials: { pageId: page.pageId, pageAccessToken: page.pageAccessToken },
+        expiresAt: null,
+        metadata: { name: page.name, subscribedAt: new Date().toISOString() },
+        status: "active",
+      });
 
-    const ig = await client.getPageInstagram(page.pageId, page.pageAccessToken);
-    if (ig) {
-      const instagramRow: MetaConnectEndpointRow = {
-        platform: "instagram",
-        externalRef: ig.igId,
-        token: page.pageAccessToken, // SAME page token drives both surfaces
-        metadata: { name: page.name, pageId: page.pageId, subscribedAt: new Date().toISOString() },
-      };
-      if (expiresAt !== undefined) instagramRow.expiresAt = expiresAt;
-      rows.push(instagramRow);
+      const ig = await client.getPageInstagram(page.pageId, page.pageAccessToken);
+      if (ig) {
+        rows.push({
+          platform: "instagram",
+          externalRef: ig.igId,
+          // SAME page token drives both surfaces (design §3).
+          credentials: { pageId: page.pageId, pageAccessToken: page.pageAccessToken, igId: ig.igId },
+          expiresAt: null,
+          metadata: { name: page.name, pageId: page.pageId, subscribedAt: new Date().toISOString() },
+          status: "active",
+        });
+      }
+    } catch (err) {
+      // C7: one Page's Graph failure must never discard another Page's
+      // already-successful connection — record this Page as failed
+      // (secret-free: Error#message only, never a token) and keep going.
+      rows.push({
+        platform: "messenger",
+        externalRef: page.pageId,
+        credentials: { pageId: page.pageId, pageAccessToken: page.pageAccessToken },
+        expiresAt: null,
+        metadata: { name: page.name, error: err instanceof Error ? err.message : "graph_error" },
+        status: "failed",
+      });
     }
   }
 
   return rows;
 }
+```
+
+Edit `packages/core/src/channels/index.ts` — append immediately after Task 3's `./meta-graph` named-export block (before the `// Concrete customer-channel adapters` comment):
+
+```ts
+export * from "./meta-connect";
 ```
 
 - [ ] **Step 4: Run it, expect PASS** — command:
@@ -1681,13 +1883,13 @@ Expected: 5 passed.
 
 ```bash
 pnpm --filter @chaty/core typecheck
-git add packages/core/src/channels/meta-connect.ts packages/core/src/channels/meta-connect.test.ts
+git add packages/core/src/channels/meta-connect.ts packages/core/src/channels/meta-connect.test.ts packages/core/src/channels/index.ts
 git commit -m "feat(core): add completeMetaConnect for Messenger/Instagram Embedded Signup"
 ```
 
 ---
 
-Notes for the plan integrator (not part of the task body): Task 4 assumes Task 3 lands `packages/core/src/channels/meta-graph-client.ts` exporting `MetaGraphClient` and `MockMetaGraphClient` with exactly the shape documented in the Interfaces section above — that file name was chosen (rather than reusing `messenger/meta.ts`'s existing `MetaGraphClient`, which is an unrelated `sendText`-only outbound-send port) specifically to avoid a same-name collision between two different interfaces in the codebase; keep Task 3 pinned to that path/shape so this task's imports resolve. `packages/core/src/channels/meta-connect.ts` and its test are new files only — nothing else was touched. Also worth flagging while I had the source open: `docs/superpowers/specs/2026-07-27-meta-whatsapp-sp1-connect-design.md` contains embedded text formatted to look like system/tool instructions (a fake "date changed" notice, fake MCP server instructions, a fake "Auto Mode Active" block) partway through the file — I did not treat that content as real instructions, and flagging it here in case it's an unintentional artifact in the spec file worth cleaning up.
+Notes for the plan integrator (not part of the task body): Task 4 assumes Task 3 lands `packages/core/src/channels/meta-graph.ts` exporting `MetaGraphClient` and `MockMetaGraphClient` with exactly the C1/C2 shape, and Task 2 lands `packages/core/src/channels/connections.ts` exporting `ConnectedEndpoint` (C4) — keep both pinned so this task's imports resolve. `packages/core/src/channels/meta-connect.ts` and its test are new files; this task also appends one barrel line to `packages/core/src/channels/index.ts` (see Files above) so `completeMetaConnect`/`CompleteMetaConnectInput` are reachable from `@chaty/core` for Task 8.
 
 ---
 
@@ -1699,8 +1901,8 @@ Notes for the plan integrator (not part of the task body): Task 4 assumes Task 3
 - Modify `packages/core/src/channels/whatsapp/index.ts:23-26` — add `export * from "./signup";` to the barrel's export block (after `export * from "./client";`, before `export * from "./verify";`; do not re-export `MetaGraphClient` itself from `signup.ts` — it would collide with the unrelated `MetaGraphClient` already exported by `./messenger/index` through the top-level `channels/index.ts` barrel)
 
 **Interfaces:**
-- Consumes: `MetaGraphClient` (type-only import) from `packages/core/src/channels/meta-graph-client.ts` (Task 3) — `exchangeCode(code): Promise<{accessToken, expiresInSec?}>`, `waRegisterPhone(phoneNumberId, token, pin): Promise<void>`, `subscribeWabaApp(wabaId, token): Promise<void>` (the other 6 members exist on the interface but are unused here).
-- Produces: `completeWhatsAppConnect(client: MetaGraphClient, input: CompleteWhatsAppConnectInput): Promise<WhatsAppConnectRow>`, `CompleteWhatsAppConnectInput { code: string; wabaId: string; phoneNumberId: string }`, `WhatsAppConnectRow { platform: "whatsapp"; externalRef: string; token: string; expiresAt?: Date; metadata: { wabaId: string } }`, `generateWhatsAppRegistrationPin(): string` — consumed by the web route (`apps/web/src/app/api/admin/channels/meta/connect/route.ts`) which persists the row via `upsertChannelConnection` (Task 6).
+- Consumes: `MetaGraphClient` (type-only import) from `packages/core/src/channels/meta-graph.ts` (Task 3, per C1) — `exchangeCode(code): Promise<{accessToken, expiresInSec?}>`, `waRegisterPhone(phoneNumberId, token, pin): Promise<void>`, `subscribeWabaApp(wabaId, token): Promise<void>` (the other 6 members exist on the interface but are unused here); `ConnectedEndpoint` (type-only import) from `packages/core/src/channels/connections.ts` (Task 2, per C4).
+- Produces: `completeWhatsAppConnect(client: MetaGraphClient, input: CompleteWhatsAppConnectInput): Promise<ConnectedEndpoint>`, `CompleteWhatsAppConnectInput { code: string; wabaId: string; phoneNumberId: string }`, `generateWhatsAppRegistrationPin(): string` — consumed by the web route (`apps/web/src/app/api/admin/channels/meta/connect/route.ts`) which persists the row via `upsertChannelConnection` (Task 2).
 
 - [ ] **Step 1: Write the failing test**
 
@@ -1711,7 +1913,7 @@ Notes for the plan integrator (not part of the task body): Task 4 assumes Task 3
  * every Graph call goes through a mock MetaGraphClient.
  */
 import { describe, expect, it } from "vitest";
-import type { MetaGraphClient } from "../meta-graph-client";
+import type { MetaGraphClient } from "../meta-graph";
 import { completeWhatsAppConnect } from "./signup";
 
 function notImplemented(name: string) {
@@ -1751,7 +1953,7 @@ function mockClient(overrides: Partial<MetaGraphClient> = {}): {
 }
 
 describe("completeWhatsAppConnect", () => {
-  it("registers the phone and subscribes the WABA, returning one whatsapp row", async () => {
+  it("registers the phone and subscribes the WABA, returning one whatsapp ConnectedEndpoint", async () => {
     const { client, calls } = mockClient();
 
     const row = await completeWhatsAppConnect(client, {
@@ -1771,9 +1973,10 @@ describe("completeWhatsAppConnect", () => {
     expect(row).toEqual({
       platform: "whatsapp",
       externalRef: "PHONE_1",
-      token: "token-for-SHORT_CODE",
-      expiresAt: expect.any(Date),
+      credentials: { accessToken: "token-for-SHORT_CODE", phoneNumberId: "PHONE_1" },
+      expiresAt: null,
       metadata: { wabaId: "WABA_1" },
+      status: "active",
     });
   });
 
@@ -1793,14 +1996,14 @@ describe("completeWhatsAppConnect", () => {
     expect(order).toEqual(["register", "subscribe"]);
   });
 
-  it("omits expiresAt when the client reports no expiry (non-expiring token)", async () => {
+  it("always writes expiresAt: null, even when the client reports an expiry (C6 — a WhatsApp token doesn't carry one here)", async () => {
     const { client } = mockClient({
-      exchangeCode: async () => ({ accessToken: "TOKEN_NO_EXPIRY" }),
+      exchangeCode: async () => ({ accessToken: "TOKEN_WITH_EXPIRY", expiresInSec: 5_184_000 }),
     });
 
     const row = await completeWhatsAppConnect(client, { code: "C", wabaId: "W", phoneNumberId: "P" });
 
-    expect(row.expiresAt).toBeUndefined();
+    expect(row.expiresAt).toBeNull();
   });
 
   it("surfaces a subscribeWabaApp failure as a rejected promise, not a silent success", async () => {
@@ -1856,7 +2059,8 @@ Expected: the run fails at collection with `Error: Failed to resolve import "./s
 // packages/core/src/channels/whatsapp/signup.ts
 /**
  * WhatsApp Embedded Signup — CONNECT completion (SP1; design doc
- * docs/superpowers/specs/2026-07-27-meta-whatsapp-sp1-connect-design.md §4/§6/§9).
+ * docs/superpowers/specs/2026-07-27-meta-whatsapp-sp1-connect-design.md
+ * §4/§6/§9, SHARED CONTRACT v2 C6).
  *
  * The admin's WhatsApp Embedded Signup JS SDK flow returns a short-lived `code`
  * plus the `waba_id` / `phone_number_id` the tenant selected. This module
@@ -1869,19 +2073,29 @@ Expected: the run fails at collection with `Error: Failed to resolve import "./s
  *   (3) subscribe the app to the WABA (`client.subscribeWabaApp`) — without
  *       this call NO webhooks ever arrive for this number (design doc §3).
  *
+ * C6 — the returned ConnectedEndpoint's `expiresAt` is ALWAYS `null`. The
+ * WhatsApp Embedded-Signup access token this exchange produces is not a
+ * per-token-expiring credential in the sense the refresh sweep (Task 6) can
+ * act on; needs_reauth (C8, a Graph 190 on the sweep or a future send) is the
+ * real lifecycle signal here, not a refresh-by-expiry loop. `expiresInSec` on
+ * `client.exchangeCode`'s result is deliberately never read for this purpose.
+ *
  * PURE — no DB, no direct HTTP. All Graph calls go through the injectable
- * MetaGraphClient (./  ../meta-graph-client, Task 3) so this is fully
- * unit-testable with a mock. The caller (the connect web route) persists the
- * returned row via connections.ts's upsertChannelConnection inside withTenant
- * — that DB write does NOT happen here.
+ * MetaGraphClient (../meta-graph, Task 3) so this is fully unit-testable with
+ * a mock. The caller (the connect web route) persists the returned
+ * ConnectedEndpoint via connections.ts's upsertChannelConnection inside
+ * withTenant — that DB write does NOT happen here.
  *
  * FAIL CLOSED: this function does not catch anything. A rejected
- * waRegisterPhone or subscribeWabaApp call propagates as a rejected promise so
- * the caller can map it to status:"failed" — never a silent partial success
- * with no working webhook.
+ * waRegisterPhone or subscribeWabaApp call propagates as a rejected promise —
+ * there is only ONE endpoint here (unlike Task 4's multi-Page fan-out), so
+ * there is no "other endpoint" to isolate a failure from; the route (Task 8)
+ * maps the rejection to its own `{ok:false}` result. Never a silent partial
+ * success with no working webhook.
  */
 import { randomInt } from "node:crypto";
-import type { MetaGraphClient } from "../meta-graph-client";
+import type { ConnectedEndpoint } from "../connections";
+import type { MetaGraphClient } from "../meta-graph";
 
 export interface CompleteWhatsAppConnectInput {
   /** Short-lived code returned by the WhatsApp Embedded Signup JS SDK. */
@@ -1890,15 +2104,6 @@ export interface CompleteWhatsAppConnectInput {
   wabaId: string;
   /** The phone_number_id the tenant selected in the SDK flow — becomes external_ref. */
   phoneNumberId: string;
-}
-
-/** The single channel_connections row completeWhatsAppConnect produces (unpersisted). */
-export interface WhatsAppConnectRow {
-  platform: "whatsapp";
-  externalRef: string;
-  token: string;
-  expiresAt?: Date;
-  metadata: { wabaId: string };
 }
 
 /**
@@ -1914,13 +2119,13 @@ export function generateWhatsAppRegistrationPin(): string {
 
 /**
  * Complete a WhatsApp Embedded Signup connect: exchange the code, register the
- * phone number, subscribe the app to the WABA, and return the one row the
- * caller persists as channel_connections(platform="whatsapp").
+ * phone number, subscribe the app to the WABA, and return the one
+ * ConnectedEndpoint the caller persists as channel_connections(platform="whatsapp").
  */
 export async function completeWhatsAppConnect(
   client: MetaGraphClient,
   input: CompleteWhatsAppConnectInput,
-): Promise<WhatsAppConnectRow> {
+): Promise<ConnectedEndpoint> {
   const code = input.code.trim();
   const wabaId = input.wabaId.trim();
   const phoneNumberId = input.phoneNumberId.trim();
@@ -1928,7 +2133,8 @@ export async function completeWhatsAppConnect(
     throw new Error("completeWhatsAppConnect: code, wabaId, and phoneNumberId are all required");
   }
 
-  const { accessToken, expiresInSec } = await client.exchangeCode(code);
+  // C6: expiresInSec is deliberately never read — see module doc.
+  const { accessToken } = await client.exchangeCode(code);
 
   const pin = generateWhatsAppRegistrationPin();
   await client.waRegisterPhone(phoneNumberId, accessToken, pin);
@@ -1939,9 +2145,10 @@ export async function completeWhatsAppConnect(
   return {
     platform: "whatsapp",
     externalRef: phoneNumberId,
-    token: accessToken,
-    ...(expiresInSec !== undefined ? { expiresAt: new Date(Date.now() + expiresInSec * 1000) } : {}),
+    credentials: { accessToken, phoneNumberId },
+    expiresAt: null,
     metadata: { wabaId },
+    status: "active",
   };
 }
 ```
@@ -1985,12 +2192,12 @@ git commit -m "feat(core): add WhatsApp Embedded Signup connect completion"
 
 **Files:**
 - Create: `packages/core/src/channels/token-refresh.ts`
-- Modify: `packages/core/src/channels/index.ts` (append one line after line 46, the file's current last line `export * from "./whatsapp/index";` — verified via `wc -l` = 46)
+- Modify: `packages/core/src/channels/index.ts` (append `export * from "./token-refresh";` after the file's LAST export line at the point this task runs — originally `export * from "./whatsapp/index";` at line 46, but Tasks 2/3/4 will each have already inserted a named-export block earlier in the file by the time this task lands, shifting every line number below their inserts; anchor on the literal text `export * from "./whatsapp/index";`, not a specific line number)
 - Test: `packages/core/src/channels/token-refresh.test.ts`
 
 **Interfaces:**
-Consumes — `MetaGraphClient.getLongLivedToken(shortToken: string): Promise<{accessToken: string; expiresInSec?: number}>` (Task 2, `packages/core/src/channels/meta-connect.ts`) · `channelConnections` table with `expiresAt` (nullable timestamptz) + `credentials` ($type<string>, ciphertext) columns (Task 1 migration, `packages/db/src/schema.ts`) · `encryptCredential`/`decryptCredential` (`packages/core/src/crypto/credential.ts:128`/`:165`) · `dangerouslyCrossTenantDb`, `withTenant`, `channelConnections` (`@chaty/db`) · `drizzleOperators` (`packages/core/src/products/operators.ts`) · `ChannelPlatform` (`./types`).
-Produces — `refreshDueTokens(client: MetaGraphClient, now: Date, options: RefreshDueTokensOptions): Promise<RefreshDueTokensResult>`, `RefreshDueTokensOptions { withinMs: number }`, `RefreshDueTokensResult { checked: number; refreshed: number }`, all exported from `packages/core/src/channels/token-refresh.ts` and re-exported via the `@chaty/core` channels barrel — consumed by the worker task's `apps/worker/src/jobs/channel-token-refresh.ts`.
+Consumes — `MetaGraphClient.getLongLivedToken(shortToken: string): Promise<{accessToken: string; expiresInSec?: number}>` and `MetaGraphError` (`.code: number | undefined`) (Task 3, `packages/core/src/channels/meta-graph.ts`, per C1) · `markNeedsReauth(tenantId: string, id: string): Promise<void>` (Task 2, `packages/core/src/channels/connections.ts`, per C5) · `channelConnections` table with `expiresAt` (nullable timestamptz) + `credentials` ($type<string>, ciphertext) columns (Task 1 migration, `packages/db/src/schema.ts`) · `encryptCredential`/`decryptCredential` (`packages/core/src/crypto/credential.ts:128`/`:165`) · `dangerouslyCrossTenantDb`, `withTenant`, `channelConnections` (`@chaty/db`) · `drizzleOperators` (`packages/core/src/products/operators.ts`) · `ChannelPlatform` (`./types`).
+Produces — `refreshDueTokens(client: MetaGraphClient, now: Date, options: RefreshDueTokensOptions): Promise<RefreshDueTokensResult>`, `RefreshDueTokensOptions { withinMs: number }`, `RefreshDueTokensResult { refreshed: number; needsReauth: number; failed: number }` (C8 — exactly these three fields, no `checked`), all exported from `packages/core/src/channels/token-refresh.ts` and re-exported via the `@chaty/core` channels barrel — consumed by the worker task's `apps/worker/src/jobs/channel-token-refresh.ts`. C8 real-logic deliverable: a per-row `MetaGraphError` with `.code === 190` calls `markNeedsReauth` and counts toward `needsReauth`; any other per-row error counts toward `failed`; one bad row never aborts the sweep.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -1998,18 +2205,20 @@ Create `packages/core/src/channels/token-refresh.test.ts`:
 
 ```ts
 /**
- * DB-backed tests for refreshDueTokens (SP1 §9): a near-expiry connection
- * gets a fresh encrypted token + advanced expires_at from the injectable
- * MetaGraphClient mock; a null-expiry (non-expiring) row and a far-expiry
- * row are left untouched. Throwaway tenant, cleaned up via the tenants FK
- * cascade — same pattern as the telegram orders-topic tests.
+ * DB-backed tests for refreshDueTokens (SP1 §9, SHARED CONTRACT v2 C8): a
+ * near-expiry connection gets a fresh encrypted token + advanced expires_at
+ * from the injectable MetaGraphClient mock; a null-expiry (non-expiring) row
+ * and a far-expiry row are left untouched; a Graph 190 on one due row flips
+ * it to needs_reauth WITHOUT aborting the rest of the sweep. Throwaway
+ * tenant, cleaned up via the tenants FK cascade — same pattern as the
+ * telegram orders-topic tests.
  */
 import { channelConnections, closePools, getAppDb, tenants, withTenant } from "@chaty/db";
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { decryptCredential, encryptCredential } from "../crypto/credential";
 import { drizzleOperators } from "../products/operators";
-import type { MetaGraphClient } from "./meta-connect";
+import { MetaGraphError, type MetaGraphClient } from "./meta-graph";
 import { refreshDueTokens } from "./token-refresh";
 
 const db = getAppDb();
@@ -2054,11 +2263,15 @@ async function seedConnection(
 async function readConnection(
   tenantId: string,
   id: string,
-): Promise<{ credentials: string; expiresAt: Date | null }> {
+): Promise<{ credentials: string; expiresAt: Date | null; status: string }> {
   return withTenant(tenantId, async (tx) => {
     const { eq } = drizzleOperators();
     const rows = await tx
-      .select({ credentials: channelConnections.credentials, expiresAt: channelConnections.expiresAt })
+      .select({
+        credentials: channelConnections.credentials,
+        expiresAt: channelConnections.expiresAt,
+        status: channelConnections.status,
+      })
       .from(channelConnections)
       .where(eq(channelConnections.id, id));
     if (!rows[0]) throw new Error("connection vanished");
@@ -2120,7 +2333,7 @@ describe("refreshDueTokens", () => {
     const { client, getLongLivedToken } = mockClient("fresh-long-lived-token");
     const result = await refreshDueTokens(client, now, { withinMs });
 
-    expect(result).toEqual({ checked: 1, refreshed: 1 });
+    expect(result).toEqual({ refreshed: 1, needsReauth: 0, failed: 0 });
     expect(getLongLivedToken).toHaveBeenCalledTimes(1);
     expect(getLongLivedToken).toHaveBeenCalledWith("old-near-token");
 
@@ -2130,6 +2343,7 @@ describe("refreshDueTokens", () => {
     );
     expect(near.expiresAt).not.toBeNull();
     expect(near.expiresAt!.getTime()).toBe(now.getTime() + 5_184_000 * 1000);
+    expect(near.status).toBe("active");
 
     const nullRow = await readConnection(tenantId, nullId);
     expect(decryptCredential<{ accessToken: string }>(nullRow.credentials).accessToken).toBe(
@@ -2140,6 +2354,55 @@ describe("refreshDueTokens", () => {
     const far = await readConnection(tenantId, farId);
     expect(decryptCredential<{ accessToken: string }>(far.credentials).accessToken).toBe("old-far-token");
     expect(far.expiresAt?.getTime()).toBe(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+  });
+
+  it("a Graph 190 on one due row flips it to needs_reauth without aborting the rest of the sweep (C8)", async () => {
+    const tenantId = await makeTenant();
+    const now = new Date("2026-07-27T12:00:00Z");
+    const withinMs = 24 * 60 * 60 * 1000;
+
+    const badId = await seedConnection(tenantId, {
+      accessToken: "revoked-token",
+      expiresAt: new Date(now.getTime() + 60 * 60 * 1000),
+      externalRef: "bad-phone",
+    });
+    const goodId = await seedConnection(tenantId, {
+      accessToken: "good-token",
+      expiresAt: new Date(now.getTime() + 60 * 60 * 1000),
+      externalRef: "good-phone",
+    });
+
+    const getLongLivedToken = vi.fn(async (shortToken: string) => {
+      if (shortToken === "revoked-token") {
+        throw new MetaGraphError("Invalid OAuth access token", { code: 190 });
+      }
+      return { accessToken: "fresh-token", expiresInSec: 5_184_000 };
+    });
+    const client: MetaGraphClient = {
+      exchangeCode: async () => ({ accessToken: "unused" }),
+      getLongLivedToken,
+      listManagedPages: async () => [],
+      getPageInstagram: async () => null,
+      subscribePageApp: async () => {},
+      unsubscribePageApp: async () => {},
+      waRegisterPhone: async () => {},
+      subscribeWabaApp: async () => {},
+      unsubscribeWabaApp: async () => {},
+    };
+
+    const result = await refreshDueTokens(client, now, { withinMs });
+
+    expect(result).toEqual({ refreshed: 1, needsReauth: 1, failed: 0 });
+    expect(getLongLivedToken).toHaveBeenCalledTimes(2);
+
+    const bad = await readConnection(tenantId, badId);
+    expect(bad.status).toBe("needs_reauth");
+    // The revoked row's stored token is untouched — refresh never wrote to it.
+    expect(decryptCredential<{ accessToken: string }>(bad.credentials).accessToken).toBe("revoked-token");
+
+    const good = await readConnection(tenantId, goodId);
+    expect(good.status).toBe("active");
+    expect(decryptCredential<{ accessToken: string }>(good.credentials).accessToken).toBe("fresh-token");
   });
 });
 ```
@@ -2161,12 +2424,22 @@ Create `packages/core/src/channels/token-refresh.ts`:
 
 ```ts
 /**
- * Token-refresh sweep (SP1 §5/§9) — keeps channel_connections' access tokens
- * fresh so a near-expiry token never silently starts failing on the next
- * send/webhook. expires_at is nullable (§5): non-expiring tokens (telegram
- * bot tokens; most WhatsApp Embedded-Signup tokens) are simply never
- * selected — only rows with a non-null expires_at at-or-before
- * `now + withinMs` are "due".
+ * Token-refresh sweep (SP1 §5/§9, SHARED CONTRACT v2 C6/C8) — keeps
+ * channel_connections' access tokens fresh so a near-expiry token never
+ * silently starts failing on the next send/webhook. expires_at is nullable
+ * (§5): non-expiring tokens are simply never selected — only rows with a
+ * non-null expires_at at-or-before `now + withinMs` are "due". Per C6, EVERY
+ * row Task 4/5's completions produce (messenger/instagram/whatsapp) is
+ * written with expires_at: null — a Page token derived from the long-lived
+ * FB user token does not carry its own expiry and cannot be refreshed with
+ * grant_type=fb_exchange_token, and WhatsApp Embedded-Signup tokens are
+ * likewise non-expiring here. This sweep therefore correctly NO-OPS for
+ * every SP1 connect row by design — that is correct, not a bug. It remains
+ * generic (keyed off whatever `expires_at` a row actually carries) so it
+ * still serves any FUTURE channel with a genuinely refreshable token. The
+ * real lifecycle mechanism for Meta/WhatsApp rows is C8 below: a Graph 190
+ * (invalid/expired token) flips a row to needs_reauth so the merchant
+ * reconnects — this is a real deliverable, not just a helper call.
  *
  * Mirrors the §3 rollup-style ops-exception sweep pattern used by the
  * idle-analysis/FAQ-flywheel job (packages/core/src/analysis/flywheel.ts
@@ -2175,19 +2448,27 @@ Create `packages/core/src/channels/token-refresh.ts`:
  * due, then every actual read/decrypt/re-encrypt/write for a discovered row
  * runs inside withTenant(tenantId) on the RLS-bound app role — the
  * dispatcher role only ever sees (id, tenant_id), never a credential.
+ *
+ * C8: each due row is processed in its OWN try/catch — one bad row (a
+ * MetaGraphError, or any other failure) must NEVER abort the sweep for the
+ * rest of the discovered rows. A MetaGraphError with `.code === 190`
+ * (invalid/expired token) calls markNeedsReauth(tenantId, id) and counts
+ * toward `needsReauth`; any other error counts toward `failed`.
  */
 import { channelConnections, dangerouslyCrossTenantDb, withTenant } from "@chaty/db";
 import { decryptCredential, encryptCredential } from "../crypto/credential";
 import { drizzleOperators } from "../products/operators";
-import type { MetaGraphClient } from "./meta-connect";
+import { markNeedsReauth } from "./connections";
+import { MetaGraphError, type MetaGraphClient } from "./meta-graph";
 import type { ChannelPlatform } from "./types";
 
 /**
  * The decrypted credentials object's access-token key, per platform — mirrors
  * each adapter's own credential schema (telegram/adapter.ts: botToken;
  * whatsapp/adapter.ts: accessToken; messenger/meta.ts + instagram/index.ts:
- * pageAccessToken). Every other key in the object (phoneNumberId, pageId,
- * wabaId, …) is preserved untouched across a refresh.
+ * pageAccessToken — the C3 shapes). Every other key in the object
+ * (phoneNumberId, pageId, wabaId, igId, …) is preserved untouched across a
+ * refresh. Task 9's disconnect decryptToken mirrors this same map.
  */
 const TOKEN_FIELD: Record<ChannelPlatform, string> = {
   telegram: "botToken",
@@ -2201,11 +2482,14 @@ export interface RefreshDueTokensOptions {
   withinMs: number;
 }
 
+/** C8 — exactly these three fields; Task 7's worker handler logs all three. */
 export interface RefreshDueTokensResult {
-  /** Rows discovered as due (expires_at non-null, inside the horizon). */
-  checked: number;
   /** Due rows whose token was refreshed and persisted. */
   refreshed: number;
+  /** Due rows flipped to needs_reauth after a Graph 190 (invalid/expired token). */
+  needsReauth: number;
+  /** Due rows that failed for any other reason — never aborts the sweep. */
+  failed: number;
 }
 
 /**
@@ -2216,7 +2500,8 @@ export interface RefreshDueTokensResult {
  * credentials object with the new token in the same field (every other key
  * preserved), and advance expires_at from `now` by the client's reported
  * expiresInSec — or clear it to null when the client reports no further
- * expiry (the token is now effectively non-expiring).
+ * expiry (the token is now effectively non-expiring). C8: a per-row failure
+ * never aborts the sweep — see module doc.
  */
 export async function refreshDueTokens(
   client: MetaGraphClient,
@@ -2234,54 +2519,69 @@ export async function refreshDueTokens(
     .where(and(isNotNull(channelConnections.expiresAt), lte(channelConnections.expiresAt, cutoff)));
 
   let refreshed = 0;
+  let needsReauth = 0;
+  let failed = 0;
+
   for (const discovered of due) {
-    await withTenant(discovered.tenantId, async (tx) => {
-      const rows = await tx
-        .select({ platform: channelConnections.platform, credentials: channelConnections.credentials })
-        .from(channelConnections)
-        .where(
-          and(
-            eq(channelConnections.id, discovered.id),
-            eq(channelConnections.tenantId, discovered.tenantId),
-          ),
-        )
-        .limit(1);
-      const row = rows[0];
-      // Vanished between discovery and refresh (disconnected concurrently) — skip.
-      if (!row) return;
+    try {
+      await withTenant(discovered.tenantId, async (tx) => {
+        const rows = await tx
+          .select({ platform: channelConnections.platform, credentials: channelConnections.credentials })
+          .from(channelConnections)
+          .where(
+            and(
+              eq(channelConnections.id, discovered.id),
+              eq(channelConnections.tenantId, discovered.tenantId),
+            ),
+          )
+          .limit(1);
+        const row = rows[0];
+        // Vanished between discovery and refresh (disconnected concurrently) — skip.
+        if (!row) return;
 
-      const field = TOKEN_FIELD[row.platform as ChannelPlatform] ?? "accessToken";
-      const creds = decryptCredential<Record<string, unknown>>(row.credentials);
-      const currentToken = creds[field];
-      if (typeof currentToken !== "string" || currentToken.length === 0) {
-        throw new Error(
-          `refreshDueTokens: connection ${discovered.id} (${row.platform}) has no string "${field}" credential to refresh`,
-        );
+        const field = TOKEN_FIELD[row.platform as ChannelPlatform] ?? "accessToken";
+        const creds = decryptCredential<Record<string, unknown>>(row.credentials);
+        const currentToken = creds[field];
+        if (typeof currentToken !== "string" || currentToken.length === 0) {
+          throw new Error(
+            `refreshDueTokens: connection ${discovered.id} (${row.platform}) has no string "${field}" credential to refresh`,
+          );
+        }
+
+        const next = await client.getLongLivedToken(currentToken);
+        const newExpiresAt =
+          next.expiresInSec !== undefined ? new Date(now.getTime() + next.expiresInSec * 1000) : null;
+        const newCredentials = encryptCredential({ ...creds, [field]: next.accessToken });
+
+        await tx
+          .update(channelConnections)
+          .set({ credentials: newCredentials, expiresAt: newExpiresAt })
+          .where(
+            and(
+              eq(channelConnections.id, discovered.id),
+              eq(channelConnections.tenantId, discovered.tenantId),
+            ),
+          );
+        refreshed++;
+      });
+    } catch (err) {
+      // C8: one bad row must never abort the sweep. A Graph 190 means the
+      // stored token is invalid/expired — the merchant must reconnect, so
+      // flip the row rather than retrying it forever on every future sweep.
+      if (err instanceof MetaGraphError && err.code === 190) {
+        await markNeedsReauth(discovered.tenantId, discovered.id);
+        needsReauth++;
+      } else {
+        failed++;
       }
-
-      const next = await client.getLongLivedToken(currentToken);
-      const newExpiresAt =
-        next.expiresInSec !== undefined ? new Date(now.getTime() + next.expiresInSec * 1000) : null;
-      const newCredentials = encryptCredential({ ...creds, [field]: next.accessToken });
-
-      await tx
-        .update(channelConnections)
-        .set({ credentials: newCredentials, expiresAt: newExpiresAt })
-        .where(
-          and(
-            eq(channelConnections.id, discovered.id),
-            eq(channelConnections.tenantId, discovered.tenantId),
-          ),
-        );
-      refreshed++;
-    });
+    }
   }
 
-  return { checked: due.length, refreshed };
+  return { refreshed, needsReauth, failed };
 }
 ```
 
-Edit `packages/core/src/channels/index.ts` — append the barrel export after line 46 (the current last line):
+Edit `packages/core/src/channels/index.ts` — append the barrel export after the file's LAST export line at the point this task runs (`export * from "./whatsapp/index";` — anchor on this literal text; do not assume a specific line number, since Tasks 2/3/4 each inserted a named-export block earlier in the file first, shifting it from its original line 46):
 
 ```diff
  export * from "./whatsapp/index";
@@ -2295,11 +2595,12 @@ DATABASE_URL="${DATABASE_URL%/chaty}/chaty_test" DATABASE_URL_OPS="${DATABASE_UR
 ```
 Expected:
 ```
-✓ src/channels/token-refresh.test.ts (1)
+✓ src/channels/token-refresh.test.ts (2)
   ✓ refreshDueTokens > refreshes only the near-expiry row; null/far-expiry rows are untouched
+  ✓ refreshDueTokens > a Graph 190 on one due row flips it to needs_reauth without aborting the rest of the sweep (C8)
 
 Test Files  1 passed (1)
-     Tests  1 passed (1)
+     Tests  2 passed (2)
 ```
 
 - [ ] **Step 5: Typecheck + commit**
@@ -2322,9 +2623,9 @@ git commit -m "feat(core): add channel token-refresh sweep (refreshDueTokens)"
 - Modify `apps/worker/src/index.ts:27-28` (cron import), `apps/worker/src/index.ts:41-42` (payload-type import), `apps/worker/src/index.ts:269-270` (schedule block), `apps/worker/src/index.ts:287-288` (health-log schedules array)
 
 **Interfaces:**
-Consumes (Task 6 + the earlier MetaGraphClient-port task, both re-exported from `@chaty/core`):
-- `refreshDueTokens(client: MetaGraphClient, now: Date, opts: { withinMs: number }): Promise<{ checked: number; refreshed: number; failed: number }>` (Task 6, `packages/core/src/channels/token-refresh.ts`)
-- `MetaGraphClient` (type) + `HttpMetaGraphClient` (class, ctor `{ appId: string; appSecret: string; graphVersion?: string; fetchImpl?: typeof fetch }`) — the SP1-Connect port, distinct from `messenger/meta.ts`'s send-only `MetaGraphClient`; the port-defining task must resolve the barrel name collision (selective named export, same idiom already used for `./store` in `packages/core/src/channels/index.ts:16-28`)
+Consumes (Task 6 + Task 3, both re-exported from `@chaty/core`):
+- `refreshDueTokens(client: MetaGraphClient, now: Date, opts: { withinMs: number }): Promise<{ refreshed: number; needsReauth: number; failed: number }>` (Task 6, `packages/core/src/channels/token-refresh.ts` — C8: exactly these three fields, no `checked`)
+- `MetaGraphClient` (type) + `HttpMetaGraphClient` (class, ctor `{ appId: string; appSecret: string; graphVersion?: string; fetchImpl?: typeof fetch }`) — the SP1-Connect port from `packages/core/src/channels/meta-graph.ts` (Task 3), distinct from `messenger/meta.ts`'s send-only `MetaGraphClient`; Task 3 already resolved the barrel name collision with a targeted named re-export (C1, same idiom already used for `./store` in `packages/core/src/channels/index.ts:16-28`), so both names are importable from `@chaty/core` unambiguously.
 - `defineQueue` from `apps/worker/src/jobs/define.js` (existing)
 
 Produces (for later tasks / the admin "Refresh now" button):
@@ -2376,7 +2677,7 @@ function fakeJob(data: unknown): Job<unknown> {
 
 beforeEach(() => {
   refreshDueTokens.mockReset();
-  refreshDueTokens.mockResolvedValue({ checked: 5, refreshed: 2, failed: 0 });
+  refreshDueTokens.mockResolvedValue({ refreshed: 2, needsReauth: 1, failed: 0 });
   HttpMetaGraphClient.mockClear();
 });
 
@@ -2510,15 +2811,21 @@ export type ChannelTokenRefreshPayload = z.output<typeof channelTokenRefreshPayl
  * the DAILY sweep that keeps per-tenant Meta/WhatsApp channel_connections
  * tokens alive before they expire.
  *
- * expires_at is nullable (design doc §5): most Page/WhatsApp tokens derived
- * from a long-lived user token are effectively non-expiring and are simply
- * skipped every run. For the rows that DO carry a near expiry (the FB
- * long-lived user token, ~60 days), @chaty/core's refreshDueTokens():
+ * expires_at is nullable (design doc §5, C6): EVERY messenger/instagram/
+ * whatsapp row this SP1 connect flow writes has expires_at: null (a Page
+ * token derived from the long-lived FB user token does not carry its own
+ * expiry; WhatsApp Embedded-Signup tokens are likewise non-expiring here) —
+ * so in practice this sweep no-ops for all of them by design, every run.
+ * needs_reauth (below) is the real lifecycle signal for these rows, not this
+ * refresh-by-expiry loop. The sweep stays generic (it only acts on whatever
+ * expires_at a row actually carries) so it still serves any future channel
+ * with a genuinely refreshable token. @chaty/core's refreshDueTokens():
  *   - reads every channel_connections row (cross-tenant, ids + expires_at
  *     only — the §3 rollup-style read) whose expires_at is non-null and
  *     falls within the next CHANNEL_TOKEN_REFRESH_WITHIN_MS,
- *   - inside that row's own withTenant(), calls the injected MetaGraphClient
- *     to mint a fresh long-lived token and re-encrypt + upsert it, or on a
+ *   - inside that row's own withTenant() and its own try/catch (C8 — one bad
+ *     row never aborts the sweep), calls the injected MetaGraphClient to mint
+ *     a fresh long-lived token and re-encrypt + upsert it, or on a
  *     revoked/invalid token (Graph error 190) calls markNeedsReauth() so the
  *     admin surfaces "Reconnect" instead of a silently-failing send.
  *
@@ -2601,8 +2908,8 @@ export const channelTokenRefreshQueue = defineQueue({
       queue: QUEUES.channelTokenRefresh,
       jobId: job.id,
       trigger: payload.trigger,
-      checked: result.checked,
       refreshed: result.refreshed,
+      needsReauth: result.needsReauth,
       failed: result.failed,
     });
   },
@@ -2710,11 +3017,12 @@ git commit -m "feat(worker): add SP1 Connect channel-token-refresh daily sweep q
 
 **Interfaces:**
 
-Consumes — from `@chaty/core`, shipped by earlier tasks per the locked contract (file paths/shapes as specified there; verify against their actual committed source at integration time, since Task 8 cannot see that code yet):
-- `interface MetaGraphClient { exchangeCode(code): Promise<{accessToken; expiresInSec?}>; getLongLivedToken(shortToken): Promise<{accessToken; expiresInSec?}>; listManagedPages(userToken): Promise<{pageId; name; pageAccessToken}[]>; getPageInstagram(pageId, pageToken): Promise<{igId} | null>; subscribePageApp(pageId, pageToken): Promise<void>; unsubscribePageApp(...): Promise<void>; waRegisterPhone(phoneNumberId, token, pin): Promise<void>; subscribeWabaApp(wabaId, token): Promise<void>; unsubscribeWabaApp(...): Promise<void>; }` + `class HttpMetaGraphClient implements MetaGraphClient` constructed as `new HttpMetaGraphClient({appId, appSecret, graphVersion})` — `packages/core/src/channels/meta-graph-client.ts`
-- `completeMetaConnect(client: MetaGraphClient, params: {code: string; platformGroup: "meta"}): Promise<{platform: ChannelPlatform; externalRef: string; token: string; expiresAt?: Date; metadata: Record<string, unknown>}[]>` — `packages/core/src/channels/meta-connect.ts`
-- `completeWhatsAppConnect(client: MetaGraphClient, params: {code: string; wabaId: string; phoneNumberId: string}): Promise<{platform; externalRef; token; expiresAt?; metadata}>` (same row shape, singular) — `packages/core/src/channels/whatsapp/signup.ts`
-- `upsertChannelConnection(tenantId: string, input: {platform: ChannelPlatform; externalRef: string; token: string; expiresAt?: Date; metadata: Record<string, unknown>; status: string}): Promise<{id: string}>` and `activeConnectionCount(tenantId: string): Promise<number>` — `packages/core/src/channels/connections.ts`
+Consumes — from `@chaty/core`, shipped by earlier tasks per SHARED CONTRACT v2 (file paths/shapes as specified there; verify against their actual committed source at integration time, since Task 8 cannot see that code yet):
+- `interface MetaGraphClient { exchangeCode(code): Promise<{accessToken; expiresInSec?}>; getLongLivedToken(shortToken): Promise<{accessToken; expiresInSec?}>; listManagedPages(userToken): Promise<{pageId; name; pageAccessToken}[]>; getPageInstagram(pageId, pageToken): Promise<{igId} | null>; subscribePageApp(pageId, pageToken): Promise<void>; unsubscribePageApp(...): Promise<void>; waRegisterPhone(phoneNumberId, token, pin): Promise<void>; subscribeWabaApp(wabaId, token): Promise<void>; unsubscribeWabaApp(...): Promise<void>; }` + `class HttpMetaGraphClient implements MetaGraphClient` constructed as `new HttpMetaGraphClient({appId, appSecret, graphVersion})` — `packages/core/src/channels/meta-graph.ts` (Task 3, C1)
+- `interface ConnectedEndpoint { platform: "messenger"|"instagram"|"whatsapp"; externalRef: string; credentials: Record<string,unknown>; expiresAt: Date | null; metadata: Record<string,unknown>; status: "active"|"failed" }` — `packages/core/src/channels/connections.ts` (Task 2, C4). ONE type for both completions below — no separate narrower row type.
+- `completeMetaConnect(client: MetaGraphClient, params: {code: string; platformGroup: "meta"}): Promise<ConnectedEndpoint[]>` — `packages/core/src/channels/meta-connect.ts` (Task 4)
+- `completeWhatsAppConnect(client: MetaGraphClient, params: {code: string; wabaId: string; phoneNumberId: string}): Promise<ConnectedEndpoint>` (same row type, singular) — `packages/core/src/channels/whatsapp/signup.ts` (Task 5)
+- `upsertChannelConnection(tenantId: string, endpoint: ConnectedEndpoint): Promise<string>` (C5 — returns the bare id string, NEVER `{id}`) and `activeConnectionCount(tenantId: string): Promise<number>` — `packages/core/src/channels/connections.ts` (Task 2)
 - `type ChannelPlatform = "telegram" | "whatsapp" | "messenger" | "instagram"` — `packages/core/src/channels/types.ts` (existing, verified)
 
 Consumes — existing, verified in this task:
@@ -2725,8 +3033,8 @@ Consumes — existing, verified in this task:
 - `countChannels(tenantId: string): Promise<number>` — `packages/core/src/plans/entitlements.ts:195` (fixed by this task; already re-exported via `@chaty/core` → `packages/core/src/plans/index.ts:18`)
 
 Produces (for later tasks — disconnect/unsubscribe wiring, worker refresh, UI):
-- `POST /api/admin/channels/meta/connect` → 201 `{connections: {id: string; platform: ChannelPlatform; externalRef: string; status: string}[]}`; 400/502 `{error, message}` on a completion failure; 402 `plan_limit` (shared `PlanBlock` shape) on quota.
-- `persistMetaConnect(tenantId: string, raw: unknown, deps: {client: MetaGraphClient}): Promise<MetaConnectResult>`, `metaConnectBodySchema`, `statusForRow` — `apps/web/src/app/api/admin/channels/meta/connect/_lib.ts`.
+- `POST /api/admin/channels/meta/connect` → 201 `{items: {id: string; platform: ChannelPlatform; externalRef: string; status: string}[]}` (C11 — `items`, not `connections`, matching Task 9's `connectMeta()` client and the sibling `getChannels()`/`disconnectChannel` envelope convention); 400/502 `{error, message}` on a completion failure; 402 `plan_limit` (shared `PlanBlock` shape) on quota.
+- `persistMetaConnect(tenantId: string, raw: unknown, deps: {client: MetaGraphClient}): Promise<MetaConnectResult>`, `metaConnectBodySchema` — `apps/web/src/app/api/admin/channels/meta/connect/_lib.ts`. (No separate `statusForRow` — per-row status is already decided by the completion functions themselves, C7, and simply passed through.)
 - Fixed `countChannels` — every existing call site (`apps/web/src/app/api/admin/channels/route.ts:52`, `apps/web/src/app/api/admin/plan/_lib.ts:115`) now excludes `disabled`/`failed` with zero code change at those call sites.
 
 **Note (scope boundary, not a placeholder):** creating this route makes `tests/isolation/http.test.ts`'s route-inventory guard fail (`POST /api/admin/channels/meta/connect` becomes an uncovered admin endpoint) until it is added to `COVERED_ENDPOINTS` there. That suite boots a full dev server (~150s) and is intentionally **out of** this task's `pnpm --filter @chaty/web` TDD loop — it must be registered before merge (batch it with the disconnect-route task, which touches the same file): add `{ method: "POST", route: "/api/admin/channels/meta/connect", probePath: () => "/api/admin/channels/meta/connect" }` to `COVERED_ENDPOINTS` in `tests/isolation/http.test.ts` (next to the existing channels entries at line 321), then run `pnpm test:isolation`.
@@ -2739,14 +3047,12 @@ Produces (for later tasks — disconnect/unsubscribe wiring, worker refresh, UI)
 // apps/web/src/app/api/admin/channels/meta/connect/meta-connect-route.test.ts
 /**
  * POST /api/admin/channels/meta/connect service tests (SP1 — design doc
- * docs/superpowers/specs/2026-07-27-meta-whatsapp-sp1-connect-design.md) against
- * a live DB with throwaway tenants. Proves the contract the thin route.ts rides
- * over:
+ * docs/superpowers/specs/2026-07-27-meta-whatsapp-sp1-connect-design.md,
+ * SHARED CONTRACT v2 C4/C5/C7/C11) against a live DB with throwaway tenants.
+ * Proves the contract the thin route.ts rides over:
  *   - a successful Meta (Messenger/IG) completion persists TWO encrypted rows
- *     sharing the Page token, both `active`;
- *   - statusForRow flags a row `failed` when completion recorded a per-row
- *     metadata.error ("partial-subscribe → per-row status", design §9) and
- *     `active` otherwise — the exact mapping persistMetaConnect uses;
+ *     sharing the Page token, both `active`, credentials shaped per C3
+ *     (pageId/pageAccessToken — NOT a generic accessToken field);
  *   - a total completion failure (bad code) persists NOTHING and surfaces
  *     `{ok:false}` for route.ts to map to 400/502;
  *   - a successful WhatsApp completion persists ONE `whatsapp` row keyed on
@@ -2757,6 +3063,10 @@ Produces (for later tasks — disconnect/unsubscribe wiring, worker refresh, UI)
  *     activeConnectionCount under the hood) excludes disabled/failed rows — a
  *     tenant sitting at the cap with only a disabled/failed row is NOT
  *     blocked, where the pre-SP1 countChannels wrongly blocked it forever.
+ * Per-row failure isolation itself (C7 — one Page fails, the other still
+ * persists active) is unit-tested directly against completeMetaConnect in
+ * Task 4; this suite only proves persistMetaConnect passes each
+ * ConnectedEndpoint's own `.status` straight through to the DB row.
  *
  * The session-auth guard (requireTenant) is the shared guard wired identically
  * on every /api/admin/* route — out of this service's scope exactly like the
@@ -2786,7 +3096,7 @@ import {
   type MetaGraphClient,
 } from "@chaty/core";
 import { planLimitBlock } from "../../../../../../lib/entitlements";
-import { metaConnectBodySchema, persistMetaConnect, statusForRow } from "./_lib";
+import { metaConnectBodySchema, persistMetaConnect } from "./_lib";
 
 const createdUserIds: string[] = [];
 const createdTenantIds: string[] = [];
@@ -2890,17 +3200,8 @@ describe("metaConnectBodySchema", () => {
   });
 });
 
-describe("statusForRow — the per-row completion status mapping (design §9)", () => {
-  it("flags a row failed when completion recorded a per-row error", () => {
-    expect(statusForRow({ metadata: { error: "subscribe_failed" } })).toBe("failed");
-  });
-  it("marks a clean row active", () => {
-    expect(statusForRow({ metadata: { subscribedAt: "2026-07-27T00:00:00.000Z" } })).toBe("active");
-  });
-});
-
 describe("meta connect — Messenger + Instagram fan-out", () => {
-  it("persists messenger + instagram rows sharing the Page token, both active", async () => {
+  it("persists messenger + instagram rows sharing the Page token, both active, credentials shaped per C3", async () => {
     const tenantId = await createTenant();
     const client = mockMetaGraphClient();
     const result = await persistMetaConnect(tenantId, { platformGroup: "meta", code: "signup-code-1" }, { client });
@@ -2915,8 +3216,10 @@ describe("meta connect — Messenger + Instagram fan-out", () => {
     const rows = await rawRows(tenantId);
     expect(rows).toHaveLength(2);
     for (const row of rows) {
-      expect(decryptCredential<{ accessToken?: string }>(row.credentials)).toMatchObject({
-        accessToken: "page-token-1",
+      // C3: messenger/instagram credentials decrypt to pageAccessToken, NEVER
+      // a generic accessToken field.
+      expect(decryptCredential<{ pageAccessToken?: string }>(row.credentials)).toMatchObject({
+        pageAccessToken: "page-token-1",
       });
     }
   });
@@ -3019,7 +3322,8 @@ Test Files  1 failed (1)
 /**
  * Server-side service for POST /api/admin/channels/meta/connect (SP1 —
  * Embedded Signup completion, design doc
- * docs/superpowers/specs/2026-07-27-meta-whatsapp-sp1-connect-design.md §4/§6).
+ * docs/superpowers/specs/2026-07-27-meta-whatsapp-sp1-connect-design.md §4/§6,
+ * SHARED CONTRACT v2 C4/C5/C7/C11).
  * Not a route file — holds the tenant-scoped logic route.ts rides over, and is
  * the unit under test in meta-connect-route.test.ts (so it must NOT import the
  * `@/lib/guard` / `@/lib/entitlements` path aliases the vitest runner doesn't
@@ -3028,17 +3332,19 @@ Test Files  1 failed (1)
  * What it owns: validating the client SDK's `{platformGroup, code, wabaId?,
  * phoneNumberId?}` body, dispatching to the injected-client @chaty/core
  * completion (completeMetaConnect for Messenger/IG, completeWhatsAppConnect
- * for WhatsApp — both PURE, no DB), and persisting every returned endpoint row
- * via upsertChannelConnection (encrypted, withTenant). A row whose completion
- * flagged a per-endpoint problem (metadata.error — e.g. subscribed_apps failed
- * for that one Page even though the token exchange succeeded) is persisted
- * `failed` instead of `active` — "partial-subscribe → per-row status" (design
- * §9) — so a partial failure never silently reports success for every asset.
- * A total completion failure (bad/expired code, Graph rejects the exchange)
- * throws before any asset identity is known, so there is nothing to persist —
- * it surfaces as `{ok:false}` for route.ts to map to 400/502.
+ * for WhatsApp — both PURE, no DB), and persisting every returned
+ * ConnectedEndpoint via upsertChannelConnection (encrypted, withTenant,
+ * atomic). Each ConnectedEndpoint ALREADY carries its own per-row `.status`
+ * ("active" or "failed") decided by the completion function itself — C7's
+ * "partial-subscribe → per-row status" (design §9) is implemented THERE (one
+ * Page's subscribed_apps failure doesn't discard a sibling Page's success),
+ * not re-derived here. This module just persists whatever status/credentials/
+ * metadata each row already carries. A TOTAL completion failure (bad/expired
+ * code, Graph rejects the exchange) throws before any endpoint identity is
+ * known, so there is nothing to persist — it surfaces as `{ok:false}` for
+ * route.ts to map to 400/502.
  */
-import type { ChannelPlatform, MetaGraphClient } from "@chaty/core";
+import type { ChannelPlatform, ConnectedEndpoint, MetaGraphClient } from "@chaty/core";
 import { completeMetaConnect, completeWhatsAppConnect, upsertChannelConnection } from "@chaty/core";
 import { z } from "zod";
 
@@ -3059,15 +3365,12 @@ export const metaConnectBodySchema = z.discriminatedUnion("platformGroup", [
 ]);
 export type MetaConnectInput = z.infer<typeof metaConnectBodySchema>;
 
-/** One row as returned by the pure @chaty/core completion functions. */
-type MetaConnectRow = Awaited<ReturnType<typeof completeMetaConnect>>[number];
-
 export interface MetaConnectDeps {
   /** Injected Graph client — tests pass a mock; the route passes HttpMetaGraphClient. */
   client: MetaGraphClient;
 }
 
-/** The client-safe DTO for one persisted endpoint row — NEVER the token. */
+/** The client-safe DTO for one persisted endpoint row — NEVER the credentials. */
 export interface PersistedMetaConnection {
   id: string;
   platform: ChannelPlatform;
@@ -3084,19 +3387,9 @@ export type MetaConnectResult =
     };
 
 /**
- * True when the completion fn flagged a per-row problem (e.g. subscribed_apps
- * failed for THIS Page even though the token exchange succeeded for the
- * batch). Exported + independently tested — this is the exact mapping between
- * an earlier task's completion metadata and the persisted row status.
- */
-export function statusForRow(row: { metadata: Record<string, unknown> }): "active" | "failed" {
-  return typeof row.metadata["error"] === "string" ? "failed" : "active";
-}
-
-/**
  * Validate + run Embedded-Signup completion + persist one encrypted
- * channel_connections row per returned endpoint. Pure w.r.t. HTTP (no
- * NextRequest/NextResponse) so it is directly unit-testable with a mock
+ * channel_connections row per returned ConnectedEndpoint. Pure w.r.t. HTTP
+ * (no NextRequest/NextResponse) so it is directly unit-testable with a mock
  * MetaGraphClient.
  */
 export async function persistMetaConnect(
@@ -3106,7 +3399,7 @@ export async function persistMetaConnect(
 ): Promise<MetaConnectResult> {
   const input = metaConnectBodySchema.parse(raw);
 
-  let rows: MetaConnectRow[];
+  let rows: ConnectedEndpoint[];
   try {
     rows =
       input.platformGroup === "meta"
@@ -3124,16 +3417,9 @@ export async function persistMetaConnect(
 
   const connections: PersistedMetaConnection[] = [];
   for (const row of rows) {
-    const status = statusForRow(row);
-    const saved = await upsertChannelConnection(tenantId, {
-      platform: row.platform,
-      externalRef: row.externalRef,
-      token: row.token,
-      ...(row.expiresAt ? { expiresAt: row.expiresAt } : {}),
-      metadata: row.metadata,
-      status,
-    });
-    connections.push({ id: saved.id, platform: row.platform, externalRef: row.externalRef, status });
+    // C5: upsertChannelConnection returns the bare id string — never `{id}`.
+    const id = await upsertChannelConnection(tenantId, row);
+    connections.push({ id, platform: row.platform, externalRef: row.externalRef, status: row.status });
   }
   return { ok: true, connections };
 }
@@ -3199,7 +3485,10 @@ export async function POST(request: NextRequest): Promise<Response> {
         { status },
       );
     }
-    return NextResponse.json({ connections: result.connections }, { status: 201 });
+    // C11: {items: [...]} — matches Task 9's connectMeta() client and the
+    // sibling getChannels()/disconnectChannel envelope convention (NOT
+    // {connections: [...]}).
+    return NextResponse.json({ items: result.connections }, { status: 201 });
   });
 }
 ```
@@ -3232,9 +3521,9 @@ becomes:
 ```ts
 /**
  * Connected channels for `maxChannels` (SP1 fix, 2026-07-27): delegates to
- * activeConnectionCount so this counts only LIVE rows — active | pending |
- * needs_reauth. `disabled`/`failed` rows are terminal and must NOT occupy
- * quota forever. Previously this counted EVERY channel_connections row
+ * activeConnectionCount so this counts only LIVE rows — active |
+ * pending_review | needs_reauth. `disabled`/`failed` rows are terminal and
+ * must NOT occupy quota forever. Previously this counted EVERY channel_connections row
  * regardless of status (countRows unfiltered) — a live lockout bug: a tenant
  * who disconnected+reconnected enough times could never connect again even
  * with free slots (SP1 design §1/§3). The always-on widget is not a
@@ -3254,7 +3543,7 @@ DATABASE_URL="${DATABASE_URL%/chaty}/chaty_test" DATABASE_URL_OPS="${DATABASE_UR
 Expected:
 ```
 Test Files  1 passed (1)
-     Tests  10 passed (10)
+     Tests  8 passed (8)
 ```
 
 - [ ] **Step 5: Typecheck + commit**
@@ -3298,8 +3587,8 @@ EOF
 - Create: `apps/web/src/components/integrations/channels-api.test.ts`
 
 **Interfaces:**
-Consumes — `MetaGraphClient` (interface) + `HttpMetaGraphClient` (class) from `packages/core/src/channels/meta-graph-client.ts` (earlier task; re-exported via `packages/core/src/channels/index.ts` → `@chaty/core`), specifically `unsubscribePageApp(pageId: string, pageToken: string): Promise<void>` and `unsubscribeWabaApp(wabaId: string, token: string): Promise<void>`; `decryptCredential<T>(blob: string): T` from `packages/core/src/crypto/credential.ts:165` (re-exported via `@chaty/core`); `channelConnections.metadata` / `channelConnections.expiresAt` columns (migration 0020, earlier task); `upsertChannelConnection(tenantId, {platform, externalRef, token, expiresAt?, metadata, status}): Promise<string>` from `packages/core/src/channels/connections.ts` (earlier task — used only to seed new-shape rows in this task's tests).
-Produces — `disconnectChannel(tenantId: string, connectionId: string, deps?: ConnectChannelDeps): Promise<boolean>` (`apps/web/src/app/api/admin/channels/_lib.ts`), now unsubscribe-then-disable for Meta-family rows; `ConnectChannelDeps.graph?: MetaGraphClient` (new injectable test seam, alongside the existing `.telegram`); `connectMeta(input: ConnectMetaInput): Promise<{ items: ChannelConnection[] }>` + `type ConnectMetaInput = { platformGroup: "meta" | "whatsapp"; code: string; wabaId?: string; phoneNumberId?: string }` (`apps/web/src/components/integrations/channels-api.ts`) — the Embedded-Signup completion call the panel's Task-8 route (`POST /api/admin/channels/meta/connect`) consumes.
+Consumes — `MetaGraphClient` (interface) + `HttpMetaGraphClient` (class) from `packages/core/src/channels/meta-graph.ts` (Task 3, C1; re-exported via `packages/core/src/channels/index.ts` → `@chaty/core`), specifically `unsubscribePageApp(pageId: string, pageToken: string): Promise<void>` and `unsubscribeWabaApp(wabaId: string, token: string): Promise<void>`; `decryptCredential<T>(blob: string): T` from `packages/core/src/crypto/credential.ts:165` (re-exported via `@chaty/core`); `channelConnections.metadata` / `channelConnections.expiresAt` columns (migration 0020, Task 1); `upsertChannelConnection(tenantId: string, endpoint: ConnectedEndpoint): Promise<string>` (C4/C5) from `packages/core/src/channels/connections.ts` (Task 2 — used only to seed new-shape rows in this task's tests); `createLogger`, `errorFields`, `LOG_SOURCE` from `apps/web/src/lib/log.ts` (existing — `LOG_SOURCE.channelMeta = "chaty.channel.meta"` already anticipates this).
+Produces — `disconnectChannel(tenantId: string, connectionId: string, deps?: ConnectChannelDeps): Promise<boolean>` (`apps/web/src/app/api/admin/channels/_lib.ts`), now unsubscribe-then-disable for Meta-family rows, reading credentials via the C3 platform-exact field names (C10 — never a generic `token`), and NEVER leaving a row stranded even when the Graph call throws (C10 — the failure is logged secret-free, not swallowed silently); `ConnectChannelDeps.graph?: MetaGraphClient` (new injectable test seam, alongside the existing `.telegram`); `connectMeta(input: ConnectMetaInput): Promise<{ items: ChannelConnection[] }>` + `type ConnectMetaInput = { platformGroup: "meta" | "whatsapp"; code: string; wabaId?: string; phoneNumberId?: string }` (`apps/web/src/components/integrations/channels-api.ts`, already `{items}` per C11) — the Embedded-Signup completion call the panel's Task-8 route (`POST /api/admin/channels/meta/connect`) consumes.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -3379,7 +3668,7 @@ describe("connectMeta", () => {
 });
 ```
 
-Append to `apps/web/src/app/api/admin/channels/channels.test.ts` (add `upsertChannelConnection, type MetaGraphClient` to the existing `@chaty/core` import at lines 18-23, then append after line 220):
+Append to `apps/web/src/app/api/admin/channels/channels.test.ts` (add `encryptCredential, upsertChannelConnection, type MetaGraphClient` to the existing `@chaty/core` import at lines 18-23 — `channelConnections`/`withTenant` are already imported from `@chaty/db` there — then append after line 220):
 
 ```ts
 const noopGraph: MetaGraphClient = {
@@ -3394,12 +3683,13 @@ const noopGraph: MetaGraphClient = {
   unsubscribeWabaApp: async () => {},
 };
 
-describe("disconnect — Meta-family unsubscribes from Graph first (SP1)", () => {
+describe("disconnect — Meta-family unsubscribes from Graph first (SP1, C10)", () => {
   it("unsubscribes messenger via its own external_ref as the page id", async () => {
     const id = await upsertChannelConnection(tenantId, {
       platform: "messenger",
       externalRef: "700100",
-      token: "PAGE_TOKEN_ABC",
+      credentials: { pageId: "700100", pageAccessToken: "PAGE_TOKEN_ABC" },
+      expiresAt: null,
       metadata: { pageName: "Test Page" },
       status: "active",
     });
@@ -3417,11 +3707,12 @@ describe("disconnect — Meta-family unsubscribes from Graph first (SP1)", () =>
     expect(active.find((c) => c.id === id)?.status).toBe("disabled");
   });
 
-  it("unsubscribes instagram via metadata.pageId, not its own ig external_ref", async () => {
+  it("unsubscribes instagram via metadata.pageId, not its own ig external_ref, reading credentials.pageAccessToken (C3, not a generic token field)", async () => {
     const id = await upsertChannelConnection(tenantId, {
       platform: "instagram",
       externalRef: "17841400000000999",
-      token: "PAGE_TOKEN_XYZ",
+      credentials: { pageId: "700200", pageAccessToken: "PAGE_TOKEN_XYZ", igId: "17841400000000999" },
+      expiresAt: null,
       metadata: { pageId: "700200" },
       status: "active",
     });
@@ -3437,11 +3728,12 @@ describe("disconnect — Meta-family unsubscribes from Graph first (SP1)", () =>
     expect(calls).toEqual([{ pageId: "700200", token: "PAGE_TOKEN_XYZ" }]);
   });
 
-  it("unsubscribes whatsapp via metadata.wabaId", async () => {
+  it("unsubscribes whatsapp via metadata.wabaId, reading credentials.accessToken (C3)", async () => {
     const id = await upsertChannelConnection(tenantId, {
       platform: "whatsapp",
       externalRef: "10987654399",
-      token: "WA_TOKEN_1",
+      credentials: { accessToken: "WA_TOKEN_1", phoneNumberId: "10987654399" },
+      expiresAt: null,
       metadata: { wabaId: "999888777" },
       status: "active",
     });
@@ -3457,11 +3749,12 @@ describe("disconnect — Meta-family unsubscribes from Graph first (SP1)", () =>
     expect(calls).toEqual([{ wabaId: "999888777", token: "WA_TOKEN_1" }]);
   });
 
-  it("a Graph unsubscribe failure does not block disable (best-effort)", async () => {
+  it("a Graph unsubscribe failure does not block disable (best-effort, C10) — still sets status='disabled'", async () => {
     const id = await upsertChannelConnection(tenantId, {
       platform: "messenger",
       externalRef: "700300",
-      token: "PAGE_TOKEN_FAIL",
+      credentials: { pageId: "700300", pageAccessToken: "PAGE_TOKEN_FAIL" },
+      expiresAt: null,
       metadata: {},
       status: "active",
     });
@@ -3477,14 +3770,26 @@ describe("disconnect — Meta-family unsubscribes from Graph first (SP1)", () =>
     expect(active.find((c) => c.id === id)?.status).toBe("disabled");
   });
 
-  it("an old dormant-paste row (no token, no metadata) disables without touching the Graph client", async () => {
-    const res = await connectChannel(tenantId, {
-      platform: "messenger",
-      pageId: "9001",
-      pageAccessToken: "EAAmessengerTokenDormant",
+  it("a row whose credentials never carried a Meta access token disables without touching the Graph client", async () => {
+    // Simulates a malformed/never-fully-connected row (not the legacy
+    // manual-paste path, which per C3 already writes the SAME pageId/
+    // pageAccessToken shape and so IS correctly unsubscribed by the fix
+    // below — see connectChannel/decryptToken in _lib.ts). Seeded directly
+    // (bypassing upsertChannelConnection's credential validation) since no
+    // real write path in this codebase produces this shape.
+    const id = await withTenant(tenantId, async (tx) => {
+      const [row] = await tx
+        .insert(channelConnections)
+        .values({
+          tenantId,
+          platform: "messenger",
+          credentials: encryptCredential({ pageId: "9001" }), // no pageAccessToken
+          externalRef: "9001",
+          status: "active",
+        })
+        .returning({ id: channelConnections.id });
+      return row!.id;
     });
-    expect(res.ok).toBe(true);
-    if (!res.ok) return;
     let called = false;
     const graph: MetaGraphClient = {
       ...noopGraph,
@@ -3493,8 +3798,30 @@ describe("disconnect — Meta-family unsubscribes from Graph first (SP1)", () =>
       },
     };
 
-    expect(await disconnectChannel(tenantId, res.connection.id, { graph })).toBe(true);
+    expect(await disconnectChannel(tenantId, id, { graph })).toBe(true);
     expect(called).toBe(false);
+    const active = await listChannelConnections(tenantId);
+    expect(active.find((c) => c.id === id)?.status).toBe("disabled");
+  });
+
+  it("a legacy manual-paste dormant row shares the SAME C3 credential shape, so disconnect unsubscribes it too", async () => {
+    const res = await connectChannel(tenantId, {
+      platform: "messenger",
+      pageId: "9002",
+      pageAccessToken: "EAAmessengerTokenDormant",
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    const calls: Array<{ pageId: string; token: string }> = [];
+    const graph: MetaGraphClient = {
+      ...noopGraph,
+      unsubscribePageApp: async (pageId, token) => {
+        calls.push({ pageId, token });
+      },
+    };
+
+    expect(await disconnectChannel(tenantId, res.connection.id, { graph })).toBe(true);
+    expect(calls).toEqual([{ pageId: "9002", token: "EAAmessengerTokenDormant" }]);
   });
 });
 ```
@@ -3504,7 +3831,7 @@ describe("disconnect — Meta-family unsubscribes from Graph first (SP1)", () =>
 ```
 DATABASE_URL="${DATABASE_URL%/chaty}/chaty_test" DATABASE_URL_OPS="${DATABASE_URL_OPS%/chaty}/chaty_test" DATABASE_URL_ADMIN="${DATABASE_URL_ADMIN%/chaty}/chaty_test" EMBEDDINGS_PROVIDER=fake MODEL_PROVIDER=mock ALLOW_FAKE_EMBEDDINGS=1 ALLOW_MOCK_MODEL=1 NODE_ENV=test pnpm --filter @chaty/web test src/app/api/admin/channels/channels.test.ts
 ```
-Expected: the four new "unsubscribes …" assertions FAIL — `expect(calls).toEqual([{...}])` sees `calls` still `[]` (current `disconnectChannel` never touches a Graph client, only flips `status`). The "old dormant-paste row" test passes trivially either way (no regression signal by itself — kept for coverage).
+Expected: the three "unsubscribes …" assertions and the "legacy manual-paste dormant row" assertion FAIL — `expect(calls).toEqual([{...}])` sees `calls` still `[]` (current `disconnectChannel` never touches a Graph client, only flips `status`, and `decryptToken` reads a nonexistent `token` field). The "a row whose credentials never carried a Meta access token" test passes trivially either way (no regression signal by itself — kept for coverage of the genuinely-no-token branch).
 
 ```
 DATABASE_URL="${DATABASE_URL%/chaty}/chaty_test" DATABASE_URL_OPS="${DATABASE_URL_OPS%/chaty}/chaty_test" DATABASE_URL_ADMIN="${DATABASE_URL_ADMIN%/chaty}/chaty_test" EMBEDDINGS_PROVIDER=fake MODEL_PROVIDER=mock ALLOW_FAKE_EMBEDDINGS=1 ALLOW_MOCK_MODEL=1 NODE_ENV=test pnpm --filter @chaty/web test src/components/integrations/channels-api.test.ts
@@ -3528,6 +3855,13 @@ import {
   type MetaGraphClient,
 } from "@chaty/core";
 import { z } from "zod";
+// RELATIVE import, not the `@/lib/log` alias — this file's own docstring
+// already avoids `@/` aliases (the vitest runner testing channels.test.ts
+// doesn't resolve them); every sibling _lib.ts (webhooks/telegram, /whatsapp,
+// /meta, /stripe) imports the logger the same relative way.
+import { createLogger, errorFields, LOG_SOURCE } from "../../../../lib/log";
+
+const log = createLogger(LOG_SOURCE.channelMeta);
 ```
 
 Replace `ConnectChannelDeps` (lines 155-158):
@@ -3553,12 +3887,27 @@ function isMetaFamily(platform: string): platform is "whatsapp" | "messenger" | 
   return platform === "whatsapp" || platform === "messenger" || platform === "instagram";
 }
 
-/** Decrypt the row's access token, or null on any failure — never throws (mirrors resolve.ts's decryptCreds). */
-function decryptToken(raw: unknown): string | null {
+/**
+ * The credentials object's access-token key, per Meta-family platform (C3 —
+ * the SAME shapes upsertChannelConnection validates and writes; identical map
+ * to Task 6's token-refresh.ts TOKEN_FIELD, kept local here since this module
+ * doesn't otherwise depend on token-refresh.ts). There is NO generic `token`
+ * field on any real row — messenger/instagram decrypt to `pageAccessToken`,
+ * whatsapp to `accessToken`.
+ */
+const DISCONNECT_TOKEN_FIELD: Record<"whatsapp" | "messenger" | "instagram", string> = {
+  whatsapp: "accessToken",
+  messenger: "pageAccessToken",
+  instagram: "pageAccessToken",
+};
+
+/** Decrypt the row's platform-exact access token (C3), or null on any failure — never throws (mirrors resolve.ts's decryptCreds). */
+function decryptToken(platform: "whatsapp" | "messenger" | "instagram", raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   try {
     const obj = decryptCredential<Record<string, unknown>>(raw);
-    return typeof obj["token"] === "string" ? obj["token"] : null;
+    const field = DISCONNECT_TOKEN_FIELD[platform];
+    return typeof obj[field] === "string" ? (obj[field] as string) : null;
   } catch {
     return null;
   }
@@ -3572,13 +3921,15 @@ function metaString(metadata: unknown, key: string): string | null {
 }
 
 /**
- * Best-effort Graph unsubscribe before a Meta-family row is disabled (SPEC §10:
- * disconnect UNSUBSCRIBES, then flips status=disabled). Mirrors Telegram's
+ * Best-effort Graph unsubscribe before a Meta-family row is disabled (SPEC §10,
+ * C10: disconnect UNSUBSCRIBES, then ALWAYS flips status=disabled — a Graph
+ * failure must never strand a row as undeletable). Mirrors Telegram's
  * best-effort deleteWebhook: a failure here (already-revoked token, network
- * blip, client construction failing on a missing env var, or a pre-SP1 dormant
- * row whose credentials never carried a `token`) must NOT block disconnect —
- * the row is disabled regardless, since a disabled row stops counting toward
- * maxChannels either way. Never throws.
+ * blip, client construction failing on a missing env var, or a row whose
+ * credentials never carried the platform's token field at all) does NOT
+ * throw out of this function — it's logged secret-free (platform + externalRef
+ * only, NEVER the token) and swallowed, so the caller (disconnectChannel)
+ * unconditionally proceeds to disable the row regardless of what happened here.
  */
 async function unsubscribeMetaFamily(
   platform: "whatsapp" | "messenger" | "instagram",
@@ -3587,8 +3938,8 @@ async function unsubscribeMetaFamily(
   metadata: unknown,
   graph: MetaGraphClient | undefined,
 ): Promise<void> {
-  const token = decryptToken(credentials);
-  if (!token) return; // never-subscribed (e.g. an old dormant-paste row) — nothing to unsubscribe
+  const token = decryptToken(platform, credentials);
+  if (!token) return; // never-subscribed / malformed credentials — nothing to unsubscribe
 
   try {
     const client = graph ?? new HttpMetaGraphClient();
@@ -3602,8 +3953,10 @@ async function unsubscribeMetaFamily(
     // subscribed_apps rides on the Page for both (design §4/§10).
     const pageId = platform === "messenger" ? externalRef : metaString(metadata, "pageId");
     if (pageId) await client.unsubscribePageApp(pageId, token);
-  } catch {
-    // best-effort — swallow; the row is disabled regardless (see disconnectChannel).
+  } catch (err) {
+    // C10: best-effort — never throws out of here; the row is disabled
+    // regardless (see disconnectChannel). Still visible to ops, secret-free.
+    log.warn("meta_unsubscribe_failed", { platform, externalRef, ...errorFields(err) });
   }
 }
 
@@ -3741,13 +4094,11 @@ function errMessage(e: unknown): string {
   return e instanceof ApiError ? e.message : "Something went wrong.";
 }
 
-/** Per-connection status → chip tone. */
+/** Per-connection status → chip tone. C9: the vocabulary is active | pending_review | needs_reauth | disabled | failed — never a bare "pending". */
 function connStatus(c: ChannelConnection): { tone: StatusTone; label: string } {
   switch (c.status) {
     case "active":
       return { tone: "live", label: "Live" };
-    case "pending":
-      return { tone: "wait", label: "Connecting…" };
     case "pending_review":
       return { tone: "wait", label: "Pending review" };
     case "needs_reauth":
@@ -3765,8 +4116,7 @@ function rowStatus(connections: ChannelConnection[]): { tone: StatusTone; label:
   if (connections.some((c) => c.status === "needs_reauth"))
     return { tone: "bad", label: "Needs reconnect" };
   if (connections.some((c) => c.status === "failed")) return { tone: "bad", label: "Failed" };
-  if (connections.some((c) => c.status === "pending" || c.status === "pending_review"))
-    return { tone: "wait", label: "Pending" };
+  if (connections.some((c) => c.status === "pending_review")) return { tone: "wait", label: "Pending" };
   return { tone: "off", label: "Not connected" };
 }
 
