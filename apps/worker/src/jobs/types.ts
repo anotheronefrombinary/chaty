@@ -30,6 +30,7 @@ export const QUEUES = {
   tenantDaily: "tenant_daily",
   helpcenterHolding: "helpcenter_holding",
   catalogTranslate: "catalog_translate",
+  channelTokenRefresh: "channel_token_refresh",
 } as const;
 
 export type QueueName = (typeof QUEUES)[keyof typeof QUEUES];
@@ -259,3 +260,20 @@ export const catalogTranslatePayloadSchema = z.union([
 ]);
 export type CatalogTranslatePayload = z.output<typeof catalogTranslatePayloadSchema>;
 export type CatalogTranslateEntityPayload = z.output<typeof catalogTranslateEntityPayloadSchema>;
+
+/**
+ * channel_token_refresh — SP1 Connect design §10 daily token-refresh sweep. A
+ * single scheduled marker; the handler calls @chaty/core refreshDueTokens()
+ * with a real MetaGraphClient (built from META_APP_ID/META_APP_SECRET), which
+ * discovers channel_connections rows whose expires_at falls within the next 7
+ * days (cross-tenant, ids + expires_at only — the §3 rollup-style read) and,
+ * inside each row's own withTenant(), mints and re-encrypts a fresh token or
+ * flags a revoked one needs_reauth. No-ops cleanly when the Meta app
+ * credentials are unset (dormant pre-launch, design doc §11). `trigger`
+ * distinguishes the scheduled run from an ad-hoc manual one; scheduled jobs
+ * may arrive with an empty payload, hence the default.
+ */
+export const channelTokenRefreshPayloadSchema = z.strictObject({
+  trigger: z.enum(["nightly-sweep", "manual"]).default("nightly-sweep"),
+});
+export type ChannelTokenRefreshPayload = z.output<typeof channelTokenRefreshPayloadSchema>;

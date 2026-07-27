@@ -9,6 +9,7 @@ import { captureWorkerException } from "../sentry.js";
 import { allowanceQueue } from "./allowance.js";
 import { analysisQueue } from "./analysis.js";
 import { catalogTranslateQueue } from "./catalog-translate.js";
+import { channelTokenRefreshQueue } from "./channel-token-refresh.js";
 import type { QueueDefinition } from "./define.js";
 import { expiryQueue } from "./expiry.js";
 import { faqSuggestionQueue } from "./faq-suggestion.js";
@@ -84,4 +85,5 @@ export const queueRegistry: readonly QueueDefinition[] = [
   tenantDailyQueue, // concurrency 1 — SPEC §5.6/§14.7 nightly reconciliation + rollup
   helpcenterHoldingQueue, // concurrency 1 — SPEC §11.1/§11.4 ~60s ask-a-human holding nudge
   catalogTranslateQueue, // concurrency 2 — SPEC §5 catalog machine-translation
+  channelTokenRefreshQueue, // concurrency 1 — SP1 Connect design §10 daily token-refresh sweep
 ];

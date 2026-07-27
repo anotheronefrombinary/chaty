@@ -25,6 +25,7 @@ import { loadEnv, requireEnv } from "./env.js";
 import { ALLOWANCE_SWEEP_CRON } from "./jobs/allowance.js";
 import { ANALYSIS_SWEEP_CRON, setAnalysisEnqueuer } from "./jobs/analysis.js";
 import { CATALOG_TRANSLATE_CRON } from "./jobs/catalog-translate.js";
+import { CHANNEL_TOKEN_REFRESH_CRON } from "./jobs/channel-token-refresh.js";
 import { EXPIRY_SWEEP_CRON } from "./jobs/expiry.js";
 import { FAQ_SUGGESTION_CRON } from "./jobs/faq-suggestion.js";
 import { HELPCENTER_HOLDING_CRON } from "./jobs/helpcenter-holding.js";
@@ -39,6 +40,7 @@ import {
   type AllowancePayload,
   type AnalysisPayload,
   type CatalogTranslatePayload,
+  type ChannelTokenRefreshPayload,
   type ExpiryPayload,
   type FaqSuggestionPayload,
   type HelpcenterHoldingPayload,
@@ -268,6 +270,20 @@ async function main(): Promise<void> {
     { tz: "UTC" },
   );
 
+  // Daily channel-connection token-refresh sweep (SP1 Connect design §10) at
+  // 04:45 UTC, after the 04:15 catalog-translate reconcile: refreshDueTokens()
+  // (@chaty/core) refreshes channel_connections rows whose expires_at falls
+  // within the next 7 days via the injectable MetaGraphClient, and flips a
+  // revoked/invalid token to needs_reauth. Self-contained (no fan-out
+  // enqueuer) — same shape as retention/allowance. No-ops cleanly pre-launch
+  // when META_APP_ID/META_APP_SECRET are unset.
+  await boss.schedule(
+    QUEUES.channelTokenRefresh,
+    CHANNEL_TOKEN_REFRESH_CRON,
+    { trigger: "nightly-sweep" } satisfies ChannelTokenRefreshPayload,
+    { tz: "UTC" },
+  );
+
   log.info("chaty worker up", {
     queues: queueRegistry.map((q) => ({
       name: q.name,
@@ -285,6 +301,7 @@ async function main(): Promise<void> {
       { queue: QUEUES.faqSuggestion, cron: FAQ_SUGGESTION_CRON, tz: "UTC" },
       { queue: QUEUES.helpcenterHolding, cron: HELPCENTER_HOLDING_CRON, tz: "UTC" },
       { queue: QUEUES.catalogTranslate, cron: CATALOG_TRANSLATE_CRON, tz: "UTC" },
+      { queue: QUEUES.channelTokenRefresh, cron: CHANNEL_TOKEN_REFRESH_CRON, tz: "UTC" },
     ],
     pgbossSchemaVersion: await boss.schemaVersion(),
     node: process.version,
