@@ -1,13 +1,15 @@
 "use client";
 
 /**
- * Customer channels (SPEC §11.1 / §15.2): connect a Telegram customer bot (LIVE
- * — paste the BotFather token) and the Meta-family channels (WhatsApp, Messenger,
- * Instagram) which ship DORMANT behind Meta App Review. Server-side enforcement
- * (encryption, tenant scoping, masking) is the API layer's job; this is the
- * operator UI over it. No credential ever comes back from the server.
+ * Customer channels (SPEC §11.1 / §15.2, SP1 connect design). Telegram: paste a
+ * BotFather token (LIVE). WhatsApp / Messenger / Instagram: Meta Embedded
+ * Signup — the JS SDK returns a short-lived code (+ WA waba_id/phone_number_id)
+ * which we POST to /api/admin/channels/meta/connect; the server exchanges it
+ * for long-lived tokens and subscribes the app to webhooks. The FB.login popup
+ * itself is only exercisable in a real browser against the founder's Meta app
+ * (dev mode) — validated manually, not by this file's automated tests.
  */
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -23,11 +25,14 @@ import {
 } from "./integration-row";
 import {
   connectChannel,
+  connectMeta,
   disconnectChannel,
   getChannels,
   type ChannelConnection,
   type ChannelPlatform,
   type ConnectChannelInput,
+  type ConnectMetaInput,
+  type MetaPlatformGroup,
 } from "./channels-api";
 
 const QK = ["channels"] as const;
@@ -36,13 +41,15 @@ function errMessage(e: unknown): string {
   return e instanceof ApiError ? e.message : "Something went wrong.";
 }
 
-/** Per-connection status → chip tone (the small chip inside an expanded row). */
+/** Per-connection status → chip tone. C9: the vocabulary is active | pending_review | needs_reauth | disabled | failed — never a bare "pending". */
 function connStatus(c: ChannelConnection): { tone: StatusTone; label: string } {
   switch (c.status) {
     case "active":
       return { tone: "live", label: "Live" };
     case "pending_review":
       return { tone: "wait", label: "Pending review" };
+    case "needs_reauth":
+      return { tone: "bad", label: "Needs reconnect" };
     case "failed":
       return { tone: "bad", label: "Failed" };
     default:
@@ -50,15 +57,13 @@ function connStatus(c: ChannelConnection): { tone: StatusTone; label: string } {
   }
 }
 
-/** Row-level status from a platform's connections (+ whether it's dormant). */
-function rowStatus(
-  connections: ChannelConnection[],
-  dormant: boolean,
-): { tone: StatusTone; label: string } {
+/** Row-level status rolled up from a platform's connections. */
+function rowStatus(connections: ChannelConnection[]): { tone: StatusTone; label: string } {
   if (connections.some((c) => c.status === "active")) return { tone: "live", label: "Live" };
+  if (connections.some((c) => c.status === "needs_reauth"))
+    return { tone: "bad", label: "Needs reconnect" };
   if (connections.some((c) => c.status === "failed")) return { tone: "bad", label: "Failed" };
-  if (dormant || connections.some((c) => c.status === "pending_review"))
-    return { tone: "wait", label: "Pending review" };
+  if (connections.some((c) => c.status === "pending_review")) return { tone: "wait", label: "Pending" };
   return { tone: "off", label: "Not connected" };
 }
 
@@ -75,8 +80,11 @@ interface PlatformMeta {
   meta: string;
   hint: string;
   refLabel: string;
-  fields: FieldSpec[];
-  dormant: boolean;
+  /** Telegram only — the manual paste form. */
+  fields?: FieldSpec[];
+  /** Meta-family only — the Embedded-Signup launch button label + group. */
+  cta?: string;
+  signupGroup?: MetaPlatformGroup;
 }
 
 const PLATFORM_META: Record<ChannelPlatform, PlatformMeta> = {
@@ -87,48 +95,130 @@ const PLATFORM_META: Record<ChannelPlatform, PlatformMeta> = {
     hint: "Create a bot with @BotFather, then paste its token. We verify, encrypt, and point the webhook at your workspace.",
     refLabel: "bot",
     fields: [{ name: "botToken", label: "Bot token", placeholder: "123456:ABC-DEF…" }],
-    dormant: false,
   },
   whatsapp: {
     monogram: "WA",
     title: "WhatsApp Business",
-    meta: "Cloud API — your own number",
-    hint: "Stored encrypted now; goes live once Meta App Review clears. Access token + phone number id.",
+    meta: "Cloud API — connect via Meta Embedded Signup",
+    hint: "Connect your WhatsApp Business number through Meta's signup flow. We never see your password — only a short-lived code we exchange server-side.",
     refLabel: "number",
-    fields: [
-      { name: "accessToken", label: "Access token", placeholder: "EAA…", type: "password" },
-      { name: "phoneNumberId", label: "Phone number id", placeholder: "1234567890" },
-    ],
-    dormant: true,
+    cta: "Connect WhatsApp",
+    signupGroup: "whatsapp",
   },
   messenger: {
     monogram: "MS",
     title: "Facebook Messenger",
-    meta: "Page id + Page access token",
-    hint: "Same Meta app as Instagram. Paste a Page id and Page access token; live after review.",
+    meta: "Same Facebook Login as Instagram",
+    hint: "Connect a Facebook Page through Meta's Embedded Signup. We subscribe your Page to messaging webhooks automatically.",
     refLabel: "page",
-    fields: [
-      { name: "pageId", label: "Page id", placeholder: "1029384756" },
-      { name: "pageAccessToken", label: "Page access token", placeholder: "EAA…", type: "password" },
-    ],
-    dormant: true,
+    cta: "Connect via Facebook",
+    signupGroup: "meta",
   },
   instagram: {
     monogram: "IG",
     title: "Instagram DM",
-    meta: "Professional DMs via the Meta app",
-    hint: "Instagram account id + linked Page access token; live after review.",
+    meta: "Same Facebook Login as Messenger",
+    hint: "Connecting a Page above also links its Instagram professional account here, if one is attached.",
     refLabel: "account",
-    fields: [
-      { name: "igId", label: "Instagram account id", placeholder: "17841400000000000" },
-      { name: "pageId", label: "Linked Page id", placeholder: "1029384756" },
-      { name: "pageAccessToken", label: "Page access token", placeholder: "EAA…", type: "password" },
-    ],
-    dormant: true,
+    cta: "Connect via Facebook",
+    signupGroup: "meta",
   },
 };
 
-const PLATFORM_ORDER: ChannelPlatform[] = ["telegram", "whatsapp", "messenger", "instagram"];
+const META_FAMILY: ChannelPlatform[] = ["whatsapp", "messenger", "instagram"];
+
+// ---------------------------------------------------------------------------
+// Meta JS SDK loader + Embedded Signup launch (SP1 design §4/§8).
+// ---------------------------------------------------------------------------
+
+interface FacebookLoginResponse {
+  status: string;
+  authResponse?: { code?: string } | null;
+}
+
+interface FacebookSdk {
+  init: (opts: { appId: string; version: string; xfbml?: boolean }) => void;
+  login: (
+    callback: (response: FacebookLoginResponse) => void,
+    options: Record<string, unknown>,
+  ) => void;
+}
+
+declare global {
+  interface Window {
+    FB?: FacebookSdk;
+    fbAsyncInit?: () => void;
+  }
+}
+
+let metaSdkPromise: Promise<void> | null = null;
+
+/** Loads + inits the Meta JS SDK exactly once per page. appId/version are the
+ * PUBLIC founder config (NEXT_PUBLIC_META_*, set alongside the server-only
+ * META_APP_SECRET) — the app secret never reaches the browser (SP1 §7). */
+function loadMetaSdk(): Promise<void> {
+  if (typeof window === "undefined") return Promise.reject(new Error("no window"));
+  if (window.FB) return Promise.resolve();
+  if (metaSdkPromise) return metaSdkPromise;
+  metaSdkPromise = new Promise((resolve, reject) => {
+    window.fbAsyncInit = () => {
+      window.FB?.init({
+        appId: process.env.NEXT_PUBLIC_META_APP_ID ?? "",
+        version: process.env.NEXT_PUBLIC_META_GRAPH_VERSION ?? "v21.0",
+        xfbml: false,
+      });
+      resolve();
+    };
+    if (document.getElementById("facebook-jssdk")) return;
+    const script = document.createElement("script");
+    script.id = "facebook-jssdk";
+    script.src = "https://connect.facebook.net/en_US/sdk.js";
+    script.async = true;
+    script.defer = true;
+    script.crossOrigin = "anonymous";
+    // No `integrity` (SRI) attribute: deliberate, not an oversight. Meta
+    // serves this URL unversioned and rewrites its contents server-side
+    // without notice (Meta's own Embedded-Signup docs load it the same
+    // unpinned way) — a hardcoded SRI hash would hard-break every tenant's
+    // connect flow on Meta's next silent update, for a script this code
+    // never trusts with a secret (the app secret stays server-side; this
+    // SDK only ever hands back a short-lived `code`, exchanged over HTTPS to
+    // graph.facebook.com by Meta's own client code).
+    script.onerror = () => reject(new Error("Failed to load the Meta SDK."));
+    document.body.appendChild(script);
+  });
+  return metaSdkPromise;
+}
+
+/** WA Embedded Signup posts session info via window `message` (SDK-documented),
+ * separate from FB.login's `code` callback — captured into a ref so the login
+ * callback can pair the two when it fires. */
+function useWhatsAppSignupSession() {
+  const sessionRef = useRef<{ wabaId: string; phoneNumberId: string } | null>(null);
+  useEffect(() => {
+    function onMessage(event: MessageEvent) {
+      if (event.origin !== "https://www.facebook.com") return;
+      try {
+        const data = JSON.parse(event.data as string) as {
+          type?: string;
+          event?: string;
+          data?: { waba_id?: string; phone_number_id?: string };
+        };
+        if (data.type === "WA_EMBEDDED_SIGNUP" && data.event === "FINISH" && data.data) {
+          const { waba_id, phone_number_id } = data.data;
+          if (waba_id && phone_number_id) {
+            sessionRef.current = { wabaId: waba_id, phoneNumberId: phone_number_id };
+          }
+        }
+      } catch {
+        // not our message — ignore
+      }
+    }
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, []);
+  return sessionRef;
+}
 
 export function ChannelsPanel() {
   const qc = useQueryClient();
@@ -151,6 +241,71 @@ export function ChannelsPanel() {
     },
     onError: (e) => toast.error(errMessage(e)),
   });
+  const connectMetaMut = useMutation({
+    mutationFn: (input: ConnectMetaInput) => connectMeta(input),
+    onSuccess: () => {
+      toast.success("Meta connection complete.");
+      void invalidate();
+    },
+    onError: (e) => toast.error(errMessage(e)),
+  });
+
+  const waSession = useWhatsAppSignupSession();
+
+  const launchMetaSignup = useCallback(async () => {
+    try {
+      await loadMetaSdk();
+    } catch {
+      toast.error("Could not load the Meta SDK.");
+      return;
+    }
+    window.FB?.login(
+      (response) => {
+        const code = response.authResponse?.code;
+        if (!code) return; // popup closed / cancelled — no toast
+        connectMetaMut.mutate({ platformGroup: "meta", code });
+      },
+      {
+        config_id: process.env.NEXT_PUBLIC_META_LOGIN_CONFIG_ID,
+        response_type: "code",
+        override_default_response_type: true,
+      },
+    );
+  }, [connectMetaMut]);
+
+  const launchWhatsAppSignup = useCallback(async () => {
+    try {
+      await loadMetaSdk();
+    } catch {
+      toast.error("Could not load the Meta SDK.");
+      return;
+    }
+    window.FB?.login(
+      (response) => {
+        const code = response.authResponse?.code;
+        const session = waSession.current;
+        if (!code || !session) {
+          toast.error("WhatsApp signup did not complete — try again.");
+          return;
+        }
+        connectMetaMut.mutate({
+          platformGroup: "whatsapp",
+          code,
+          wabaId: session.wabaId,
+          phoneNumberId: session.phoneNumberId,
+        });
+      },
+      {
+        config_id: process.env.NEXT_PUBLIC_META_WHATSAPP_CONFIG_ID,
+        response_type: "code",
+        override_default_response_type: true,
+        extras: { setup: {}, featureType: "", sessionInfoVersion: "3" },
+      },
+    );
+  }, [waSession, connectMetaMut]);
+
+  const launchSignup = (group: MetaPlatformGroup | undefined) =>
+    group === "whatsapp" ? launchWhatsAppSignup() : launchMetaSignup();
 
   const byPlatform = (p: ChannelPlatform): ChannelConnection[] =>
     (data?.items ?? []).filter((c) => c.platform === p && c.status !== "disabled");
@@ -164,8 +319,7 @@ export function ChannelsPanel() {
         monogram={meta.monogram}
         name={meta.title}
         meta={meta.meta}
-        status={rowStatus(connections, meta.dormant)}
-        quiet={meta.dormant}
+        status={rowStatus(connections)}
       >
         <p className="text-muted-foreground text-sm">{meta.hint}</p>
 
@@ -180,6 +334,16 @@ export function ChannelsPanel() {
                   </span>
                   <div className="flex items-center gap-2">
                     <StatusChip tone={st.tone} label={st.label} />
+                    {c.status === "needs_reauth" && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => void launchSignup(meta.signupGroup)}
+                        disabled={connectMetaMut.isPending}
+                      >
+                        Reconnect
+                      </Button>
+                    )}
                     <Button
                       size="sm"
                       variant="ghost"
@@ -195,13 +359,24 @@ export function ChannelsPanel() {
           </ul>
         )}
 
-        <ConnectForm
-          platform={platform}
-          fields={meta.fields}
-          pending={connect.isPending}
-          submitLabel={meta.dormant ? "Save for review" : "Connect"}
-          onSubmit={(values) => connect.mutate({ platform, ...values } as ConnectChannelInput)}
-        />
+        {platform === "telegram" ? (
+          <ConnectForm
+            platform={platform}
+            fields={meta.fields ?? []}
+            pending={connect.isPending}
+            submitLabel="Connect"
+            onSubmit={(values) => connect.mutate({ platform, ...values } as ConnectChannelInput)}
+          />
+        ) : (
+          <Button
+            size="sm"
+            className="w-fit"
+            onClick={() => void launchSignup(meta.signupGroup)}
+            disabled={connectMetaMut.isPending}
+          >
+            {connectMetaMut.isPending ? "Connecting…" : meta.cta}
+          </Button>
+        )}
       </IntegrationRow>
     );
   };
@@ -212,8 +387,8 @@ export function ChannelsPanel() {
       intro="Your agent answers on every channel with the same grounded brain as the website widget. Credentials are encrypted at rest and never shown again."
     >
       {renderRow("telegram")}
-      <RowGroupLabel>Meta channels — one app, available after Meta review</RowGroupLabel>
-      {PLATFORM_ORDER.filter((p) => PLATFORM_META[p].dormant).map(renderRow)}
+      <RowGroupLabel>Meta channels — one Facebook app powers WhatsApp, Messenger &amp; Instagram</RowGroupLabel>
+      {META_FAMILY.map(renderRow)}
       {isLoading && <p className="text-muted-foreground px-1 py-3 text-sm">Loading channels…</p>}
     </IntegrationSection>
   );

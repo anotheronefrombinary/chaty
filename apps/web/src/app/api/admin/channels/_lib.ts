@@ -27,12 +27,23 @@
 import { channelConnections, withTenant } from "@chaty/db";
 import {
   connectTelegramChannel,
+  decryptCredential,
   disconnectTelegramChannel,
   drizzleOperators,
   encryptCredential,
+  HttpMetaGraphClient,
+  MetaGraphError,
   type ConnectTelegramDeps,
+  type MetaGraphClient,
 } from "@chaty/core";
 import { z } from "zod";
+// RELATIVE import, not the `@/lib/log` alias — this file's own docstring
+// already avoids `@/` aliases (the vitest runner testing channels.test.ts
+// doesn't resolve them); every sibling _lib.ts (webhooks/telegram, /whatsapp,
+// /meta, /stripe) imports the logger the same relative way.
+import { createLogger, LOG_SOURCE } from "../../../../lib/log";
+
+const log = createLogger(LOG_SOURCE.channelMeta);
 
 /** The four §11.1 customer channels. */
 export const CHANNEL_PLATFORMS = ["telegram", "whatsapp", "messenger", "instagram"] as const;
@@ -155,6 +166,8 @@ export type ConnectChannelResult =
 export interface ConnectChannelDeps {
   /** Injected into @chaty/core connectTelegramChannel (tests pass a mock Bot API client). */
   telegram?: ConnectTelegramDeps;
+  /** Injected Graph client for Meta-family disconnect unsubscribe (tests pass a mock — no live calls). Defaults to HttpMetaGraphClient. */
+  graph?: MetaGraphClient;
 }
 
 /**
@@ -260,6 +273,94 @@ export async function connectChannel(
 // Disconnect
 // ---------------------------------------------------------------------------
 
+/** Meta-family platforms whose disconnect must unsubscribe from Graph first (SPEC §10). */
+function isMetaFamily(platform: string): platform is "whatsapp" | "messenger" | "instagram" {
+  return platform === "whatsapp" || platform === "messenger" || platform === "instagram";
+}
+
+/**
+ * The credentials object's access-token key, per Meta-family platform (C3 —
+ * the SAME shapes upsertChannelConnection validates and writes; identical map
+ * to Task 6's token-refresh.ts TOKEN_FIELD, kept local here since this module
+ * doesn't otherwise depend on token-refresh.ts). There is NO generic `token`
+ * field on any real row — messenger/instagram decrypt to `pageAccessToken`,
+ * whatsapp to `accessToken`.
+ */
+const DISCONNECT_TOKEN_FIELD: Record<"whatsapp" | "messenger" | "instagram", string> = {
+  whatsapp: "accessToken",
+  messenger: "pageAccessToken",
+  instagram: "pageAccessToken",
+};
+
+/** Decrypt the row's platform-exact access token (C3), or null on any failure — never throws (mirrors resolve.ts's decryptCreds). */
+function decryptToken(platform: "whatsapp" | "messenger" | "instagram", raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  try {
+    const obj = decryptCredential<Record<string, unknown>>(raw);
+    const field = DISCONNECT_TOKEN_FIELD[platform];
+    return typeof obj[field] === "string" ? (obj[field] as string) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Read a string field off the (plaintext, non-secret) metadata jsonb column. */
+function metaString(metadata: unknown, key: string): string | null {
+  if (typeof metadata !== "object" || metadata === null) return null;
+  const v = (metadata as Record<string, unknown>)[key];
+  return typeof v === "string" ? v : null;
+}
+
+/**
+ * Best-effort Graph unsubscribe before a Meta-family row is disabled (SPEC §10,
+ * C10: disconnect UNSUBSCRIBES, then ALWAYS flips status=disabled — a Graph
+ * failure must never strand a row as undeletable). Mirrors Telegram's
+ * best-effort deleteWebhook: a failure here (already-revoked token, network
+ * blip, client construction failing on a missing env var, or a row whose
+ * credentials never carried the platform's token field at all) does NOT
+ * throw out of this function — it's logged secret-free (platform + externalRef
+ * only, NEVER the token) and swallowed, so the caller (disconnectChannel)
+ * unconditionally proceeds to disable the row regardless of what happened here.
+ */
+async function unsubscribeMetaFamily(
+  platform: "whatsapp" | "messenger" | "instagram",
+  externalRef: string | null,
+  credentials: unknown,
+  metadata: unknown,
+  graph: MetaGraphClient | undefined,
+): Promise<void> {
+  const token = decryptToken(platform, credentials);
+  if (!token) return; // never-subscribed / malformed credentials — nothing to unsubscribe
+
+  try {
+    const client = graph ?? new HttpMetaGraphClient();
+    if (platform === "whatsapp") {
+      const wabaId = metaString(metadata, "wabaId") ?? externalRef;
+      if (wabaId) await client.unsubscribeWabaApp(wabaId, token);
+      return;
+    }
+    // messenger: external_ref IS the page id. instagram: the owning page id
+    // lives in metadata.pageId (the counterpart to messenger's linked-ig-id) —
+    // subscribed_apps rides on the Page for both (design §4/§10).
+    const pageId = platform === "messenger" ? externalRef : metaString(metadata, "pageId");
+    if (pageId) await client.unsubscribePageApp(pageId, token);
+  } catch (err) {
+    // C10: best-effort — never throws out of here; the row is disabled
+    // regardless (see disconnectChannel). Trust boundary (mirrors the fix
+    // already applied in meta-connect.ts's C7 per-Page failure path): only a
+    // MetaGraphError's `.message` is CONTRACTUALLY secret-free (./meta-graph's
+    // own docstring) — any other thrown value (e.g. a raw network/fetch
+    // failure, or anything a future graph implementation might throw)
+    // collapses to a fixed, secret-free reason code instead of being logged
+    // verbatim via errorFields().
+    log.warn("meta_unsubscribe_failed", {
+      platform,
+      externalRef,
+      reason: err instanceof MetaGraphError ? err.message : "graph_unsubscribe_error",
+    });
+  }
+}
+
 /** Returns false when the id is missing/foreign for this tenant (→ uniform 404). */
 export async function disconnectChannel(
   tenantId: string,
@@ -268,24 +369,34 @@ export async function disconnectChannel(
 ): Promise<boolean> {
   if (!z.uuid().safeParse(connectionId).success) return false;
 
-  const platform = await withTenant(tenantId, async (tx) => {
+  const row = await withTenant(tenantId, async (tx) => {
     const { and, eq } = drizzleOperators();
     const rows = await tx
-      .select({ platform: channelConnections.platform })
+      .select({
+        platform: channelConnections.platform,
+        externalRef: channelConnections.externalRef,
+        credentials: channelConnections.credentials,
+        metadata: channelConnections.metadata,
+      })
       .from(channelConnections)
       .where(
         and(eq(channelConnections.id, connectionId), eq(channelConnections.tenantId, tenantId)),
       )
       .limit(1);
-    return rows[0]?.platform ?? null;
+    return rows[0] ?? null;
   });
-  if (platform === null) return false;
+  if (row === null) return false;
 
+  const platform = row.platform;
   if (platform === "telegram") {
     // @chaty/core detaches the webhook (best-effort) and marks the row disabled,
     // keeping it so conversation history stays attributable.
     const res = await disconnectTelegramChannel(tenantId, connectionId, deps.telegram ?? {});
     return res.ok;
+  }
+
+  if (isMetaFamily(platform)) {
+    await unsubscribeMetaFamily(platform, row.externalRef, row.credentials, row.metadata, deps.graph);
   }
 
   await withTenant(tenantId, async (tx) => {

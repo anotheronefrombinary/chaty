@@ -35,6 +35,27 @@ export function connectChannel(input: ConnectChannelInput): Promise<ChannelConne
   });
 }
 
+export type MetaPlatformGroup = "meta" | "whatsapp";
+
+/**
+ * SP1 Embedded Signup completion: the short-lived `code` (+ WhatsApp
+ * waba_id/phone_number_id) the Meta JS SDK returns client-side. Exchanged
+ * server-side for long-lived tokens — the app secret never reaches the browser.
+ */
+export interface ConnectMetaInput {
+  platformGroup: MetaPlatformGroup;
+  code: string;
+  wabaId?: string;
+  phoneNumberId?: string;
+}
+
+export function connectMeta(input: ConnectMetaInput): Promise<{ items: ChannelConnection[] }> {
+  return apiFetch<{ items: ChannelConnection[] }>("/api/admin/channels/meta/connect", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
 export function disconnectChannel(id: string): Promise<{ ok: true }> {
   return apiFetch<{ ok: true }>(`/api/admin/channels/${id}`, { method: "DELETE" });
 }

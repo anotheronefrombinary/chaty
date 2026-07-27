@@ -18,7 +18,10 @@ import {
 import {
   decryptCredential,
   drizzleOperators,
+  encryptCredential,
   isEncryptedCredential,
+  upsertChannelConnection,
+  type MetaGraphClient,
   type TelegramBotClientFactory,
 } from "@chaty/core";
 import {
@@ -216,5 +219,163 @@ describe("disconnect", () => {
     expect(active.find((c) => c.id === res.connection.id)?.status ?? "disabled").toBe("disabled");
     expect(await disconnectChannel(tenantId, "not-a-uuid")).toBe(false);
     expect(await disconnectChannel(tenantId, crypto.randomUUID())).toBe(false);
+  });
+});
+
+const noopGraph: MetaGraphClient = {
+  exchangeCode: async () => ({ accessToken: "noop" }),
+  getLongLivedToken: async () => ({ accessToken: "noop" }),
+  listManagedPages: async () => [],
+  getPageInstagram: async () => null,
+  subscribePageApp: async () => {},
+  unsubscribePageApp: async () => {},
+  waRegisterPhone: async () => {},
+  subscribeWabaApp: async () => {},
+  unsubscribeWabaApp: async () => {},
+};
+
+describe("disconnect — Meta-family unsubscribes from Graph first (SP1, C10)", () => {
+  it("unsubscribes messenger via its own external_ref as the page id", async () => {
+    const id = await upsertChannelConnection(tenantId, {
+      platform: "messenger",
+      externalRef: "700100",
+      credentials: { pageId: "700100", pageAccessToken: "PAGE_TOKEN_ABC" },
+      expiresAt: null,
+      metadata: { pageName: "Test Page" },
+      status: "active",
+    });
+    const calls: Array<{ pageId: string; token: string }> = [];
+    const graph: MetaGraphClient = {
+      ...noopGraph,
+      unsubscribePageApp: async (pageId, token) => {
+        calls.push({ pageId, token });
+      },
+    };
+
+    expect(await disconnectChannel(tenantId, id, { graph })).toBe(true);
+    expect(calls).toEqual([{ pageId: "700100", token: "PAGE_TOKEN_ABC" }]);
+    const active = await listChannelConnections(tenantId);
+    expect(active.find((c) => c.id === id)?.status).toBe("disabled");
+  });
+
+  it("unsubscribes instagram via metadata.pageId, not its own ig external_ref, reading credentials.pageAccessToken (C3, not a generic token field)", async () => {
+    const id = await upsertChannelConnection(tenantId, {
+      platform: "instagram",
+      externalRef: "17841400000000999",
+      credentials: { pageId: "700200", pageAccessToken: "PAGE_TOKEN_XYZ", igId: "17841400000000999" },
+      expiresAt: null,
+      metadata: { pageId: "700200" },
+      status: "active",
+    });
+    const calls: Array<{ pageId: string; token: string }> = [];
+    const graph: MetaGraphClient = {
+      ...noopGraph,
+      unsubscribePageApp: async (pageId, token) => {
+        calls.push({ pageId, token });
+      },
+    };
+
+    expect(await disconnectChannel(tenantId, id, { graph })).toBe(true);
+    expect(calls).toEqual([{ pageId: "700200", token: "PAGE_TOKEN_XYZ" }]);
+  });
+
+  it("unsubscribes whatsapp via metadata.wabaId, reading credentials.accessToken (C3)", async () => {
+    const id = await upsertChannelConnection(tenantId, {
+      platform: "whatsapp",
+      externalRef: "10987654399",
+      credentials: { accessToken: "WA_TOKEN_1", phoneNumberId: "10987654399" },
+      expiresAt: null,
+      metadata: { wabaId: "999888777" },
+      status: "active",
+    });
+    const calls: Array<{ wabaId: string; token: string }> = [];
+    const graph: MetaGraphClient = {
+      ...noopGraph,
+      unsubscribeWabaApp: async (wabaId, token) => {
+        calls.push({ wabaId, token });
+      },
+    };
+
+    expect(await disconnectChannel(tenantId, id, { graph })).toBe(true);
+    expect(calls).toEqual([{ wabaId: "999888777", token: "WA_TOKEN_1" }]);
+  });
+
+  it("a Graph unsubscribe failure does not block disable (best-effort, C10) — still sets status='disabled'", async () => {
+    const id = await upsertChannelConnection(tenantId, {
+      platform: "messenger",
+      externalRef: "700300",
+      credentials: { pageId: "700300", pageAccessToken: "PAGE_TOKEN_FAIL" },
+      expiresAt: null,
+      metadata: {},
+      status: "active",
+    });
+    const graph: MetaGraphClient = {
+      ...noopGraph,
+      unsubscribePageApp: async () => {
+        throw new Error("Graph 500");
+      },
+    };
+
+    expect(await disconnectChannel(tenantId, id, { graph })).toBe(true);
+    const active = await listChannelConnections(tenantId);
+    expect(active.find((c) => c.id === id)?.status).toBe("disabled");
+  });
+
+  it("a row whose credentials never carried a Meta access token disables without touching the Graph client", async () => {
+    // Simulates a malformed/never-fully-connected row (not the legacy
+    // manual-paste path, which per C3 already writes the SAME pageId/
+    // pageAccessToken shape and so IS correctly unsubscribed by the fix
+    // below — see connectChannel/decryptToken in _lib.ts). Seeded directly
+    // (bypassing upsertChannelConnection's credential validation) since no
+    // real write path in this codebase produces this shape.
+    // NOTE (external_ref "9099" not "9001"): the pre-existing describe("disconnect")
+    // test above already claims (tenantId, "messenger", "9001") via
+    // channel_connections_ref_idx, a unique index that is NOT status-scoped
+    // (WHERE external_ref IS NOT NULL only) — reusing "9001" here 23505s.
+    const id = await withTenant(tenantId, async (tx) => {
+      const [row] = await tx
+        .insert(channelConnections)
+        .values({
+          tenantId,
+          platform: "messenger",
+          credentials: encryptCredential({ pageId: "9099" }), // no pageAccessToken
+          externalRef: "9099",
+          status: "active",
+        })
+        .returning({ id: channelConnections.id });
+      return row!.id;
+    });
+    let called = false;
+    const graph: MetaGraphClient = {
+      ...noopGraph,
+      unsubscribePageApp: async () => {
+        called = true;
+      },
+    };
+
+    expect(await disconnectChannel(tenantId, id, { graph })).toBe(true);
+    expect(called).toBe(false);
+    const active = await listChannelConnections(tenantId);
+    expect(active.find((c) => c.id === id)?.status).toBe("disabled");
+  });
+
+  it("a legacy manual-paste dormant row shares the SAME C3 credential shape, so disconnect unsubscribes it too", async () => {
+    const res = await connectChannel(tenantId, {
+      platform: "messenger",
+      pageId: "9002",
+      pageAccessToken: "EAAmessengerTokenDormant",
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    const calls: Array<{ pageId: string; token: string }> = [];
+    const graph: MetaGraphClient = {
+      ...noopGraph,
+      unsubscribePageApp: async (pageId, token) => {
+        calls.push({ pageId, token });
+      },
+    };
+
+    expect(await disconnectChannel(tenantId, res.connection.id, { graph })).toBe(true);
+    expect(calls).toEqual([{ pageId: "9002", token: "EAAmessengerTokenDormant" }]);
   });
 });

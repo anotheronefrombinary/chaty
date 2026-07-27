@@ -1,9 +1,11 @@
 /**
- * DELETE /api/admin/channels/:id — disconnect a customer channel (SPEC §11.1).
- * Telegram detaches its webhook (best-effort) and the row is marked `disabled`
- * (kept so conversation history stays attributable); Meta-family rows are marked
- * disabled. A missing/foreign id is a uniform 404 (RLS-invisible → not yours ==
- * does not exist).
+ * DELETE /api/admin/channels/:id — disconnect a customer channel (SPEC §11.1,
+ * SP1 §10). Telegram detaches its webhook (best-effort) and the row is marked
+ * `disabled` (kept so conversation history stays attributable); Meta-family
+ * rows (whatsapp/messenger/instagram) first unsubscribe from Graph
+ * `subscribed_apps` (best-effort — see _lib.ts's disconnectChannel), then are
+ * marked disabled. A missing/foreign id is a uniform 404 (RLS-invisible → not
+ * yours == does not exist).
  */
 import { NextResponse } from "next/server";
 import { requireTenant } from "@/lib/guard";
