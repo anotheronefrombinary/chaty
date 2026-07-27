@@ -325,6 +325,16 @@ const COVERED_ENDPOINTS: CoveredEndpoint[] = [
     route: "/api/admin/channels/[id]",
     probePath: () => `/api/admin/channels/${FALLBACK_UUID}`,
   },
+  // SP1 (2026-07-27): Meta/WhatsApp Embedded Signup connect — requireTenant()+
+  // withTenant scoped exactly like the sibling POST above; covered here by the
+  // automatic 401 sweep. persistMetaConnect's own DB-backed contract (tenant
+  // isolation, per-row status, the maxChannels regression) is unit-tested in
+  // apps/web/src/app/api/admin/channels/meta/connect/meta-connect-route.test.ts.
+  {
+    method: "POST",
+    route: "/api/admin/channels/meta/connect",
+    probePath: () => "/api/admin/channels/meta/connect",
+  },
   { method: "GET", route: "/api/admin/catalog", probePath: () => "/api/admin/catalog" },
   { method: "POST", route: "/api/admin/catalog", probePath: () => "/api/admin/catalog" },
   {

@@ -12,6 +12,7 @@
  * readers the Billing page / console consume.
  */
 import { withTenant } from "@chaty/db";
+import { activeConnectionCount } from "../channels/connections";
 import { drizzleOperators } from "../products/operators";
 import {
   getPlan,
@@ -189,11 +190,17 @@ async function countRows(tenantId: string, table: string): Promise<number> {
 }
 
 /**
- * Connected channels = channel_connections rows (ANY status). The always-on
- * widget is NOT a row here, so it never counts against maxChannels.
+ * Connected channels for `maxChannels` (SP1 fix, 2026-07-27): delegates to
+ * activeConnectionCount so this counts only LIVE rows — active |
+ * pending_review | needs_reauth. `disabled`/`failed` rows are terminal and
+ * must NOT occupy quota forever. Previously this counted EVERY channel_connections row
+ * regardless of status (countRows unfiltered) — a live lockout bug: a tenant
+ * who disconnected+reconnected enough times could never connect again even
+ * with free slots (SP1 design §1/§3). The always-on widget is not a
+ * channel_connections row at all, so it never counted either way.
  */
 export async function countChannels(tenantId: string): Promise<number> {
-  return countRows(tenantId, "channel_connections");
+  return activeConnectionCount(tenantId);
 }
 
 /** Store catalog connections = catalog_connections rows. */
