@@ -30,6 +30,18 @@
  * DB-backed because RLS + the encrypted-at-rest column are DB properties, not
  * mockable. Each test provisions its own tenant; torn down via the tenants FK
  * cascade in afterAll.
+ *
+ * Review fixes (code review of commit 37f2320) add two more sections:
+ *   - "maxChannels fan-out gate (Critical fix)": proves persistMetaConnect
+ *     re-checks the limit against the REAL number of rows completion returns
+ *     (not the pre-check's "room for one more?"), and that a block persists
+ *     NOTHING — no partial write.
+ *   - "error trust boundary (Important fix)": proves a non-MetaGraphError
+ *     completion failure (e.g. a raw network exception, which could carry a
+ *     URL-embedded secret per exchangeCode/getLongLivedToken's query-param
+ *     design) collapses to the fixed "connect_failed" code — never the raw
+ *     thrown text — while a genuine MetaGraphError's message (contractually
+ *     secret-free) still passes through unchanged.
  */
 import { afterAll, describe, expect, it } from "vitest";
 import {
@@ -46,6 +58,7 @@ import {
   decryptCredential,
   drizzleOperators,
   encryptCredential,
+  MetaGraphError,
   type MetaGraphClient,
 } from "@chaty/core";
 import { planLimitBlock } from "../../../../../../lib/entitlements";
@@ -64,11 +77,18 @@ async function createUser(): Promise<string> {
   return id;
 }
 
-async function createTenant(): Promise<string> {
+/** `plan` defaults to the column default ('trial', maxChannels=1) — pass "starter" (maxChannels=3) etc. to test headroom. */
+async function createTenant(plan?: string): Promise<string> {
   const suffix = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
   const [row] = await getAppDb()
     .insert(tenants)
-    .values({ name: `MC ${suffix}`, slug: `mc-test-${suffix}`, publicKey: `pk_test_mc_${suffix}`, settings: {} })
+    .values({
+      name: `MC ${suffix}`,
+      slug: `mc-test-${suffix}`,
+      publicKey: `pk_test_mc_${suffix}`,
+      settings: {},
+      ...(plan ? { plan } : {}),
+    })
     .returning({ id: tenants.id });
   const tenantId = row!.id;
   createdTenantIds.push(tenantId);
@@ -155,7 +175,12 @@ describe("metaConnectBodySchema", () => {
 
 describe("meta connect — Messenger + Instagram fan-out", () => {
   it("persists messenger + instagram rows sharing the Page token, both active, credentials shaped per C3", async () => {
-    const tenantId = await createTenant();
+    // Review fix note: a fresh TRIAL tenant (maxChannels=1) is now correctly
+    // BLOCKED by the Critical fix below (this exact 2-row fan-out at 0
+    // existing channels is that fix's own regression scenario) — so this C3
+    // shape test uses a "starter" tenant (maxChannels=3) for headroom; the
+    // blocking behavior itself is proven in "maxChannels fan-out gate".
+    const tenantId = await createTenant("starter");
     const client = mockMetaGraphClient();
     const result = await persistMetaConnect(tenantId, { platformGroup: "meta", code: "signup-code-1" }, { client });
     expect(result.ok).toBe(true);
@@ -179,13 +204,99 @@ describe("meta connect — Messenger + Instagram fan-out", () => {
 
   it("a total completion failure (bad code) persists nothing and returns ok:false", async () => {
     const tenantId = await createTenant();
+    // Realistic shape: production HttpMetaGraphClient only ever throws
+    // MetaGraphError (see ./meta-graph) — its `.message` is contractually
+    // secret-free, so it passes through persistMetaConnect's catch unchanged
+    // (the "error trust boundary" section below covers the non-MetaGraphError case).
     const client = mockMetaGraphClient({
       exchangeCode: async () => {
-        throw new Error("invalid_code");
+        throw new MetaGraphError("invalid_code");
       },
     });
     const result = await persistMetaConnect(tenantId, { platformGroup: "meta", code: "bad-code" }, { client });
     expect(result).toMatchObject({ ok: false, error: "invalid_code" });
+    expect(await rawRows(tenantId)).toHaveLength(0);
+  });
+});
+
+describe("meta connect — maxChannels fan-out gate (Critical fix)", () => {
+  it("blocks the WHOLE batch, persisting NOTHING, when a 1-Page signup's fan-out (messenger+instagram) would exceed maxChannels=1 at 0 existing channels", async () => {
+    const tenantId = await createTenant();
+    // Default mockMetaGraphClient: ONE granted Page with a linked IG account
+    // -> completeMetaConnect returns 2 rows (messenger + instagram) from this
+    // ONE `code`, exactly the fan-out the pre-check ("room for one more?")
+    // cannot see — this is the bug this task's own test file (above) proves
+    // ("persists messenger + instagram rows... toHaveLength(2)").
+    const client = mockMetaGraphClient();
+    const result = await persistMetaConnect(
+      tenantId,
+      { platformGroup: "meta", code: "signup-code-fanout" },
+      { client },
+    );
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error).toBe("plan_limit");
+    // Same 402 plan_limit shape every other quota gate uses (planBulkLimitBlock).
+    expect(result.block).toMatchObject({
+      error: "plan_limit",
+      status: 402,
+      limitKey: "maxChannels",
+      limit: 1,
+      current: 0,
+    });
+    // The worst outcome would be a partial write (e.g. messenger persisted,
+    // instagram silently dropped) — assert NOTHING landed.
+    expect(await rawRows(tenantId)).toHaveLength(0);
+  });
+
+  it("does NOT block a 2-row fan-out that fits within headroom (starter plan, maxChannels=3, 0 existing) — the gate isn't over-strict", async () => {
+    const tenantId = await createTenant("starter");
+    const client = mockMetaGraphClient();
+    const result = await persistMetaConnect(
+      tenantId,
+      { platformGroup: "meta", code: "signup-code-fits" },
+      { client },
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.connections).toHaveLength(2);
+    expect(await rawRows(tenantId)).toHaveLength(2);
+  });
+});
+
+describe("meta connect — error trust boundary (Important fix)", () => {
+  it("a non-MetaGraphError completion failure collapses to the fixed 'connect_failed' code — no raw thrown/secret text reaches the result", async () => {
+    const tenantId = await createTenant();
+    const SENTINEL_SECRET = "leaked-client-secret-should-never-surface-9f3c1a7e";
+    const client = mockMetaGraphClient({
+      exchangeCode: async () => {
+        // Simulates the review's concrete scenario: a raw network/fetch
+        // exception (NOT a MetaGraphError) whose message echoes the request
+        // URL — exchangeCode/getLongLivedToken put client_secret/code in
+        // that URL by Graph's own design (see ./meta-graph module doc).
+        throw new Error(
+          `fetch failed: https://graph.facebook.com/v21.0/oauth/access_token?client_secret=${SENTINEL_SECRET}`,
+        );
+      },
+    });
+    const result = await persistMetaConnect(tenantId, { platformGroup: "meta", code: "any-code" }, { client });
+    expect(result).toMatchObject({ ok: false, error: "connect_failed" });
+    // Belt-and-suspenders: the sentinel must not appear ANYWHERE in the result
+    // persistMetaConnect hands back to route.ts (which route.ts, in turn,
+    // never echoes into the client response body — see route.ts).
+    expect(JSON.stringify(result)).not.toContain(SENTINEL_SECRET);
+    expect(await rawRows(tenantId)).toHaveLength(0);
+  });
+
+  it("a genuine MetaGraphError's message (contractually secret-free) still passes through unchanged", async () => {
+    const tenantId = await createTenant();
+    const client = mockMetaGraphClient({
+      exchangeCode: async () => {
+        throw new MetaGraphError("code_expired");
+      },
+    });
+    const result = await persistMetaConnect(tenantId, { platformGroup: "meta", code: "expired-code" }, { client });
+    expect(result).toMatchObject({ ok: false, error: "code_expired" });
     expect(await rawRows(tenantId)).toHaveLength(0);
   });
 });

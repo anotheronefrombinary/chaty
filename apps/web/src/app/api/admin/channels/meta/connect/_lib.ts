@@ -5,8 +5,9 @@
  * SHARED CONTRACT v2 C4/C5/C7/C11).
  * Not a route file — holds the tenant-scoped logic route.ts rides over, and is
  * the unit under test in meta-connect-route.test.ts (so it must NOT import the
- * `@/lib/guard` / `@/lib/entitlements` path aliases the vitest runner doesn't
- * resolve — same posture as the sibling `../../_lib.ts`).
+ * `@/lib/guard` / `@/lib/entitlements` path ALIASES — same posture as the
+ * sibling `../../_lib.ts`; where this module needs `@/lib/entitlements`'s
+ * `planBulkLimitBlock` it imports it by RELATIVE path instead, see below).
  *
  * What it owns: validating the client SDK's `{platformGroup, code, wabaId?,
  * phoneNumberId?}` body, dispatching to the injected-client @chaty/core
@@ -22,10 +23,50 @@
  * code, Graph rejects the exchange) throws before any endpoint identity is
  * known, so there is nothing to persist — it surfaces as `{ok:false}` for
  * route.ts to map to 400/502.
+ *
+ * Review fix (Critical — maxChannels quota bypass): route.ts's pre-check only
+ * asks "is there room for ONE more?", but completion can fan ONE granted Page
+ * out into TWO rows (messenger + a linked instagram, sharing the Page token —
+ * see completeMetaConnect). A tenant sitting at (cap - 1) would pass the
+ * pre-check and then have 2 rows land against a 1-room cap. This module is
+ * where `rows.length` is first known, so it re-checks the SAME `maxChannels`
+ * limit against the actual fan-out, AFTER completion resolves but BEFORE the
+ * persist loop — the authoritative gate. Product decision: reject the WHOLE
+ * batch (same `plan_limit` 402 shape every other quota gate uses) rather than
+ * truncating to the first N rows. Truncating would silently drop e.g. the
+ * Instagram row, leaving the tenant half-connected with no explanation and no
+ * way to tell from the response that anything was dropped — rejecting is
+ * honest (the tenant sees exactly why) and reversible (retry after upgrading,
+ * nothing was written).
+ *
+ * Review fix (Important — raw Graph/network error text leaking to the
+ * client): the completion catch below now narrows to trusting ONLY a
+ * MetaGraphError's `.message` (module contract: "message/code/subcode never
+ * contain a token", see ./meta-graph) — any other thrown value (e.g. a raw
+ * fetch/network Error, which can echo a URL, and exchangeCode/
+ * getLongLivedToken put client_secret/code in that URL by Graph's own design)
+ * collapses to the fixed, secret-free reason "connect_failed". Mirrors the
+ * trust-boundary fix already applied in meta-connect.ts's C7 per-Page failure
+ * path and channels/_lib.ts's unsubscribeMetaFamily. route.ts additionally
+ * never forwards this string verbatim into the client-facing JSON body
+ * (belt-and-suspenders — see route.ts's own comment).
  */
 import type { ChannelPlatform, ConnectedEndpoint, MetaGraphClient } from "@chaty/core";
-import { completeMetaConnect, completeWhatsAppConnect, upsertChannelConnection } from "@chaty/core";
+import {
+  completeMetaConnect,
+  completeWhatsAppConnect,
+  countChannels,
+  MetaGraphError,
+  upsertChannelConnection,
+} from "@chaty/core";
 import { z } from "zod";
+// RELATIVE import (not the `@/lib/entitlements` alias) — mirrors this file's
+// own posture (see the module-level docstring above) and the sibling
+// channels/_lib.ts's relative import of ../../../../lib/log: this module is
+// the direct unit-under-test in meta-connect-route.test.ts, so it stays off
+// the `@/` path aliases regardless of whether the vitest resolver has since
+// been taught to resolve them for other call sites.
+import { planBulkLimitBlock, type PlanBlock } from "../../../../../../lib/entitlements";
 
 const metaGroupSchema = z.object({
   platformGroup: z.literal("meta"),
@@ -61,8 +102,15 @@ export type MetaConnectResult =
   | { ok: true; connections: PersistedMetaConnection[] }
   | {
       ok: false;
-      /** the completion function's thrown Error#message — a short, secret-free code */
+      /**
+       * A short, secret-free reason code: either a MetaGraphError#message
+       * (contractually secret-free, see ./meta-graph), the fixed fallback
+       * "connect_failed" for any other thrown value, or the fixed code
+       * "plan_limit" when `block` is set (the maxChannels fan-out gate).
+       */
       error: string;
+      /** Set only for the maxChannels fan-out gate (error === "plan_limit") — route.ts renders this via planBlockResponse, the same 402 shape every other quota gate uses. */
+      block?: PlanBlock;
     };
 
 /**
@@ -91,7 +139,21 @@ export async function persistMetaConnect(
             }),
           ];
   } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : "graph_error" };
+    // Trust boundary (Important fix, see module doc): only a MetaGraphError's
+    // `.message` is contractually secret-free — anything else collapses to a
+    // fixed, safe code rather than being echoed toward the client.
+    return { ok: false, error: err instanceof MetaGraphError ? err.message : "connect_failed" };
+  }
+
+  // Critical fix (see module doc): route.ts's pre-check only asked "room for
+  // ONE more?" before completion ran. Completion can return MORE than one row
+  // per granted Page (messenger + linked instagram), so this is the
+  // AUTHORITATIVE gate — checked against the REAL row count, before any row
+  // is persisted. Blocks the whole batch (no partial write) rather than
+  // truncating.
+  const block = await planBulkLimitBlock(tenantId, "maxChannels", rows.length, countChannels);
+  if (block) {
+    return { ok: false, error: "plan_limit", block };
   }
 
   const connections: PersistedMetaConnection[] = [];

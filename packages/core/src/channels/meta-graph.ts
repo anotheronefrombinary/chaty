@@ -162,27 +162,38 @@ export class HttpMetaGraphClient implements MetaGraphClient {
     // The token is a request-scoped Authorization header only — NEVER the URL, NEVER logged.
     if (opts.token) headers.authorization = `Bearer ${opts.token}`;
 
-    let res: { ok: boolean; status: number; text: () => Promise<string> };
+    // Important fix (SP1 review): `res.text()` used to run OUTSIDE this
+    // try/catch, so a body-read failure (e.g. a dropped connection mid-body)
+    // threw a raw, non-MetaGraphError — breaking the class's own contract
+    // ("HttpMetaGraphClient only ever throws MetaGraphError", see module
+    // doc). Both the fetch call AND the body read now share one try/catch so
+    // that invariant actually holds. No other behavior changes: `ok`/`status`
+    // are captured before the read so the post-catch logic below is untouched.
+    let ok: boolean;
+    let status: number;
+    let raw: string;
     try {
-      res = await this.fetchImpl(url, {
+      const res = await this.fetchImpl(url, {
         method,
         headers,
         ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
         signal: AbortSignal.timeout(this.timeoutMs),
       });
+      ok = res.ok;
+      status = res.status;
+      raw = await res.text();
     } catch (err) {
       throw new MetaGraphError(`meta graph request failed: ${errText(err)}`);
     }
 
-    const raw = await res.text();
     let parsed: GraphResponse = {};
     try {
       parsed = raw ? (JSON.parse(raw) as GraphResponse) : {};
     } catch {
       /* non-JSON body */
     }
-    if (!res.ok || parsed.error) {
-      throw new MetaGraphError(parsed.error?.message ?? `HTTP ${res.status}`, {
+    if (!ok || parsed.error) {
+      throw new MetaGraphError(parsed.error?.message ?? `HTTP ${status}`, {
         ...(parsed.error?.code !== undefined ? { code: parsed.error.code } : {}),
         ...(parsed.error?.error_subcode !== undefined ? { subcode: parsed.error.error_subcode } : {}),
       });
