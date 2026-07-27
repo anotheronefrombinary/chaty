@@ -66,3 +66,4 @@ export * from "./instagram/index";
 // never registers and the /webhooks/whatsapp route is a clean no-op. All symbols are
 // WhatsApp*/whatsapp*-prefixed — no clash with the Meta*/meta* messenger exports.
 export * from "./whatsapp/index";
+export * from "./token-refresh";
