@@ -6,14 +6,45 @@
  * it to needs_reauth WITHOUT aborting the rest of the sweep. Throwaway
  * tenant, cleaned up via the tenants FK cascade — same pattern as the
  * telegram orders-topic tests.
+ *
+ * Code-review regression coverage (task-6-report.md "Review fixes"): one
+ * test below uses `vi.mock("./connections", ...)` (the first mock in this
+ * package — every other DB-backed test here runs against real Postgres) to
+ * make markNeedsReauth itself fail for one row. That failure mode (a
+ * transient DB error inside the needs_reauth recovery path) cannot be
+ * triggered deterministically against real Postgres without racy
+ * lock-timeout trickery, so a narrow, single-function mock is the more
+ * reliable tool for proving the Important-defect guard actually holds. The
+ * mock is scoped to markNeedsReauth only (`...actual` for everything else)
+ * and defaults to delegating to the real implementation.
  */
 import { channelConnections, closePools, getAppDb, tenants, withTenant } from "@chaty/db";
 import { randomUUID } from "node:crypto";
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { decryptCredential, encryptCredential } from "../crypto/credential";
 import { drizzleOperators } from "../products/operators";
 import { MetaGraphError, type MetaGraphClient } from "./meta-graph";
 import { refreshDueTokens } from "./token-refresh";
+
+// vi.hoisted: this state must exist before vi.mock's factory below runs
+// (vitest hoists vi.mock calls above ordinary imports/top-level code).
+const mocks = vi.hoisted(() => ({
+  /** When set, the NEXT call to markNeedsReauth for this connection id throws instead of delegating. */
+  poisonMarkNeedsReauthId: null as string | null,
+}));
+
+vi.mock("./connections", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./connections")>();
+  return {
+    ...actual,
+    markNeedsReauth: async (tenantId: string, id: string): Promise<void> => {
+      if (id === mocks.poisonMarkNeedsReauthId) {
+        throw new Error("simulated markNeedsReauth failure (Important-defect regression test)");
+      }
+      return actual.markNeedsReauth(tenantId, id);
+    },
+  };
+});
 
 const db = getAppDb();
 const createdTenantIds: string[] = [];
@@ -51,6 +82,43 @@ async function seedConnection(
       })
       .returning({ id: channelConnections.id });
     return row!.id;
+  });
+}
+
+/** Minor-2 fixture: a messenger row, whose TOKEN_FIELD is `pageAccessToken` (not `accessToken`). */
+async function seedMessengerConnection(
+  tenantId: string,
+  opts: { pageAccessToken: string; pageId: string; expiresAt: Date | null; externalRef: string },
+): Promise<string> {
+  const credentials = encryptCredential({ pageId: opts.pageId, pageAccessToken: opts.pageAccessToken });
+  return withTenant(tenantId, async (tx) => {
+    const [row] = await tx
+      .insert(channelConnections)
+      .values({
+        tenantId,
+        platform: "messenger",
+        credentials,
+        externalRef: opts.externalRef,
+        status: "active",
+        expiresAt: opts.expiresAt,
+      })
+      .returning({ id: channelConnections.id });
+    return row!.id;
+  });
+}
+
+/**
+ * Test hygiene: refreshDueTokens' discovery read is deliberately cross-tenant
+ * (by design), so a row that a test deliberately leaves un-refreshed (a Graph
+ * 190 / needs_reauth row whose expires_at is never advanced) would otherwise
+ * stay "due" forever and leak into every later test's discovery in the same
+ * suite run. Call this after asserting such a row's final state so it stops
+ * being due.
+ */
+async function neutralizeExpiry(tenantId: string, id: string): Promise<void> {
+  return withTenant(tenantId, async (tx) => {
+    const { eq } = drizzleOperators();
+    await tx.update(channelConnections).set({ expiresAt: null }).where(eq(channelConnections.id, id));
   });
 }
 
@@ -94,6 +162,11 @@ function mockClient(
   return { client, getLongLivedToken };
 }
 
+afterEach(() => {
+  // Never let a poisoned id leak from one test into the next.
+  mocks.poisonMarkNeedsReauthId = null;
+});
+
 afterAll(async () => {
   if (createdTenantIds.length > 0) {
     const { inArray } = drizzleOperators();
@@ -132,9 +205,10 @@ describe("refreshDueTokens", () => {
     expect(getLongLivedToken).toHaveBeenCalledWith("old-near-token");
 
     const near = await readConnection(tenantId, nearId);
-    expect(decryptCredential<{ accessToken: string }>(near.credentials).accessToken).toBe(
-      "fresh-long-lived-token",
-    );
+    const nearCreds = decryptCredential<{ accessToken: string; phoneNumberId: string }>(near.credentials);
+    expect(nearCreds.accessToken).toBe("fresh-long-lived-token");
+    // Minor 3: every other credential key (phoneNumberId) survives the refresh untouched.
+    expect(nearCreds.phoneNumberId).toBe("555");
     expect(near.expiresAt).not.toBeNull();
     expect(near.expiresAt!.getTime()).toBe(now.getTime() + 5_184_000 * 1000);
     expect(near.status).toBe("active");
@@ -197,5 +271,105 @@ describe("refreshDueTokens", () => {
     const good = await readConnection(tenantId, goodId);
     expect(good.status).toBe("active");
     expect(decryptCredential<{ accessToken: string }>(good.credentials).accessToken).toBe("fresh-token");
+
+    // badId's expires_at was never advanced (the refresh failed) — it would
+    // otherwise stay "due" forever and leak into later tests' cross-tenant
+    // discovery (see neutralizeExpiry doc).
+    await neutralizeExpiry(tenantId, badId);
+  });
+
+  it("refreshes a messenger row's pageAccessToken (not a generic accessToken/token key) and preserves pageId (Minor 2 + Minor 3)", async () => {
+    const tenantId = await makeTenant();
+    const now = new Date("2026-07-27T12:00:00Z");
+    const withinMs = 24 * 60 * 60 * 1000;
+
+    const pageRowId = await seedMessengerConnection(tenantId, {
+      pageAccessToken: "old-page-token",
+      pageId: "pg_123456",
+      expiresAt: new Date(now.getTime() + 60 * 60 * 1000), // 1h out — inside horizon
+      externalRef: "page-123456",
+    });
+
+    const { client, getLongLivedToken } = mockClient("fresh-page-token");
+    const result = await refreshDueTokens(client, now, { withinMs });
+
+    expect(result).toEqual({ refreshed: 1, needsReauth: 0, failed: 0 });
+    expect(getLongLivedToken).toHaveBeenCalledWith("old-page-token");
+
+    const row = await readConnection(tenantId, pageRowId);
+    const creds = decryptCredential<Record<string, unknown>>(row.credentials);
+    // Minor 2: the messenger/instagram branch of TOKEN_FIELD writes
+    // pageAccessToken, not accessToken — previously only correct by inspection.
+    expect(creds.pageAccessToken).toBe("fresh-page-token");
+    expect(creds.accessToken).toBeUndefined();
+    expect(creds.token).toBeUndefined();
+    // Minor 3: every other credential key (pageId) survives the refresh untouched.
+    expect(creds.pageId).toBe("pg_123456");
+    expect(Object.keys(creds).sort()).toEqual(["pageAccessToken", "pageId"]);
+    expect(row.expiresAt?.getTime()).toBe(now.getTime() + 5_184_000 * 1000);
+  });
+
+  it("markNeedsReauth itself failing for a Graph-190 row does not abort the sweep for other rows (Important-defect regression)", async () => {
+    const tenantId = await makeTenant();
+    const now = new Date("2026-07-27T12:00:00Z");
+    const withinMs = 24 * 60 * 60 * 1000;
+
+    const badId = await seedConnection(tenantId, {
+      accessToken: "revoked-token-2",
+      expiresAt: new Date(now.getTime() + 60 * 60 * 1000),
+      externalRef: "bad-phone-2",
+    });
+    const goodId = await seedConnection(tenantId, {
+      accessToken: "good-token-2",
+      expiresAt: new Date(now.getTime() + 60 * 60 * 1000),
+      externalRef: "good-phone-2",
+    });
+
+    // markNeedsReauth's OWN withTenant transaction fails for badId — see the
+    // vi.mock("./connections", ...) above. Before the Important fix this
+    // exception escaped the per-row catch block and rejected refreshDueTokens
+    // entirely, so goodId would never get refreshed (or the promise would
+    // simply reject, failing assertion (a) below regardless of iteration
+    // order).
+    mocks.poisonMarkNeedsReauthId = badId;
+
+    const getLongLivedToken = vi.fn(async (shortToken: string) => {
+      if (shortToken === "revoked-token-2") {
+        throw new MetaGraphError("Invalid OAuth access token", { code: 190 });
+      }
+      return { accessToken: "fresh-token-2", expiresInSec: 5_184_000 };
+    });
+    const client: MetaGraphClient = {
+      exchangeCode: async () => ({ accessToken: "unused" }),
+      getLongLivedToken,
+      listManagedPages: async () => [],
+      getPageInstagram: async () => null,
+      subscribePageApp: async () => {},
+      unsubscribePageApp: async () => {},
+      waRegisterPhone: async () => {},
+      subscribeWabaApp: async () => {},
+      unsubscribeWabaApp: async () => {},
+    };
+
+    // (a) the sweep must still resolve — not reject — despite the compound failure.
+    const result = await refreshDueTokens(client, now, { withinMs });
+    expect(result).toEqual({ refreshed: 1, needsReauth: 0, failed: 1 });
+    expect(getLongLivedToken).toHaveBeenCalledTimes(2);
+
+    // (b) the other due row was still processed (the sweep did not abort).
+    const good = await readConnection(tenantId, goodId);
+    expect(good.status).toBe("active");
+    expect(decryptCredential<{ accessToken: string }>(good.credentials).accessToken).toBe("fresh-token-2");
+
+    // The bad row: the Graph 190 fired, but markNeedsReauth's own write
+    // failed too, so it never reached needs_reauth — it stays whatever it
+    // was (active) and its stored token is untouched, and the failure is
+    // visible via `failed`, never silently dropped.
+    const bad = await readConnection(tenantId, badId);
+    expect(bad.status).toBe("active");
+    expect(decryptCredential<{ accessToken: string }>(bad.credentials).accessToken).toBe("revoked-token-2");
+
+    // Same hygiene as the C8 test above — badId is still due; neutralize it.
+    await neutralizeExpiry(tenantId, badId);
   });
 });

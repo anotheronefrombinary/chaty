@@ -28,7 +28,15 @@
  * MetaGraphError, or any other failure) must NEVER abort the sweep for the
  * rest of the discovered rows. A MetaGraphError with `.code === 190`
  * (invalid/expired token) calls markNeedsReauth(tenantId, id) and counts
- * toward `needsReauth`; any other error counts toward `failed`.
+ * toward `needsReauth`; any other error counts toward `failed`. That
+ * markNeedsReauth call is itself wrapped in its own try/catch: it opens a
+ * fresh withTenant transaction and does not swallow errors, so a failure
+ * THERE (transient DB error, dropped connection, lock timeout) degrades to
+ * `failed` instead of escaping and aborting every remaining row — the
+ * per-row isolation guarantee holds even when the recovery path fails. A row
+ * that vanishes between the discovery read and the per-row re-read (deleted/
+ * disconnected concurrently) also counts toward `failed`, so
+ * refreshed+needsReauth+failed always equals the discovered-row count.
  */
 import { channelConnections, dangerouslyCrossTenantDb, withTenant } from "@chaty/db";
 import { decryptCredential, encryptCredential } from "../crypto/credential";
@@ -99,7 +107,7 @@ export async function refreshDueTokens(
 
   for (const discovered of due) {
     try {
-      await withTenant(discovered.tenantId, async (tx) => {
+      const outcome = await withTenant(discovered.tenantId, async (tx) => {
         const rows = await tx
           .select({ platform: channelConnections.platform, credentials: channelConnections.credentials })
           .from(channelConnections)
@@ -111,8 +119,13 @@ export async function refreshDueTokens(
           )
           .limit(1);
         const row = rows[0];
-        // Vanished between discovery and refresh (disconnected concurrently) — skip.
-        if (!row) return;
+        // Vanished between discovery and refresh (disconnected/deleted
+        // concurrently). Minor-1 fix: this must still be counted, not
+        // silently dropped — the result shape is locked to exactly
+        // {refreshed, needsReauth, failed} (C8), so `failed` is the only
+        // honest bucket for "failed to refresh a row that disappeared
+        // mid-sweep" and keeps refreshed+needsReauth+failed == discovered.
+        if (!row) return "vanished" as const;
 
         const field = TOKEN_FIELD[row.platform as ChannelPlatform] ?? "accessToken";
         const creds = decryptCredential<Record<string, unknown>>(row.credentials);
@@ -137,15 +150,32 @@ export async function refreshDueTokens(
               eq(channelConnections.tenantId, discovered.tenantId),
             ),
           );
-        refreshed++;
+        return "refreshed" as const;
       });
+      if (outcome === "vanished") {
+        failed++;
+      } else {
+        refreshed++;
+      }
     } catch (err) {
       // C8: one bad row must never abort the sweep. A Graph 190 means the
       // stored token is invalid/expired — the merchant must reconnect, so
       // flip the row rather than retrying it forever on every future sweep.
       if (err instanceof MetaGraphError && err.code === 190) {
-        await markNeedsReauth(discovered.tenantId, discovered.id);
-        needsReauth++;
+        try {
+          await markNeedsReauth(discovered.tenantId, discovered.id);
+          needsReauth++;
+        } catch {
+          // Important fix: markNeedsReauth opens its OWN withTenant
+          // transaction and does not swallow errors — if that call itself
+          // throws (transient DB error, dropped connection, lock timeout),
+          // the exception must not be allowed to escape this catch block,
+          // or it would propagate out of refreshDueTokens and abort every
+          // remaining discovered row. Degrade to `failed` and keep going —
+          // C8's "one bad row never aborts the sweep" guarantee has to hold
+          // even when the recovery path (flipping to needs_reauth) fails.
+          failed++;
+        }
       } else {
         failed++;
       }
