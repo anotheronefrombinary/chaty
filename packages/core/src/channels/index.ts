@@ -36,6 +36,17 @@ export {
   type ConnectedEndpoint,
   type MetaWhatsAppPlatform,
 } from "./connections";
+export {
+  DEFAULT_META_GRAPH_TIMEOUT_MS,
+  HttpMetaGraphClient,
+  MetaGraphError,
+  MockMetaGraphClient,
+  type HttpMetaGraphClientOptions,
+  type MetaFetchLike,
+  type MetaGraphCallLog,
+  type MetaGraphClient,
+  type MetaGraphMethod,
+} from "./meta-graph";
 
 // Concrete customer-channel adapters (phase 3, §11.1). Each self-registers on
 // the process-wide channelAdapterRegistry at import time and is reachable here
