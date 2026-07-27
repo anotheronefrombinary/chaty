@@ -30,6 +30,7 @@ export {
   ACTIVE_CHANNEL_STATUSES,
   activeConnectionCount,
   disconnectChannelConnection,
+  listOccupyingConnectionRefs,
   markNeedsReauth,
   upsertChannelConnection,
   type ChannelConnectionStatus,

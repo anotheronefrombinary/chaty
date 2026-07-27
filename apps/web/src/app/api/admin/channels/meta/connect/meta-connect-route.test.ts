@@ -42,8 +42,31 @@
  *     design) collapses to the fixed "connect_failed" code — never the raw
  *     thrown text — while a genuine MetaGraphError's message (contractually
  *     secret-free) still passes through unchanged.
+ *
+ * Whole-branch review (2026-07-27) adds four more sections, all proven
+ * against this same real DB:
+ *   - "instagram plan-feature gate" (issue #1): a plan without `channel:
+ *     instagram` (e.g. "starter") gets the WHOLE batch rejected — including
+ *     the messenger row — when the signup's Page has a linked IG account,
+ *     with a best-effort compensating unsubscribePageApp for the
+ *     freshly-subscribed Page. NOTE: the two pre-existing tests below that
+ *     used a "starter" tenant for messenger+instagram fan-out headroom now
+ *     use "pro" instead — under the OLD code (no instagram entitlement check
+ *     anywhere) those tests were unknowingly encoding exactly the bug issue
+ *     #1 describes (a starter-plan tenant successfully connecting
+ *     Instagram, which SP1's own plan matrix reserves for pro). They were
+ *     correct proofs of the OLD (buggy) behavior, not the intended one, so
+ *     the fixture is corrected rather than the code weakened.
+ *   - "pre-mutation quota gate & reconnect-at-cap" (issues #2/#3): the
+ *     worst-case gate runs BEFORE any subscribePageApp call, and a tenant
+ *     sitting exactly AT cap can still always re-run signup to rotate an
+ *     ALREADY-connected Page's token (the advertised Reconnect flow).
+ *   - "too many pages" (issue #2's per-request Page cap).
+ *   - "no-downgrade on a failed row's upsert" (issue #4, integration-level;
+ *     packages/core/src/channels/connections.test.ts has the direct
+ *     upsertChannelConnection-level regression).
  */
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import {
   channelConnections,
   closePools,
@@ -178,9 +201,11 @@ describe("meta connect — Messenger + Instagram fan-out", () => {
     // Review fix note: a fresh TRIAL tenant (maxChannels=1) is now correctly
     // BLOCKED by the Critical fix below (this exact 2-row fan-out at 0
     // existing channels is that fix's own regression scenario) — so this C3
-    // shape test uses a "starter" tenant (maxChannels=3) for headroom; the
-    // blocking behavior itself is proven in "maxChannels fan-out gate".
-    const tenantId = await createTenant("starter");
+    // shape test uses a tenant with headroom AND instagram entitlement
+    // ("pro" — SP1's plan matrix reserves `channel:instagram` for pro; a
+    // "starter" tenant would now be correctly rejected by the whole-branch
+    // review's instagram plan-feature gate, see that describe block below).
+    const tenantId = await createTenant("pro");
     const client = mockMetaGraphClient();
     const result = await persistMetaConnect(tenantId, { platformGroup: "meta", code: "signup-code-1" }, { client });
     expect(result.ok).toBe(true);
@@ -249,8 +274,13 @@ describe("meta connect — maxChannels fan-out gate (Critical fix)", () => {
     expect(await rawRows(tenantId)).toHaveLength(0);
   });
 
-  it("does NOT block a 2-row fan-out that fits within headroom (starter plan, maxChannels=3, 0 existing) — the gate isn't over-strict", async () => {
-    const tenantId = await createTenant("starter");
+  it("does NOT block a 2-row fan-out that fits within headroom (pro plan, maxChannels=10, 0 existing) — the gate isn't over-strict", async () => {
+    // "pro", not "starter" — starter lacks `channel:instagram`, so a
+    // starter tenant would now be correctly rejected by the instagram
+    // plan-feature gate (see that describe block below) regardless of quota
+    // headroom; this test is specifically about the QUOTA gate not being
+    // over-strict, so it needs a tenant entitled to both rows.
+    const tenantId = await createTenant("pro");
     const client = mockMetaGraphClient();
     const result = await persistMetaConnect(
       tenantId,
@@ -301,6 +331,168 @@ describe("meta connect — error trust boundary (Important fix)", () => {
   });
 });
 
+describe("meta connect — instagram plan-feature gate (whole-branch review, issue #1)", () => {
+  it("a plan without channel:instagram (starter) gets the WHOLE batch rejected — including the messenger row — when the Page has a linked IG account", async () => {
+    const tenantId = await createTenant("starter"); // starter: channels = [widget, telegram, whatsapp] — no instagram
+    const unsubscribe = vi.fn(async () => {});
+    const client = mockMetaGraphClient({ unsubscribePageApp: unsubscribe });
+
+    const result = await persistMetaConnect(tenantId, { platformGroup: "meta", code: "ig-gate-code" }, { client });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error).toBe("plan_limit");
+    expect(result.block).toMatchObject({ error: "plan_limit", status: 403, feature: "channel:instagram" });
+    // Whole batch — the messenger row is NOT persisted either, even though
+    // messenger itself isn't the entitlement that failed (issue #1's
+    // "reject, don't truncate" convention, same as the quota gate).
+    expect(await rawRows(tenantId)).toHaveLength(0);
+    // Issue #2 compensation: the Page WAS freshly subscribed by
+    // completeMetaConnect before the instagram gate could reject it — a
+    // best-effort unsubscribePageApp must have run for it.
+    expect(unsubscribe).toHaveBeenCalledWith("pg_1", "page-token-1");
+  });
+
+  it("does NOT block when the plan has instagram (pro) — the gate isn't over-strict", async () => {
+    const tenantId = await createTenant("pro");
+    const client = mockMetaGraphClient();
+    const result = await persistMetaConnect(tenantId, { platformGroup: "meta", code: "ig-gate-ok" }, { client });
+    expect(result.ok).toBe(true);
+  });
+
+  it("does NOT run the instagram gate at all when no Page has a linked IG account (starter, messenger-only)", async () => {
+    const tenantId = await createTenant("starter");
+    const client = mockMetaGraphClient({ getPageInstagram: async () => null });
+    const result = await persistMetaConnect(tenantId, { platformGroup: "meta", code: "no-ig-here" }, { client });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.connections).toHaveLength(1);
+    expect(result.connections[0]!.platform).toBe("messenger");
+  });
+});
+
+describe("meta connect — pre-mutation quota gate & reconnect-at-cap (whole-branch review, issues #2/#3)", () => {
+  it("rejects a fresh Page BEFORE any subscribePageApp call when the worst-case projection exceeds cap (0 Graph mutation on reject)", async () => {
+    const tenantId = await createTenant(); // trial, maxChannels=1
+    const subscribe = vi.fn(async () => {});
+    const client = mockMetaGraphClient({ subscribePageApp: subscribe });
+
+    const result = await persistMetaConnect(tenantId, { platformGroup: "meta", code: "premutation-block" }, { client });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.block).toMatchObject({ limitKey: "maxChannels", limit: 1, current: 0 });
+    // The whole point of issue #2: the gate fires from the worst-case
+    // projection alone — subscribePageApp is never even called.
+    expect(subscribe).not.toHaveBeenCalled();
+    expect(await rawRows(tenantId)).toHaveLength(0);
+  });
+
+  it("a tenant AT cap re-running signup for an ALREADY-connected Page succeeds — token rotation must always work", async () => {
+    const tenantId = await createTenant(); // trial, maxChannels=1
+    await seedConnection(tenantId, "messenger", "pg_1", "active"); // now AT cap (1/1)
+
+    // Same Page, no linked IG this time — a pure reconnect/token rotation.
+    const client = mockMetaGraphClient({
+      listManagedPages: async () => [{ pageId: "pg_1", name: "Test Page", pageAccessToken: "page-token-ROTATED" }],
+      getPageInstagram: async () => null,
+    });
+
+    const result = await persistMetaConnect(tenantId, { platformGroup: "meta", code: "reconnect-code" }, { client });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.connections).toHaveLength(1);
+    expect(result.connections[0]!.status).toBe("active");
+    // Rotated IN PLACE — still exactly one row, not two.
+    const rows = await rawRows(tenantId);
+    expect(rows).toHaveLength(1);
+    expect(decryptCredential<{ pageAccessToken?: string }>(rows[0]!.credentials)).toMatchObject({
+      pageAccessToken: "page-token-ROTATED",
+    });
+  });
+
+  it("a tenant AT cap connecting a genuinely NEW Page (not a reconnect) is still blocked", async () => {
+    const tenantId = await createTenant(); // trial, maxChannels=1
+    await seedConnection(tenantId, "messenger", "pg_other", "active"); // AT cap (1/1), unrelated Page
+
+    const client = mockMetaGraphClient({
+      listManagedPages: async () => [{ pageId: "pg_1", name: "Test Page", pageAccessToken: "page-token-1" }],
+      getPageInstagram: async () => null,
+    });
+
+    const result = await persistMetaConnect(tenantId, { platformGroup: "meta", code: "new-page-at-cap" }, { client });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.block).toMatchObject({ limitKey: "maxChannels", limit: 1, current: 1 });
+    // Only the pre-existing row remains — the new Page was never persisted.
+    const rows = await rawRows(tenantId);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.externalRef).toBe("pg_other");
+  });
+});
+
+describe("meta connect — too many Pages per request (whole-branch review, issue #2 cap)", () => {
+  it("rejects beyond the per-request Page cap with a clear code, before any subscribePageApp call", async () => {
+    const tenantId = await createTenant("pro"); // plenty of quota/entitlement — isolate the cap itself
+    const manyPages = Array.from({ length: 26 }, (_, i) => ({
+      pageId: `pg_${i}`,
+      name: `Page ${i}`,
+      pageAccessToken: `token_${i}`,
+    }));
+    const subscribe = vi.fn(async () => {});
+    const client = mockMetaGraphClient({ listManagedPages: async () => manyPages, subscribePageApp: subscribe });
+
+    const result = await persistMetaConnect(tenantId, { platformGroup: "meta", code: "too-many-pages" }, { client });
+
+    expect(result).toMatchObject({ ok: false, error: "too_many_pages" });
+    expect(subscribe).not.toHaveBeenCalled();
+    expect(await rawRows(tenantId)).toHaveLength(0);
+  });
+});
+
+describe("meta connect — no-downgrade on a failed row's upsert (whole-branch review, issue #4, integration-level)", () => {
+  it("re-running signup to add a new Page, where the ALREADY-connected Page hits a one-off subscribe failure, leaves the already-connected Page's row untouched (active, NOT downgraded to failed)", async () => {
+    const tenantId = await createTenant("pro"); // headroom + full entitlement — isolate the downgrade bug itself
+    await seedConnection(tenantId, "messenger", "pg_good", "active");
+    const goodRowBefore = (await rawRows(tenantId))[0]!;
+
+    // Signup grants two Pages: the already-connected one (pg_good, which
+    // will hit a transient subscribe failure this time) and a brand-new one
+    // (pg_new, which succeeds).
+    const failure = new MetaGraphError("mock: subscribed_apps rejected for this Page", { code: 200 });
+    let subscribeCalls = 0;
+    const client = mockMetaGraphClient({
+      listManagedPages: async () => [
+        { pageId: "pg_good", name: "Good Page", pageAccessToken: "page-token-good-2" },
+        { pageId: "pg_new", name: "New Page", pageAccessToken: "page-token-new" },
+      ],
+      getPageInstagram: async () => null,
+      subscribePageApp: async (pageId) => {
+        subscribeCalls++;
+        if (pageId === "pg_good") throw failure;
+      },
+    });
+
+    const result = await persistMetaConnect(tenantId, { platformGroup: "meta", code: "add-page-b" }, { client });
+
+    expect(result.ok).toBe(true); // pg_new alone fits comfortably under pro's cap
+    expect(subscribeCalls).toBe(2); // both Pages were attempted (C7)
+
+    const rows = await rawRows(tenantId);
+    const goodRowAfter = rows.find((r) => r.externalRef === "pg_good")!;
+    const newRow = rows.find((r) => r.externalRef === "pg_new")!;
+    // The already-connected Page's row is BYTE-FOR-BYTE untouched — still
+    // active, and still carrying its ORIGINAL credentials (not the failed
+    // attempt's new-but-unsubscribed token).
+    expect(goodRowAfter.status).toBe("active");
+    expect(goodRowAfter.credentials).toBe(goodRowBefore.credentials);
+    // The genuinely new Page persisted normally.
+    expect(newRow.status).toBe("active");
+  });
+});
+
 describe("whatsapp connect — one row keyed on phone_number_id", () => {
   it("persists a single whatsapp row, encrypted, active", async () => {
     const tenantId = await createTenant();
@@ -319,6 +511,53 @@ describe("whatsapp connect — one row keyed on phone_number_id", () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]!.platform).toBe("whatsapp");
     expect(rows[0]!.externalRef).toBe("phone_1");
+  });
+});
+
+describe("whatsapp connect — reconnect-at-cap (whole-branch review, issues #2/#3)", () => {
+  it("a tenant AT cap re-running signup for the SAME phone number succeeds — token rotation must always work, with ZERO pre-check Graph mutation risk (no code exchange needed to decide)", async () => {
+    const tenantId = await createTenant(); // trial, maxChannels=1
+    await seedConnection(tenantId, "whatsapp", "phone_1", "active"); // AT cap (1/1)
+
+    const register = vi.fn(async () => {});
+    const client = mockMetaGraphClient({ waRegisterPhone: register });
+    const result = await persistMetaConnect(
+      tenantId,
+      { platformGroup: "whatsapp", code: "wa-reconnect", wabaId: "waba_1", phoneNumberId: "phone_1" },
+      { client },
+    );
+
+    expect(result.ok).toBe(true);
+    // The mutation (waRegisterPhone, which resets the number's 2FA PIN) is
+    // still exactly the completion's own job — this test proves the QUOTA
+    // gate doesn't block it, not that the gate suppresses the call.
+    expect(register).toHaveBeenCalledTimes(1);
+    const rows = await rawRows(tenantId);
+    expect(rows).toHaveLength(1); // rotated in place, not a second row
+  });
+
+  it("a tenant AT cap connecting a genuinely NEW number is still blocked, and waRegisterPhone (which resets 2FA) is never called", async () => {
+    const tenantId = await createTenant(); // trial, maxChannels=1
+    await seedConnection(tenantId, "whatsapp", "phone_other", "active"); // AT cap, unrelated number
+
+    const register = vi.fn(async () => {});
+    const client = mockMetaGraphClient({ waRegisterPhone: register });
+    const result = await persistMetaConnect(
+      tenantId,
+      { platformGroup: "whatsapp", code: "wa-new-at-cap", wabaId: "waba_1", phoneNumberId: "phone_new" },
+      { client },
+    );
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error).toBe("plan_limit");
+    expect(result.block).toMatchObject({ limitKey: "maxChannels", limit: 1, current: 1 });
+    // Issue #2: the gate ran BEFORE completeWhatsAppConnect — the number's
+    // 2FA PIN was never touched.
+    expect(register).not.toHaveBeenCalled();
+    const rows = await rawRows(tenantId);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.externalRef).toBe("phone_other");
   });
 });
 

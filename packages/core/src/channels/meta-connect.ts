@@ -7,10 +7,12 @@
  * (apps/web/src/app/api/admin/channels/meta/connect/route.ts) persists them
  * via connections.ts's upsertChannelConnection.
  *
- * Flow (design §3/§4):
- *   1. exchangeCode(code)               -> short-lived user token
- *   2. getLongLivedToken(shortToken)    -> long-lived user token (~60d)
- *   3. listManagedPages(longLivedToken) -> every Page granted in this signup
+ * Flow (design §3/§4), split across TWO exported functions (whole-branch
+ * review fix, issue #2 "pre-mutation quota gate" — see listMetaSignupPages'
+ * own doc below for why):
+ *   1. exchangeCode(code)               -> short-lived user token       ┐
+ *   2. getLongLivedToken(shortToken)    -> long-lived user token (~60d) ├ listMetaSignupPages — READ ONLY
+ *   3. listManagedPages(longLivedToken) -> every Page granted in signup ┘
  *   4. per Page, TWO SEPARATE try/catch blocks (C7 — one Page's Graph failure
  *      must never discard another Page's already-successful connection; AND,
  *      within a single Page, the optional IG probe must never re-touch,
@@ -64,24 +66,47 @@
 import type { ConnectedEndpoint } from "./connections";
 import { MetaGraphError, type MetaGraphClient } from "./meta-graph";
 
-export interface CompleteMetaConnectInput {
-  /** The short-lived code the Meta JS SDK (Login for Business) returned. */
-  code: string;
-  /** Discriminator the web route's zod body carries; always "meta" for this flow. */
-  platformGroup: "meta";
+/** One Page granted in the Embedded-Signup flow, as returned by listManagedPages. */
+export interface MetaSignupPage {
+  pageId: string;
+  name: string;
+  pageAccessToken: string;
 }
 
+/**
+ * Steps 1-3 of Embedded Signup — READ ONLY, no Meta-side mutation (exchangeCode
+ * and getLongLivedToken only trade tokens; listManagedPages is a plain GET).
+ * Whole-branch review fix (issue #2, "Graph mutations happen BEFORE the
+ * plan/limit gate"): split out of completeMetaConnect so the web route
+ * (apps/web/.../meta/connect/_lib.ts) can resolve the REAL granted Page list
+ * and make its quota decision against it BEFORE completeMetaConnect's
+ * subscribePageApp loop below ever mutates anything on Meta's side. Must run
+ * EXACTLY ONCE per request regardless of what the caller does with the
+ * result — Embedded Signup's `code` is a one-shot OAuth code and cannot be
+ * exchanged twice.
+ */
+export async function listMetaSignupPages(client: MetaGraphClient, code: string): Promise<MetaSignupPage[]> {
+  const shortLived = await client.exchangeCode(code);
+  // C6: the long-lived USER token's expiresInSec deliberately does NOT flow
+  // onto any row completeMetaConnect below produces — see module doc. The
+  // exchange still runs once (a long-lived user token is what
+  // listManagedPages needs to enumerate Pages).
+  const longLived = await client.getLongLivedToken(shortLived.accessToken);
+  return client.listManagedPages(longLived.accessToken);
+}
+
+/**
+ * Step 4 — subscribe the app to every granted Page (MUTATES: this is the
+ * call that actually turns Messenger/IG webhooks on) and build one
+ * ConnectedEndpoint row per messaging surface. Takes the already-resolved
+ * `pages` list (see listMetaSignupPages above) rather than a raw `code`, so
+ * the caller can run its quota gate against the real Page list first with
+ * ZERO Graph mutation (issue #2).
+ */
 export async function completeMetaConnect(
   client: MetaGraphClient,
-  input: CompleteMetaConnectInput,
+  pages: MetaSignupPage[],
 ): Promise<ConnectedEndpoint[]> {
-  const shortLived = await client.exchangeCode(input.code);
-  // C6: the long-lived USER token's expiresInSec deliberately does NOT flow
-  // onto any row below — see module doc. The exchange still runs once (a
-  // long-lived user token is what listManagedPages needs to enumerate Pages).
-  const longLived = await client.getLongLivedToken(shortLived.accessToken);
-
-  const pages = await client.listManagedPages(longLived.accessToken);
   const rows: ConnectedEndpoint[] = [];
 
   for (const page of pages) {

@@ -134,6 +134,28 @@ function validatedCredentials(
  * unique index, so reconnecting the same endpoint rotates the encrypted
  * credentials/metadata/status/expiry in place rather than racing into a
  * duplicate-row error. Returns the row id (a bare string — never `{id}`).
+ *
+ * Whole-branch review fix (Important — "a transient failure downgrades a
+ * live connection to `failed`"): a `failed` ConnectedEndpoint must NEVER
+ * overwrite an EXISTING row that is currently `active` / `pending_review` /
+ * `needs_reauth`. Concretely: a merchant with Page A already `active`
+ * re-runs signup to add Page B; Page A hits a one-off `subscribed_apps`
+ * hiccup and meta-connect.ts emits a `failed` row for it (C7) — without this
+ * guard, that `failed` row would upsert onto Page A's existing row and flip
+ * it `active -> failed`, and the webhook resolver only routes `active` rows,
+ * so Page A goes dark silently even though nothing about Page A itself
+ * changed. Implemented as a single CASE-guarded UPDATE inside the SAME
+ * atomic `onConflictDoUpdate` (rather than a SELECT-then-branch) so the
+ * concurrent-upsert race this function's atomicity exists to close (see
+ * module doc) stays closed. Effectively "skip the upsert" for that one row
+ * when the guard fires — every column keeps its EXISTING value, not just
+ * `status` — deliberately NOT trying to also merge the failure reason into
+ * `metadata` in the same breath (the task's own "optionally" — skipping is
+ * simpler and carries zero risk of corrupting an otherwise-untouched row).
+ * The guard only ever WIDENS which values survive a conflict; it never fires
+ * when `excluded.status` is `active` (the legitimate `pending_review ->
+ * active` upgrade and ordinary token rotation both insert `status: "active"`,
+ * never `"failed"` — see ConnectedEndpoint.status), so neither path changes.
  */
 export async function upsertChannelConnection(tenantId: string, endpoint: ConnectedEndpoint): Promise<string> {
   const validated = validatedCredentials(endpoint.platform, endpoint.credentials);
@@ -141,6 +163,14 @@ export async function upsertChannelConnection(tenantId: string, endpoint: Connec
 
   return withTenant(tenantId, async (tx) => {
     const { sql } = drizzleOperators();
+    const occupyingStatuses = sql.join(
+      ACTIVE_CHANNEL_STATUSES.map((s) => sql`${s}`),
+      sql`, `,
+    );
+    // True when this upsert would downgrade an existing LIVE row to
+    // `failed` — the guard every column's CASE below keys off.
+    const keepExisting = sql`channel_connections.status in (${occupyingStatuses}) and excluded.status = 'failed'`;
+
     const [row] = await tx
       .insert(channelConnections)
       .values({
@@ -156,15 +186,46 @@ export async function upsertChannelConnection(tenantId: string, endpoint: Connec
         target: [channelConnections.tenantId, channelConnections.platform, channelConnections.externalRef],
         targetWhere: sql`external_ref is not null`,
         set: {
-          credentials: cipher,
-          status: endpoint.status,
-          metadata: endpoint.metadata,
-          expiresAt: endpoint.expiresAt,
+          credentials: sql`CASE WHEN ${keepExisting} THEN channel_connections.credentials ELSE excluded.credentials END`,
+          status: sql`CASE WHEN ${keepExisting} THEN channel_connections.status ELSE excluded.status END`,
+          metadata: sql`CASE WHEN ${keepExisting} THEN channel_connections.metadata ELSE excluded.metadata END`,
+          expiresAt: sql`CASE WHEN ${keepExisting} THEN channel_connections.expires_at ELSE excluded.expires_at END`,
         },
       })
       .returning({ id: channelConnections.id });
     if (!row) throw new Error("upsertChannelConnection: insert/onConflictDoUpdate returned no row");
     return row.id;
+  });
+}
+
+/**
+ * The set of `${platform}:${externalRef}` pairs already OCCUPYING this
+ * tenant's `maxChannels` quota (active | pending_review | needs_reauth) —
+ * i.e. the same rows activeConnectionCount counts, just identified rather
+ * than merely counted. Whole-branch review fix (issues #2/#3): the SP1
+ * connect web route (apps/web/.../meta/connect/_lib.ts) uses this to tell a
+ * genuine reconnect/token-rotation of an ALREADY-connected Page/WABA/number
+ * apart from a brand-new endpoint — both for a worst-case quota projection
+ * made BEFORE any Graph mutation, and for the authoritative post-completion
+ * count (only a row that is both `active` AND NOT already in this set
+ * actually consumes a new quota slot; token rotation must always succeed,
+ * even exactly at cap).
+ */
+export async function listOccupyingConnectionRefs(tenantId: string): Promise<Set<string>> {
+  return withTenant(tenantId, async (tx) => {
+    const { and, eq, inArray } = drizzleOperators();
+    const rows = await tx
+      .select({ platform: channelConnections.platform, externalRef: channelConnections.externalRef })
+      .from(channelConnections)
+      .where(
+        and(
+          eq(channelConnections.tenantId, tenantId),
+          inArray(channelConnections.status, [...ACTIVE_CHANNEL_STATUSES]),
+        ),
+      );
+    return new Set(
+      rows.filter((r) => r.externalRef !== null).map((r) => `${r.platform}:${r.externalRef}`),
+    );
   });
 }
 

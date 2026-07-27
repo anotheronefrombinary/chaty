@@ -21,6 +21,7 @@ import {
   ACTIVE_CHANNEL_STATUSES,
   activeConnectionCount,
   disconnectChannelConnection,
+  listOccupyingConnectionRefs,
   markNeedsReauth,
   upsertChannelConnection,
 } from "./connections";
@@ -196,6 +197,105 @@ describe("upsertChannelConnection", () => {
     expect(rows[0]!.metadata).toEqual({ wabaId: "waba-a", subscribedAt: "2026-07-27T00:00:00Z" });
     const creds = decryptCredential<WhatsAppCredentials>(rows[0]!.credentials);
     expect(creds.accessToken).toBe("new-token");
+  });
+
+  it("whole-branch review fix (Important — no-downgrade): a `failed` upsert for an EXISTING active row leaves it byte-for-byte untouched (status/credentials/metadata/expiresAt)", async () => {
+    const tenantId = await makeTenant();
+    const expiresAt = null;
+    const first = await upsertChannelConnection(tenantId, {
+      platform: "messenger",
+      externalRef: "page-live",
+      credentials: { pageId: "page-live", pageAccessToken: "good-token" },
+      expiresAt,
+      metadata: { name: "Live Page", subscribedAt: "2026-07-01T00:00:00Z" },
+      status: "active",
+    });
+
+    const second = await upsertChannelConnection(tenantId, {
+      platform: "messenger",
+      externalRef: "page-live",
+      // A DIFFERENT (unsubscribed) token from the failed retry — must NOT land.
+      credentials: { pageId: "page-live", pageAccessToken: "unsubscribed-token" },
+      expiresAt,
+      metadata: { name: "Live Page", error: "mock: subscribed_apps rejected for this Page" },
+      status: "failed",
+    });
+    expect(second).toBe(first); // same row, not a new one
+
+    const row = await readConnection(tenantId, first);
+    expect(row!.status).toBe("active"); // NOT downgraded to "failed"
+    expect(row!.metadata).toEqual({ name: "Live Page", subscribedAt: "2026-07-01T00:00:00Z" }); // untouched
+    const creds = decryptCredential<MetaChannelCredentials>(row!.credentials);
+    expect(creds.pageAccessToken).toBe("good-token"); // original credentials preserved, not the failed token
+  });
+
+  it("whole-branch review fix (no-downgrade guard does not block the legitimate pending_review -> active upgrade or a normal active -> active token rotation)", async () => {
+    const tenantId = await makeTenant();
+    await seedRawConnection(tenantId, "whatsapp", "phone-upgrade", "pending_review");
+
+    const upgraded = await upsertChannelConnection(tenantId, {
+      platform: "whatsapp",
+      externalRef: "phone-upgrade",
+      credentials: { accessToken: "fresh-token", phoneNumberId: "phone-upgrade" },
+      expiresAt: null,
+      metadata: { wabaId: "waba-x" },
+      status: "active",
+    });
+    const upgradedRow = await readConnection(tenantId, upgraded);
+    expect(upgradedRow!.status).toBe("active"); // pending_review -> active upgrade still works
+
+    const rotated = await upsertChannelConnection(tenantId, {
+      platform: "whatsapp",
+      externalRef: "phone-upgrade",
+      credentials: { accessToken: "rotated-token", phoneNumberId: "phone-upgrade" },
+      expiresAt: null,
+      metadata: { wabaId: "waba-x" },
+      status: "active",
+    });
+    expect(rotated).toBe(upgraded);
+    const rotatedRow = await readConnection(tenantId, rotated);
+    const creds = decryptCredential<WhatsAppCredentials>(rotatedRow!.credentials);
+    expect(creds.accessToken).toBe("rotated-token"); // normal token rotation still works
+  });
+
+  it("whole-branch review fix (no-downgrade guard does NOT apply to a `disabled` row — a failed retry may still overwrite it, it wasn't live anyway)", async () => {
+    const tenantId = await makeTenant();
+    await seedRawConnection(tenantId, "messenger", "page-disabled", "disabled");
+
+    const id = await upsertChannelConnection(tenantId, {
+      platform: "messenger",
+      externalRef: "page-disabled",
+      credentials: { pageId: "page-disabled", pageAccessToken: "retry-token" },
+      expiresAt: null,
+      metadata: { error: "mock: subscribed_apps rejected for this Page" },
+      status: "failed",
+    });
+    const row = await readConnection(tenantId, id);
+    expect(row!.status).toBe("failed");
+  });
+});
+
+describe("listOccupyingConnectionRefs", () => {
+  it("returns `${platform}:${externalRef}` for active|pending_review|needs_reauth rows, excludes disabled|failed", async () => {
+    const tenantId = await makeTenant();
+    await seedRawConnection(tenantId, "messenger", "page-a", "active");
+    await seedRawConnection(tenantId, "whatsapp", "phone-b", "pending_review");
+    await seedRawConnection(tenantId, "instagram", "ig-c", "needs_reauth");
+    await seedRawConnection(tenantId, "messenger", "page-disabled", "disabled");
+    await seedRawConnection(tenantId, "whatsapp", "phone-failed", "failed");
+
+    const refs = await listOccupyingConnectionRefs(tenantId);
+    expect(refs).toEqual(new Set(["messenger:page-a", "whatsapp:phone-b", "instagram:ig-c"]));
+  });
+
+  it("is tenant-scoped", async () => {
+    const tenantA = await makeTenant();
+    const tenantB = await makeTenant();
+    await seedRawConnection(tenantA, "messenger", "page-a", "active");
+    await seedRawConnection(tenantB, "messenger", "page-b", "active");
+
+    expect(await listOccupyingConnectionRefs(tenantA)).toEqual(new Set(["messenger:page-a"]));
+    expect(await listOccupyingConnectionRefs(tenantB)).toEqual(new Set(["messenger:page-b"]));
   });
 });
 
