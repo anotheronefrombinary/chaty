@@ -1640,8 +1640,12 @@ export const channelConnections = pgTable(
     credentials: jsonb("credentials").$type<string>().notNull(),
     /** platform public handle: bot username | phone_number_id | page_id (NULL until known) */
     externalRef: text("external_ref"),
-    /** active | disabled | failed */
+    /** active | pending_review | needs_reauth | disabled | failed */
     status: text("status").notNull().default("active"),
+    /** null = non-expiring token (WhatsApp / derived Page tokens); set when Meta returns expires_in. Read by the token-refresh job. */
+    expiresAt: timestamp("expires_at", { withTimezone: true }),
+    /** asset display name, waba_id, linked ig business account id, subscribed_at, page name — per-platform, schemaless */
+    metadata: jsonb("metadata").notNull().default(sql`'{}'::jsonb`),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),

@@ -141,6 +141,13 @@
       "when": 1784200000000,
       "tag": "0019_search_latin_romanize",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1785000000000,
+      "tag": "0020_channel_connection_lifecycle",
+      "breakpoints": true
     }
   ]
 }
