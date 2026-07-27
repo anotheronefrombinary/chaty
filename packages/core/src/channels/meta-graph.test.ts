@@ -152,6 +152,37 @@ describe("HttpMetaGraphClient", () => {
     expect((err as MetaGraphError).message).not.toContain("SECRET_TOKEN");
   });
 
+  it("throws MetaGraphError (not a JSON parse error) when a non-2xx response body is HTML, not JSON", async () => {
+    // e.g. a Cloudflare/Meta-outage HTML error page instead of a Graph JSON envelope.
+    const impl: MetaFetchLike = async () => ({
+      ok: false,
+      status: 502,
+      text: async () => "<html>502 Bad Gateway</html>",
+    });
+    const err = await client(impl).listManagedPages("USER_TOKEN_SECRET").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(MetaGraphError);
+    expect(err).not.toBeInstanceOf(SyntaxError);
+    expect((err as MetaGraphError).message).toBe("HTTP 502");
+    expect((err as MetaGraphError).code).toBeUndefined();
+    expect((err as MetaGraphError).subcode).toBeUndefined();
+    expect((err as MetaGraphError).message).not.toContain("USER_TOKEN_SECRET");
+  });
+
+  it("throws MetaGraphError (not a JSON parse error) when a non-2xx response body is empty", async () => {
+    const impl: MetaFetchLike = async () => ({
+      ok: false,
+      status: 500,
+      text: async () => "",
+    });
+    const err = await client(impl).subscribeWabaApp("WABA_1", "SECRET_TOKEN").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(MetaGraphError);
+    expect(err).not.toBeInstanceOf(SyntaxError);
+    expect((err as MetaGraphError).message).toBe("HTTP 500");
+    expect((err as MetaGraphError).code).toBeUndefined();
+    expect((err as MetaGraphError).subcode).toBeUndefined();
+    expect((err as MetaGraphError).message).not.toContain("SECRET_TOKEN");
+  });
+
   it("throws a clear error when app id/secret are not configured (no network call)", async () => {
     const { impl, calls } = fakeFetch(() => ({ json: {} }));
     const bare = new HttpMetaGraphClient({ fetchImpl: impl, graphVersion: VERSION, env: {} });
