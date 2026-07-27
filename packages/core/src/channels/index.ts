@@ -47,6 +47,7 @@ export {
   type MetaGraphClient,
   type MetaGraphMethod,
 } from "./meta-graph";
+export * from "./meta-connect";
 
 // Concrete customer-channel adapters (phase 3, §11.1). Each self-registers on
 // the process-wide channelAdapterRegistry at import time and is reachable here
