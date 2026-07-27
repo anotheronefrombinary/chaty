@@ -37,10 +37,14 @@ import {
   type MetaGraphClient,
 } from "@chaty/core";
 import { z } from "zod";
-// RELATIVE import, not the `@/lib/log` alias — this file's own docstring
-// already avoids `@/` aliases (the vitest runner testing channels.test.ts
-// doesn't resolve them); every sibling _lib.ts (webhooks/telegram, /whatsapp,
-// /meta, /stripe) imports the logger the same relative way.
+// RELATIVE import, not the `@/lib/log` alias. Whole-branch review fix (item
+// 7b — stale comment): this used to say the vitest runner couldn't resolve
+// `@/` aliases, which is no longer true — apps/web/vitest.config.ts DOES
+// resolve "@/*" (an alias SP1 task 9 added for channels-api.test.ts's VALUE
+// import of `@/lib/api`), so a `@/lib/log` import would work fine here too.
+// It stays relative purely to match the style of every sibling _lib.ts
+// (webhooks/telegram, /whatsapp, /meta, /stripe), which import the logger
+// the same relative way.
 import { createLogger, LOG_SOURCE } from "../../../../lib/log";
 
 const log = createLogger(LOG_SOURCE.channelMeta);
@@ -335,7 +339,16 @@ async function unsubscribeMetaFamily(
   try {
     const client = graph ?? new HttpMetaGraphClient();
     if (platform === "whatsapp") {
-      const wabaId = metaString(metadata, "wabaId") ?? externalRef;
+      // Whole-branch review fix (item 7a): externalRef is the phoneNumberId
+      // for a whatsapp row, NEVER a wabaId — it must not be used as a
+      // fallback here. This is not dead code: every legacy manual-paste
+      // whatsapp row (connectChannel's whatsapp branch, above) writes
+      // metadata: {} (no wabaId), so the old `?? externalRef` fallback fired
+      // for EVERY such row and issued a malformed
+      // DELETE /{phoneNumberId}/subscribed_apps Graph call with the
+      // merchant's live token. A row with no metadata.wabaId simply has
+      // nothing to unsubscribe (same posture as a missing token, above).
+      const wabaId = metaString(metadata, "wabaId");
       if (wabaId) await client.unsubscribeWabaApp(wabaId, token);
       return;
     }
@@ -359,6 +372,53 @@ async function unsubscribeMetaFamily(
       reason: err instanceof MetaGraphError ? err.message : "graph_unsubscribe_error",
     });
   }
+}
+
+/** The Page id a messenger/instagram row's Graph subscription rides on (see unsubscribeMetaFamily's own comment) — messenger: its own external_ref; instagram: metadata.pageId. */
+function metaFamilyPageId(
+  platform: "messenger" | "instagram",
+  externalRef: string | null,
+  metadata: unknown,
+): string | null {
+  return platform === "messenger" ? externalRef : metaString(metadata, "pageId");
+}
+
+/**
+ * Whole-branch review fix (item 2): a messenger row and its linked instagram
+ * row (same Page) share ONE Graph `subscribed_apps` subscription (design
+ * §4/§10 — see unsubscribeMetaFamily's own comment). Disconnecting either one
+ * used to call unsubscribePageApp on that Page unconditionally, so the
+ * SURVIVING sibling row stayed status='active' ("Live" in the panel) while
+ * silently receiving no webhooks forever. Before unsubscribing, check for a
+ * sibling row on the SAME Page (the other of {messenger, instagram}) that is
+ * still non-disabled — if one exists, the Graph subscription must stay up for
+ * it, so the caller skips the unsubscribe call (the row being disconnected
+ * still ALWAYS ends status='disabled' regardless — C10, unaffected by this
+ * check). WhatsApp has no such sibling (it subscribes at the WABA level, not
+ * the Page level) — callers only invoke this for messenger/instagram.
+ */
+async function hasLiveSiblingOnPage(
+  tenantId: string,
+  platform: "messenger" | "instagram",
+  pageId: string,
+  excludeId: string,
+): Promise<boolean> {
+  const siblingPlatform = platform === "messenger" ? "instagram" : "messenger";
+  return withTenant(tenantId, async (tx) => {
+    const { and, eq, ne } = drizzleOperators();
+    const rows = await tx
+      .select({ externalRef: channelConnections.externalRef, metadata: channelConnections.metadata })
+      .from(channelConnections)
+      .where(
+        and(
+          eq(channelConnections.tenantId, tenantId),
+          eq(channelConnections.platform, siblingPlatform),
+          ne(channelConnections.id, excludeId),
+          ne(channelConnections.status, "disabled"),
+        ),
+      );
+    return rows.some((r) => metaFamilyPageId(siblingPlatform, r.externalRef, r.metadata) === pageId);
+  });
 }
 
 /** Returns false when the id is missing/foreign for this tenant (→ uniform 404). */
@@ -396,7 +456,19 @@ export async function disconnectChannel(
   }
 
   if (isMetaFamily(platform)) {
-    await unsubscribeMetaFamily(platform, row.externalRef, row.credentials, row.metadata, deps.graph);
+    // Item 2: messenger/instagram share one Page subscription — skip the
+    // Graph unsubscribe when a non-disabled sibling row on the same Page
+    // still needs it (see hasLiveSiblingOnPage). whatsapp has no sibling.
+    let skipUnsubscribe = false;
+    if (platform === "messenger" || platform === "instagram") {
+      const pageId = metaFamilyPageId(platform, row.externalRef, row.metadata);
+      if (pageId) {
+        skipUnsubscribe = await hasLiveSiblingOnPage(tenantId, platform, pageId, connectionId);
+      }
+    }
+    if (!skipUnsubscribe) {
+      await unsubscribeMetaFamily(platform, row.externalRef, row.credentials, row.metadata, deps.graph);
+    }
   }
 
   await withTenant(tenantId, async (tx) => {

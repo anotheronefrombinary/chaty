@@ -231,6 +231,59 @@ describe("handleWhatsAppWebhook (POST)", () => {
     expect(adapter.sent).toHaveLength(0);
   });
 
+  // Whole-branch review item 3: the needs_reauth lifecycle is otherwise
+  // unreachable (every SP1 connect row has expires_at: null, C6, so the
+  // token-refresh sweep never sees it) — a send-time Graph 190 is the ONLY
+  // observable trigger.
+  it("flips the connection to needs_reauth on a Graph-190 send failure (item 3)", async () => {
+    const adapter = new FakeAdapter({ ok: false, error: "Error validating access token", errorCode: 190 });
+    const markNeedsReauthCalls: Array<{ tenantId: string; id: string }> = [];
+    const res = await handleWhatsAppWebhook(
+      JSON.stringify(body()),
+      { "x-hub-signature-256": GOOD_SIG },
+      deps({
+        adapter,
+        markNeedsReauth: async (tenantId, id) => {
+          markNeedsReauthCalls.push({ tenantId, id });
+        },
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(markNeedsReauthCalls).toEqual([{ tenantId: "tenant-1", id: "conn-1" }]);
+  });
+
+  it("does NOT flip to needs_reauth on a non-190 send failure (e.g. the 24h window)", async () => {
+    const adapter = new FakeAdapter({ ok: false, error: "outside_24h_window" });
+    const markNeedsReauthCalls: Array<{ tenantId: string; id: string }> = [];
+    await handleWhatsAppWebhook(
+      JSON.stringify(body()),
+      { "x-hub-signature-256": GOOD_SIG },
+      deps({
+        adapter,
+        markNeedsReauth: async (tenantId, id) => {
+          markNeedsReauthCalls.push({ tenantId, id });
+        },
+      }),
+    );
+    expect(markNeedsReauthCalls).toEqual([]);
+  });
+
+  it("a markNeedsReauth failure is swallowed (best-effort) — the webhook still answers 200", async () => {
+    const adapter = new FakeAdapter({ ok: false, error: "Error validating access token", errorCode: 190 });
+    const res = await handleWhatsAppWebhook(
+      JSON.stringify(body()),
+      { "x-hub-signature-256": GOOD_SIG },
+      deps({
+        adapter,
+        markNeedsReauth: async () => {
+          throw new Error("simulated DB failure");
+        },
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ ok: true, replied: 1 });
+  });
+
   it("200s a signed-but-malformed body (no retry storm)", async () => {
     const res = await handleWhatsAppWebhook("{not json", { "x-hub-signature-256": GOOD_SIG }, deps());
     expect(res.status).toBe(200);

@@ -294,6 +294,8 @@ describe("WhatsAppChannelAdapter.sendMessage", () => {
     );
     expect(res.ok).toBe(false);
     expect(res.error).toBe("outside_24h_window");
+    // Item 3: errorCode is threaded through even on the outside_24h_window path.
+    expect(res.errorCode).toBe(WHATSAPP_WINDOW_ERROR_CODE);
   });
 
   it("passes through a generic Graph error", async () => {
@@ -302,6 +304,14 @@ describe("WhatsAppChannelAdapter.sendMessage", () => {
     const res = await adapter.sendMessage(conn({ accessToken: "t", phoneNumberId: "x" }), "1", "r");
     expect(res.ok).toBe(false);
     expect(res.error).toBe("HTTP 401");
+  });
+
+  it("passes through the Graph client's numeric errorCode (item 3 — the needs_reauth seam)", async () => {
+    const client = new MockGraphClient({ ok: false, error: "Invalid OAuth access token", errorCode: 190 });
+    const adapter = new WhatsAppChannelAdapter({ client });
+    const res = await adapter.sendMessage(conn({ accessToken: "t", phoneNumberId: "106540352242922" }), "1", "r");
+    expect(res.ok).toBe(false);
+    expect(res.errorCode).toBe(190);
   });
 
   it("inbound → reply → send: end-to-end with a mock Graph client", async () => {

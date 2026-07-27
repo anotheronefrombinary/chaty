@@ -11,6 +11,7 @@ import type {
   ChannelAdapter,
   ChannelConnection,
   ChannelDispatchResult,
+  ChannelSendResult,
   ChannelTenant,
   DispatchInboundInput,
 } from "@chaty/core";
@@ -30,7 +31,10 @@ function sign(raw: string, secret = APP_SECRET): string {
 
 type SentRecord = { connId: string; externalUserId: string; text: string };
 
-function fakeAdapter(platform: MetaPlatform): ChannelAdapter & { sent: SentRecord[] } {
+function fakeAdapter(
+  platform: MetaPlatform,
+  sendResult: ChannelSendResult = { ok: true, externalMessageId: "s1" },
+): ChannelAdapter & { sent: SentRecord[] } {
   const sent: SentRecord[] = [];
   return {
     platform,
@@ -56,7 +60,7 @@ function fakeAdapter(platform: MetaPlatform): ChannelAdapter & { sent: SentRecor
     },
     async sendMessage(conn: ChannelConnection, externalUserId: string, text: string) {
       sent.push({ connId: conn.id, externalUserId, text });
-      return { ok: true, externalMessageId: "s1" };
+      return sendResult;
     },
   };
 }
@@ -87,6 +91,7 @@ interface Harness {
   adapters: Record<MetaPlatform, ChannelAdapter & { sent: SentRecord[] }>;
   dispatchCalls: DispatchInboundInput[];
   dedupeCalls: string[];
+  markNeedsReauthCalls: Array<{ tenantId: string; id: string }>;
 }
 
 function harness(
@@ -94,11 +99,16 @@ function harness(
     dispatchResult?: ChannelDispatchResult;
     adapterFor?: (p: MetaPlatform) => ChannelAdapter | undefined;
     dedupe?: (eventId: string) => Promise<boolean>;
+    sendResult?: ChannelSendResult;
   } = {},
 ): Harness {
-  const adapters = { messenger: fakeAdapter("messenger"), instagram: fakeAdapter("instagram") };
+  const adapters = {
+    messenger: fakeAdapter("messenger", over.sendResult),
+    instagram: fakeAdapter("instagram", over.sendResult),
+  };
   const dispatchCalls: DispatchInboundInput[] = [];
   const dedupeCalls: string[] = [];
+  const markNeedsReauthCalls: Array<{ tenantId: string; id: string }> = [];
   const deps: MetaWebhookDeps = {
     appSecret: APP_SECRET,
     verifyToken: VERIFY_TOKEN,
@@ -113,9 +123,12 @@ function harness(
       dedupeCalls.push(eventId);
       return over.dedupe ? over.dedupe(eventId) : false;
     },
+    markNeedsReauth: async (tenantId, id) => {
+      markNeedsReauthCalls.push({ tenantId, id });
+    },
     env: {},
   };
-  return { deps, adapters, dispatchCalls, dedupeCalls };
+  return { deps, adapters, dispatchCalls, dedupeCalls, markNeedsReauthCalls };
 }
 
 function messengerBody() {
@@ -193,6 +206,41 @@ describe("Meta webhook — messenger inbound → agent → send", () => {
     const res = await post(messengerBody(), deps);
     expect(res.body).toMatchObject({ handled: 1, delivered: 0 });
     expect(adapters.messenger.sent).toEqual([]);
+  });
+
+  // Whole-branch review item 3: the needs_reauth lifecycle is otherwise
+  // unreachable (every SP1 connect row has expires_at: null, C6, so the
+  // token-refresh sweep never sees it) — a send-time Graph 190 is the ONLY
+  // observable trigger.
+  it("flips the connection to needs_reauth on a Graph-190 send failure (item 3)", async () => {
+    const { deps, markNeedsReauthCalls } = harness({
+      sendResult: { ok: false, error: "Error validating access token", errorCode: 190 },
+    });
+    const res = await post(messengerBody(), deps);
+    expect(res.body).toMatchObject({ handled: 1, delivered: 0 });
+    expect(markNeedsReauthCalls).toEqual([{ tenantId: "t1", id: "conn-PAGE_1" }]);
+  });
+
+  it("does NOT flip to needs_reauth on a non-190 send failure", async () => {
+    const { deps, markNeedsReauthCalls } = harness({
+      sendResult: { ok: false, error: "Temporary Graph outage" },
+    });
+    await post(messengerBody(), deps);
+    expect(markNeedsReauthCalls).toEqual([]);
+  });
+
+  it("a markNeedsReauth failure is swallowed (best-effort) — the webhook still answers 200", async () => {
+    const { deps } = harness({
+      sendResult: { ok: false, error: "Error validating access token", errorCode: 190 },
+    });
+    const res = await post(messengerBody(), {
+      ...deps,
+      markNeedsReauth: async () => {
+        throw new Error("simulated DB failure");
+      },
+    });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ handled: 1, delivered: 0 });
   });
 });
 

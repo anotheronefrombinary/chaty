@@ -565,6 +565,12 @@ const COVERED_ALL: CoveredRoute[] = [
   { method: "GET", route: "/api/admin/channels" },
   { method: "POST", route: "/api/admin/channels" },
   { method: "DELETE", route: "/api/admin/channels/[id]" },
+  // SP1 (2026-07-27): Meta/WhatsApp Embedded Signup connect — requireTenant()+
+  // withTenant scoped exactly like the sibling POST above, covered by the same
+  // 401 sweep (http.test.ts's own COVERED_ENDPOINTS entry for this route); the
+  // DB-backed contract (tenant isolation, per-row status, the maxChannels
+  // regression) is unit-tested in meta-connect-route.test.ts.
+  { method: "POST", route: "/api/admin/channels/meta/connect" },
   { method: "GET", route: "/api/admin/catalog" },
   { method: "POST", route: "/api/admin/catalog" },
   { method: "DELETE", route: "/api/admin/catalog/[id]" },

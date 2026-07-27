@@ -129,9 +129,20 @@ export class WhatsAppChannelAdapter implements ChannelAdapter {
     if (res.ok) {
       return { ok: true, ...(res.messageId !== undefined ? { externalMessageId: res.messageId } : {}) };
     }
+    // Whole-branch review item 3: thread the Graph client's numeric errorCode
+    // (e.g. 190 = invalid/expired token) through into ChannelSendResult — the
+    // webhook dispatch layer uses it to flip the connection to needs_reauth.
     if (res.outsideWindow) {
-      return { ok: false, error: "outside_24h_window" };
+      return {
+        ok: false,
+        error: "outside_24h_window",
+        ...(res.errorCode !== undefined ? { errorCode: res.errorCode } : {}),
+      };
     }
-    return { ok: false, ...(res.error !== undefined ? { error: res.error } : {}) };
+    return {
+      ok: false,
+      ...(res.error !== undefined ? { error: res.error } : {}),
+      ...(res.errorCode !== undefined ? { errorCode: res.errorCode } : {}),
+    };
   }
 }

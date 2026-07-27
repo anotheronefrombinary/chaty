@@ -263,5 +263,8 @@ describe("createMetaGraphClient (default fetch client, mocked fetch)", () => {
     expect(res.ok).toBe(false);
     expect(res.error).toContain("code=190");
     expect(res.error).not.toContain("TOK");
+    // Item 3: the raw numeric code is threaded through separately from the
+    // formatted message string, for the webhook layer's needs_reauth flip.
+    expect(res.errorCode).toBe(190);
   });
 });

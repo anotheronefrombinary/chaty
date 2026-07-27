@@ -206,7 +206,12 @@ export function createMetaGraphClient(opts: MetaGraphClientOptions = {}): MetaGr
         /* body may be empty / non-JSON */
       }
       if (!res.ok) {
-        return { ok: false, error: extractGraphError(json) ?? `http_${res.status}` };
+        const code = extractGraphErrorCode(json);
+        return {
+          ok: false,
+          error: extractGraphError(json) ?? `http_${res.status}`,
+          ...(code !== undefined ? { errorCode: code } : {}),
+        };
       }
       const messageId = isRecord(json) && typeof json.message_id === "string" ? json.message_id : undefined;
       return messageId !== undefined ? { ok: true, externalMessageId: messageId } : { ok: true };
@@ -402,4 +407,14 @@ function extractGraphError(json: unknown): string | undefined {
   if (typeof e.error_subcode === "number") parts.push(`subcode=${e.error_subcode}`);
   if (typeof e.message === "string") parts.push(e.message);
   return parts.length > 0 ? parts.join(" ") : undefined;
+}
+
+/**
+ * Pull the RAW numeric Graph error code out of an error envelope (item 3) —
+ * separate from extractGraphError's human-readable "code=190 ..." string so
+ * the webhook dispatch layer can compare it (e.g. === 190) without parsing text.
+ */
+function extractGraphErrorCode(json: unknown): number | undefined {
+  if (!isRecord(json) || !isRecord(json.error)) return undefined;
+  return typeof json.error.code === "number" ? json.error.code : undefined;
 }

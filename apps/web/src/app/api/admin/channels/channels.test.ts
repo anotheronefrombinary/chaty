@@ -379,3 +379,131 @@ describe("disconnect — Meta-family unsubscribes from Graph first (SP1, C10)", 
     expect(calls).toEqual([{ pageId: "9002", token: "EAAmessengerTokenDormant" }]);
   });
 });
+
+describe("disconnect — sibling-safe unsubscribe (SP1 whole-branch review item 2)", () => {
+  it("disconnecting messenger while a live instagram sibling remains on the SAME Page skips the Graph unsubscribe, but the messenger row still ends disabled", async () => {
+    const pageId = "800100";
+    const messengerId = await upsertChannelConnection(tenantId, {
+      platform: "messenger",
+      externalRef: pageId,
+      credentials: { pageId, pageAccessToken: "PAGE_TOKEN_SIB_A" },
+      expiresAt: null,
+      metadata: {},
+      status: "active",
+    });
+    await upsertChannelConnection(tenantId, {
+      platform: "instagram",
+      externalRef: "17841400000000801",
+      credentials: { pageId, pageAccessToken: "PAGE_TOKEN_SIB_A", igId: "17841400000000801" },
+      expiresAt: null,
+      metadata: { pageId },
+      status: "active",
+    });
+    let called = false;
+    const graph: MetaGraphClient = {
+      ...noopGraph,
+      unsubscribePageApp: async () => {
+        called = true;
+      },
+    };
+
+    expect(await disconnectChannel(tenantId, messengerId, { graph })).toBe(true);
+    expect(called).toBe(false); // the ig sibling still needs the Page subscription
+    const active = await listChannelConnections(tenantId);
+    expect(active.find((c) => c.id === messengerId)?.status).toBe("disabled"); // C10 — always ends disabled
+    expect(active.find((c) => c.platform === "instagram" && c.externalRef === "17841400000000801")?.status).toBe(
+      "active",
+    );
+  });
+
+  it("disconnecting instagram while a live messenger sibling remains on the SAME Page skips the Graph unsubscribe, but the instagram row still ends disabled", async () => {
+    const pageId = "800200";
+    await upsertChannelConnection(tenantId, {
+      platform: "messenger",
+      externalRef: pageId,
+      credentials: { pageId, pageAccessToken: "PAGE_TOKEN_SIB_B" },
+      expiresAt: null,
+      metadata: {},
+      status: "active",
+    });
+    const igId = await upsertChannelConnection(tenantId, {
+      platform: "instagram",
+      externalRef: "17841400000000802",
+      credentials: { pageId, pageAccessToken: "PAGE_TOKEN_SIB_B", igId: "17841400000000802" },
+      expiresAt: null,
+      metadata: { pageId },
+      status: "active",
+    });
+    let called = false;
+    const graph: MetaGraphClient = {
+      ...noopGraph,
+      unsubscribePageApp: async () => {
+        called = true;
+      },
+    };
+
+    expect(await disconnectChannel(tenantId, igId, { graph })).toBe(true);
+    expect(called).toBe(false); // the messenger sibling still needs the Page subscription
+    const active = await listChannelConnections(tenantId);
+    expect(active.find((c) => c.id === igId)?.status).toBe("disabled"); // C10 — always ends disabled
+    expect(active.find((c) => c.platform === "messenger" && c.externalRef === pageId)?.status).toBe("active");
+  });
+
+  it("disconnecting the LAST live row on a Page still unsubscribes (no live sibling left)", async () => {
+    const pageId = "800300";
+    const messengerId = await upsertChannelConnection(tenantId, {
+      platform: "messenger",
+      externalRef: pageId,
+      credentials: { pageId, pageAccessToken: "PAGE_TOKEN_SIB_C" },
+      expiresAt: null,
+      metadata: {},
+      status: "active",
+    });
+    const igId = await upsertChannelConnection(tenantId, {
+      platform: "instagram",
+      externalRef: "17841400000000803",
+      credentials: { pageId, pageAccessToken: "PAGE_TOKEN_SIB_C", igId: "17841400000000803" },
+      expiresAt: null,
+      metadata: { pageId },
+      status: "active",
+    });
+    const calls: string[] = [];
+    const graph: MetaGraphClient = {
+      ...noopGraph,
+      unsubscribePageApp: async (pId) => {
+        calls.push(pId);
+      },
+    };
+
+    // First disconnect (messenger): the ig sibling is still live → skipped.
+    expect(await disconnectChannel(tenantId, messengerId, { graph })).toBe(true);
+    expect(calls).toEqual([]);
+    // Second disconnect (instagram, the last live row on the Page) → unsubscribes for real.
+    expect(await disconnectChannel(tenantId, igId, { graph })).toBe(true);
+    expect(calls).toEqual([pageId]);
+  });
+});
+
+describe("disconnect — whatsapp with no metadata.wabaId skips the unsubscribe, never falls back to phoneNumberId (SP1 whole-branch review item 7a)", () => {
+  it("a legacy manual-paste whatsapp row (metadata: {}) disables without calling unsubscribeWabaApp", async () => {
+    const res = await connectChannel(tenantId, {
+      platform: "whatsapp",
+      accessToken: "EAAlegacyWhatsAppToken",
+      phoneNumberId: "10987654888",
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    let called = false;
+    const graph: MetaGraphClient = {
+      ...noopGraph,
+      unsubscribeWabaApp: async () => {
+        called = true;
+      },
+    };
+
+    expect(await disconnectChannel(tenantId, res.connection.id, { graph })).toBe(true);
+    expect(called).toBe(false); // no metadata.wabaId → nothing to unsubscribe, NOT a fallback to phoneNumberId
+    const active = await listChannelConnections(tenantId);
+    expect(active.find((c) => c.id === res.connection.id)?.status).toBe("disabled");
+  });
+});

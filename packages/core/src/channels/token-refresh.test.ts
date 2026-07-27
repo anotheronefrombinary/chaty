@@ -224,6 +224,56 @@ describe("refreshDueTokens", () => {
     expect(far.expiresAt?.getTime()).toBe(now.getTime() + 30 * 24 * 60 * 60 * 1000);
   });
 
+  it("a near-expiry row that is NOT status='active' (disabled/needs_reauth/failed) is excluded from discovery (Minor item 6)", async () => {
+    const tenantId = await makeTenant();
+    const now = new Date("2026-07-27T12:00:00Z");
+    const withinMs = 24 * 60 * 60 * 1000;
+    const nearExpiry = new Date(now.getTime() + 60 * 60 * 1000); // inside horizon
+
+    const activeId = await seedConnection(tenantId, {
+      accessToken: "active-token",
+      expiresAt: nearExpiry,
+      externalRef: "status-active-phone",
+    });
+    const statuses = ["disabled", "needs_reauth", "failed"] as const;
+    const offStatusIds: string[] = [];
+    for (const status of statuses) {
+      const id = await seedConnection(tenantId, {
+        accessToken: `${status}-token`,
+        expiresAt: nearExpiry,
+        externalRef: `status-${status}-phone`,
+      });
+      await withTenant(tenantId, (tx) =>
+        tx.update(channelConnections).set({ status }).where(drizzleOperators().eq(channelConnections.id, id)),
+      );
+      offStatusIds.push(id);
+    }
+
+    const { client, getLongLivedToken } = mockClient("fresh-active-only-token");
+    const result = await refreshDueTokens(client, now, { withinMs });
+
+    // Only the status='active' row was discovered/refreshed — the
+    // disabled/needs_reauth/failed rows never even entered the sweep (not
+    // counted toward refreshed, needsReauth, OR failed).
+    expect(result).toEqual({ refreshed: 1, needsReauth: 0, failed: 0 });
+    expect(getLongLivedToken).toHaveBeenCalledTimes(1);
+    expect(getLongLivedToken).toHaveBeenCalledWith("active-token");
+
+    const active = await readConnection(tenantId, activeId);
+    expect(decryptCredential<{ accessToken: string }>(active.credentials).accessToken).toBe(
+      "fresh-active-only-token",
+    );
+
+    for (const [i, status] of statuses.entries()) {
+      const row = await readConnection(tenantId, offStatusIds[i]!);
+      expect(row.status).toBe(status);
+      expect(decryptCredential<{ accessToken: string }>(row.credentials).accessToken).toBe(`${status}-token`);
+      // These rows stay "due" forever (expires_at never advances off a
+      // non-active status) — neutralize so they don't leak into later tests.
+      await neutralizeExpiry(tenantId, offStatusIds[i]!);
+    }
+  });
+
   it("a Graph 190 on one due row flips it to needs_reauth without aborting the rest of the sweep (C8)", async () => {
     const tenantId = await makeTenant();
     const now = new Date("2026-07-27T12:00:00Z");

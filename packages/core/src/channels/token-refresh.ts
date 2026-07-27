@@ -96,10 +96,26 @@ export async function refreshDueTokens(
 
   // ROLE NOTE (SPEC §3 item 3): genuinely cross-tenant discovery — ids only,
   // dispatcher (BYPASSRLS) role. No credentials are read on this handle.
+  //
+  // Whole-branch review fix (Minor — item 6): restrict discovery to
+  // status='active'. A disabled/failed/needs_reauth row's expires_at is
+  // never advanced (a failed refresh leaves it exactly where it was, and
+  // markNeedsReauth/disconnect never touch expires_at at all), so without
+  // this filter such a row stays "due" FOREVER and gets re-swept every
+  // night — calling Graph with a disconnected/invalid-token merchant's
+  // stored token for no benefit (a needs_reauth row can only be fixed by the
+  // merchant reconnecting, which upserts a fresh row; a disabled/failed row
+  // should never be touched again at all).
   const due = await dangerouslyCrossTenantDb()
     .select({ id: channelConnections.id, tenantId: channelConnections.tenantId })
     .from(channelConnections)
-    .where(and(isNotNull(channelConnections.expiresAt), lte(channelConnections.expiresAt, cutoff)));
+    .where(
+      and(
+        eq(channelConnections.status, "active"),
+        isNotNull(channelConnections.expiresAt),
+        lte(channelConnections.expiresAt, cutoff),
+      ),
+    );
 
   let refreshed = 0;
   let needsReauth = 0;

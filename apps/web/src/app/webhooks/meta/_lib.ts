@@ -33,6 +33,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import {
   decryptCredential,
   drizzleOperators,
+  markNeedsReauth as markConnectionNeedsReauth,
   type ChannelAdapter,
   type ChannelAgentRunner,
   type ChannelConnection,
@@ -89,6 +90,16 @@ export interface MetaWebhookDeps {
    * webhook_events insert-first on the app pool (route.ts).
    */
   dedupe: (eventId: string) => Promise<boolean>;
+  /**
+   * Whole-branch review item 3: flip a connection to `needs_reauth` on a
+   * Graph-190 send failure — the only place that lifecycle transition is
+   * actually observable (every SP1 connect row has expires_at: null, C6, so
+   * the token-refresh sweep never sees it). Best-effort: a failure here must
+   * never break message delivery (see the try/catch around the call below).
+   * Optional, defaulting to @chaty/core's markNeedsReauth, so it need not be
+   * supplied by every existing test's deps object.
+   */
+  markNeedsReauth?: (tenantId: string, id: string) => Promise<void>;
   env: Record<string, string | undefined>;
 }
 
@@ -226,8 +237,21 @@ export async function handleMetaWebhook(
         });
         if (result.status === "replied" && result.text) {
           const sendRes = await adapter.sendMessage(resolution.connection, inbound.externalUserId, result.text);
-          if (sendRes.ok) delivered++;
-          else channelLog.warn("send_failed", { platform, error: sendRes.error });
+          if (sendRes.ok) {
+            delivered++;
+          } else {
+            channelLog.warn("send_failed", { platform, error: sendRes.error });
+            // Item 3: a Graph 190 (invalid/expired token) means the merchant
+            // revoked the app / changed their password — flip the row so the
+            // panel surfaces Reconnect. Best-effort: never let this failure
+            // affect the (already-failed) delivery outcome above.
+            if (sendRes.errorCode === 190) {
+              const flip = deps.markNeedsReauth ?? markConnectionNeedsReauth;
+              await flip(resolution.tenant.id, resolution.connection.id).catch((err: unknown) => {
+                channelLog.warn("mark_needs_reauth_failed", { platform, ...errorFields(err) });
+              });
+            }
+          }
         }
       } catch (err) {
         // dispatchInbound persists the inbound + refunds any reserved credit

@@ -26,6 +26,7 @@
  */
 import {
   dispatchInbound,
+  markNeedsReauth as markConnectionNeedsReauth,
   type ChannelAdapter,
   type ChannelAgentRunner,
   type ChannelConnection,
@@ -64,6 +65,13 @@ export interface WhatsAppWebhookDeps {
    * new (tests / when no store is wired).
    */
   markInbound?: (messageId: string) => Promise<boolean>;
+  /**
+   * Whole-branch review item 3: flip a connection to `needs_reauth` on a
+   * Graph-190 send failure — mirrors the sibling Meta webhook's own
+   * markNeedsReauth dep (see its doc comment). Best-effort, secret-free.
+   * Default: @chaty/core's markNeedsReauth.
+   */
+  markNeedsReauth?: (tenantId: string, id: string) => Promise<void>;
   env?: Record<string, string | undefined>;
 }
 
@@ -196,6 +204,16 @@ export async function handleWhatsAppWebhook(
               conversationId: result.conversationId,
               error: send.error,
             });
+            // Item 3: a Graph 190 (invalid/expired token) means the merchant
+            // revoked the app / changed their password — flip the row so the
+            // panel surfaces Reconnect. Best-effort: never let this failure
+            // affect the (already-failed) delivery outcome above.
+            if (send.errorCode === 190) {
+              const flip = deps.markNeedsReauth ?? markConnectionNeedsReauth;
+              await flip(tenant.id, connection.id).catch((err: unknown) => {
+                channelLog.warn("mark_needs_reauth_failed", { tenantId: tenant.id, ...errorFields(err) });
+              });
+            }
           }
           replied++;
         } else {

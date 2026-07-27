@@ -117,6 +117,16 @@ export interface WebhookVerification {
 export interface ChannelSendResult {
   ok: boolean;
   error?: string;
+  /**
+   * The platform's numeric error code, when the adapter's Graph client
+   * returned one (e.g. Meta's 190 = invalid/expired OAuth token). Whole-
+   * branch review item 3: this is the seam the webhook dispatch layer uses
+   * to flip a channel_connections row to `needs_reauth` on a send-time 190 —
+   * the only place that lifecycle transition is actually OBSERVABLE, since
+   * every SP1 connect row is written with a non-expiring token
+   * (expires_at: null, C6) so the token-refresh sweep never sees it.
+   */
+  errorCode?: number;
   externalMessageId?: string;
 }
 

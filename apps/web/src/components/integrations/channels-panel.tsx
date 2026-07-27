@@ -128,6 +128,36 @@ const PLATFORM_META: Record<ChannelPlatform, PlatformMeta> = {
 const META_FAMILY: ChannelPlatform[] = ["whatsapp", "messenger", "instagram"];
 
 // ---------------------------------------------------------------------------
+// Build-time config gates (whole-branch review items 4/5). NEXT_PUBLIC_* vars
+// are INLINED AT `next build` — referenced directly (not through a dynamic
+// key) so Next's static replacement can find them, mirroring loadMetaSdk's
+// own process.env.NEXT_PUBLIC_META_APP_ID reference below.
+// ---------------------------------------------------------------------------
+
+/** Item 4: unset in prod today (same as the live .env) → every Meta-family CTA renders disabled with a hint instead of launching FB.init({appId:""}). */
+const META_APP_ID = (process.env.NEXT_PUBLIC_META_APP_ID ?? "").trim();
+const META_CONFIGURED = META_APP_ID !== "";
+
+/** Item 5: mirrors @chaty/core's isWhatsAppChannelEnabled (same accepted values) — the CTA only advertises WhatsApp when the SERVER-side inbound gate is also armed, so signup never outruns the adapter registration. Does NOT change WHATSAPP_CHANNEL_ENABLED itself (server-side gating is untouched). */
+function isWhatsAppEnabledPublic(): boolean {
+  const v = process.env.NEXT_PUBLIC_WHATSAPP_CHANNEL_ENABLED?.trim().toLowerCase();
+  return v === "1" || v === "true" || v === "yes";
+}
+const WHATSAPP_CONFIGURED = isWhatsAppEnabledPublic();
+
+/** Returns a short, user-facing reason the connect CTA is disabled, or null when it's usable. Telegram never needs the Meta SDK, so it's always null. */
+function connectDisabledReason(platform: ChannelPlatform): string | null {
+  if (platform === "telegram") return null;
+  if (platform === "whatsapp" && !WHATSAPP_CONFIGURED) {
+    return "WhatsApp connect isn't available yet — check back soon.";
+  }
+  if (!META_CONFIGURED) {
+    return "Meta connect isn't configured yet — contact support.";
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
 // Meta JS SDK loader + Embedded Signup launch (SP1 design §4/§8).
 // ---------------------------------------------------------------------------
 
@@ -313,6 +343,10 @@ export function ChannelsPanel() {
   const renderRow = (platform: ChannelPlatform) => {
     const meta = PLATFORM_META[platform];
     const connections = byPlatform(platform);
+    // Items 4/5: null when the CTA is usable; otherwise a short user-facing
+    // reason it's disabled (missing NEXT_PUBLIC_META_APP_ID, or WhatsApp not
+    // yet armed server-side).
+    const disabledReason = connectDisabledReason(platform);
     return (
       <IntegrationRow
         key={platform}
@@ -322,6 +356,7 @@ export function ChannelsPanel() {
         status={rowStatus(connections)}
       >
         <p className="text-muted-foreground text-sm">{meta.hint}</p>
+        {disabledReason && <p className="text-warning text-sm">{disabledReason}</p>}
 
         {connections.length > 0 && (
           <ul className="flex flex-col gap-2">
@@ -339,7 +374,7 @@ export function ChannelsPanel() {
                         size="sm"
                         variant="outline"
                         onClick={() => void launchSignup(meta.signupGroup)}
-                        disabled={connectMetaMut.isPending}
+                        disabled={connectMetaMut.isPending || disabledReason !== null}
                       >
                         Reconnect
                       </Button>
@@ -372,7 +407,7 @@ export function ChannelsPanel() {
             size="sm"
             className="w-fit"
             onClick={() => void launchSignup(meta.signupGroup)}
-            disabled={connectMetaMut.isPending}
+            disabled={connectMetaMut.isPending || disabledReason !== null}
           >
             {connectMetaMut.isPending ? "Connecting…" : meta.cta}
           </Button>
