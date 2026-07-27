@@ -26,6 +26,16 @@ export {
   type ChannelConversation,
   type ChannelReserveResult,
 } from "./store";
+export {
+  ACTIVE_CHANNEL_STATUSES,
+  activeConnectionCount,
+  disconnectChannelConnection,
+  markNeedsReauth,
+  upsertChannelConnection,
+  type ChannelConnectionStatus,
+  type ConnectedEndpoint,
+  type MetaWhatsAppPlatform,
+} from "./connections";
 
 // Concrete customer-channel adapters (phase 3, §11.1). Each self-registers on
 // the process-wide channelAdapterRegistry at import time and is reachable here
