@@ -146,8 +146,9 @@ the meantime.
 
 **Body:**
 Your plan's allowance refreshes every billing month. If your customers turn up faster than that, buy
-a prepaid pack — the credits are added to your balance, they stack with your allowance, and they're
-used only after it. No plan change, no renegotiation.
+a prepaid pack — the credits land in the same balance as your monthly allowance and add to it. There
+are no separate buckets: every reply draws from the balance oldest credits first. No plan change, no
+renegotiation.
 
 | Pack | Credits | Price | Per reply |
 |---|---|---|---|
@@ -215,9 +216,10 @@ are the meter that allowance is denominated in. Most stores never buy a pack; pa
 month doesn't force a plan change.
 
 **Do credits expire?**
-Your plan's monthly allowance is for that month. Purchased top-up credits last 12 months from
-purchase — in practice almost nobody hits this; it exists so unused balances don't sit on our books
-forever, and we'll always warn you before anything expires.
+Not at month end — unused allowance stays in your balance. Every credit, whether it came from your
+monthly allowance or from a pack you bought, lasts 12 months from the day it landed, and the balance
+is always spent oldest first. In practice almost nobody hits the 12-month mark; it exists so unused
+balances don't sit on our books forever, and we'll always warn you before anything expires.
 
 **What happens when I run out of credits?**
 Nothing breaks and your customers never see an error. The widget switches to a polite "leave your
@@ -240,7 +242,7 @@ No. One AI reply is one credit on every channel.
 If a reply fails before it's ever sent to the customer, it's refunded automatically — you're never
 billed for a reply that didn't land. If a reply is sent but you're unhappy with its quality, tell us:
 every reply is logged with the exact data it used and which guard verified each number, so we can
-debug it, and there's a "report bad answer" button to make that one click.
+debug exactly what happened.
 
 **Can I change plans or buy more credits anytime?**
 Yes. Move up or down a plan whenever you like, and buy any pack whenever you like — credits stack.

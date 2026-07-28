@@ -168,8 +168,9 @@ back to you" form and captures the details for you. You'll have already received
 emails at 10% remaining and at zero, so topping up is one click.
 
 ### Do credits expire?
-Your plan's monthly allowance is for that month. Purchased top-up credits last 12 months from
-purchase — almost no one reaches it, and we warn you before anything lapses.
+Not at month end — unused allowance stays in your balance. Every credit, from your monthly allowance
+or from a pack you bought, lasts 12 months from the day it landed, and your balance is spent oldest
+first. Almost no one reaches that mark, and we warn you before anything lapses.
 
 ### Am I billed per message or per reply?
 Per AI reply, on every channel — a Telegram reply and a website reply each cost exactly one credit. A
