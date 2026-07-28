@@ -69,6 +69,36 @@ export interface Dictionary {
     ctaPrimary: string;
     ctaSecondary: string;
     note: string;
+
+    /**
+     * Chrome around the scripted demo console. The transcript itself lives in
+     * `lib/marketing/demo-script.ts` — it is product data (prices, row ids,
+     * tool arguments) and dictionaries are digit-free by rule.
+     */
+    demo: {
+      /** The fictional store the script runs against. */
+      storeName: string;
+      /** States plainly that the conversation is scripted. */
+      scripted: string;
+      /** aria-label on the transcript <ol>. */
+      transcriptLabel: string;
+      /** Visually-hidden speaker labels. */
+      speakerCustomer: string;
+      speakerAgent: string;
+      /** Evidence rail heading + its row/tool/guard captions. */
+      evidenceHeading: string;
+      evidenceIntro: string;
+      toolLabel: string;
+      rowsLabel: string;
+      guardLabel: string;
+      noRows: string;
+      /** Visually-hidden marker on the rows an answer actually quoted. */
+      cited: string;
+      /** The deferred live swap (renders only when a demo key is configured). */
+      tryLive: string;
+      /** Caption under the console. */
+      footnote: string;
+    };
   };
 
   notFound: {

@@ -52,6 +52,25 @@ const en: Dictionary = {
     ctaPrimary: "Start free",
     ctaSecondary: "Log in",
     note: "No card required. Every answer is checked against your catalog before a customer ever sees it.",
+
+    demo: {
+      storeName: "Demo Shop",
+      scripted: "Scripted example",
+      transcriptLabel: "Scripted conversation between a customer and chaty",
+      speakerCustomer: "Customer",
+      speakerAgent: "chaty",
+      evidenceHeading: "What it was allowed to say",
+      evidenceIntro:
+        "Each reply is built only from the rows below it. Nothing else about the store is in the model’s context.",
+      toolLabel: "Tool call",
+      rowsLabel: "Rows returned",
+      guardLabel: "Guard",
+      noRows: "Nothing came back",
+      cited: "Quoted in the reply:",
+      tryLive: "Try it live",
+      footnote:
+        "Real tool names, real guard checks. The last answer is the one we are proudest of: it says it doesn’t know.",
+    },
   },
 
   notFound: {
