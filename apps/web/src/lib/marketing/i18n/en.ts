@@ -126,6 +126,145 @@ const en: Dictionary = {
         answerLabel: "Answer",
       },
     },
+
+    facts: {
+      heading: "The short version",
+      creditPerReply: "credit per AI reply — that is the whole meter",
+      humanReply: "credits when your team writes the reply instead",
+      storeSyncs: "store platforms sync straight into the catalog",
+      liveChannels: "channels a customer can reach you on today",
+    },
+
+    ledger: {
+      eyebrow: "What actually runs today",
+      heading: "The shipped surface, listed plainly.",
+      lede: "No roadmap dressed up as features. Everything on this sheet is running in production and is yours on the first afternoon — including the one group that is finished and waiting on somebody else’s approval.",
+      aside: "If a capability isn’t on this list, we haven’t built it. That is the entire point of publishing it as a spec sheet instead of a wall of icons.",
+      columns: {
+        capability: "Capability",
+        where: "Where it runs",
+        status: "Status",
+      },
+      statusLive: "Live",
+      pendingHeading: "Meta channels",
+      pendingStatus: "Built — waiting on Meta App Review",
+      pendingNote:
+        "The connect flow, the webhooks and the send path are shipped and tested. Meta decides when messages start flowing; until they do, these stay switched off rather than half-working.",
+      rows: {
+        grounded:
+          "Grounded answers — every reply assembled from your catalog and your documents",
+        catalog:
+          "Catalog — categories, brands, variants, promotions and coupons, price tiers, translations",
+        orders:
+          "Orders — preview first, then confirm; every total recomputed on the server",
+        takeover:
+          "Human takeover — your reply pauses the agent for that conversation, resume when you’re done",
+        sync: "Store sync — your products and stock kept in step",
+        knowledge:
+          "Knowledge — your pages and files fetched, chunked, embedded and cited",
+        playground:
+          "Playground — test the agent against your real catalog before a customer meets it",
+      },
+    },
+
+    setup: {
+      eyebrow: "From a website to a live agent",
+      heading: "Three steps, and the last one is paste.",
+      lede: "Nothing below is a mock-up: it is the actual ingest field, the actual answer trace, and the actual snippet — the same string the dashboard hands you.",
+      beats: {
+        ingest: {
+          title: "Point it at your store",
+          body: "Give it the pages you already wrote — shipping, returns, sizing. chaty fetches, extracts, chunks and embeds them, and from then on it answers in your words instead of guessing.",
+        },
+        why: {
+          title: "Check what it will say",
+          body: "The Playground opens every answer up: the tool it ran, the rows that came back, and the guard that cleared the numbers. You approve the machinery, not just the tone.",
+        },
+        embed: {
+          title: "Paste one line",
+          body: "One script tag and the widget is live on your site. Telegram is your own bot token away — same agent, same catalog, same guards.",
+        },
+      },
+      ingestFieldLabel: "Page to ingest",
+      ingestAction: "Ingest",
+      ingestAlt:
+        "In the dashboard: a field where you paste a page address from your store, and an Ingest button beside it.",
+      whyPanelLabel: "Why this answer",
+      whyQuestionLabel: "Customer asked",
+      whyToolLabel: "Tool call",
+      whyRowsLabel: "Rows returned",
+      whyGuardLabel: "Guard",
+      copyLabel: "Copy the snippet",
+      snippetNote:
+        "Your own key replaces the placeholder; every other character is what you paste.",
+    },
+
+    pricing: {
+      eyebrow: "Plans and credits",
+      heading: "A plan opens the doors. Credits meter the replies.",
+      subhead:
+        "The plan decides which channels, store connections and seats you get. Credits are the meter underneath — and a reply your team writes never touches them.",
+      perMonth: "per month",
+      trialDays: "days on the house",
+      creditsPerMonth: "credits included each month",
+      recommended: "Where most stores start",
+      indicative: "Indicative — confirming before launch",
+      seeAll: "Compare the plans in detail",
+      note: "Prices in US dollars. Credit packs top up any plan when a busy month runs ahead of its allowance.",
+    },
+
+    georgian: {
+      eyebrow: "Built for Georgian commerce",
+      heading: "kaba finds კაბა. კაბა finds kaba.",
+      lede: "Georgian shoppers type both ways — often in the same sentence — and no catalog is consistent either. Every product name, description and knowledge page is transliterated into Latin letters in Postgres, and so is every search, so the two spellings meet on the same row.",
+      catalogLabel: "In your catalog",
+      indexedLabel: "Indexed as",
+      typedLabel: "Customer types",
+      matchLabel: "Matches",
+      georgianCatalogNote:
+        "A Georgian-script name, found by a customer typing Latin letters — or Georgian ones.",
+      latinCatalogNote:
+        "A Latin-script name, found by a customer typing Georgian letters.",
+      caveatHeading: "What this is not",
+      caveat:
+        "It is transliteration, letter by letter — not translation. Typing an English word for a product does not find its Georgian name; typing that name in either script does. The mapping lives in a database function, and the retrieval tests fail the build if it drifts.",
+      footnote:
+        "Names, brands, descriptions, categories and your ingested knowledge are all indexed this way.",
+    },
+
+    objections: {
+      eyebrow: "The awkward questions",
+      heading: "The things you would ask us in the third meeting.",
+      items: {
+        unknown: {
+          q: "What happens when it doesn’t know?",
+          a: "It says so, and offers your team. The refusal is a code path, not a polite request in a prompt — and the question is logged, clustered overnight and handed back to you as an FAQ draft, so the next customer gets an answer from your documents.",
+        },
+        invent: {
+          q: "Can it invent a price or a discount?",
+          a: "Deterministic checks run over every factual draft before a customer sees a single token of it. An amount that doesn’t trace back to a row the agent actually retrieved is refused with a violation code, and the turn is rewritten or handed to a human.",
+        },
+        catalog: {
+          q: "Do I have to move my catalog?",
+          a: "No. Connect WooCommerce, Shopify or CS-Cart and it syncs; or import a CSV; or add products by hand in the dashboard. Your store stays exactly where it is and stays the source of truth.",
+        },
+        human: {
+          q: "What does it cost when my own team replies?",
+          a: "Nothing. When someone on your team answers, the agent pauses for that conversation and no credit is spent until you hand it back.",
+        },
+        isolation: {
+          q: "Is my data mixed in with other stores?",
+          a: "No. Every table carries the store it belongs to, and Postgres itself enforces the isolation on every single query — including ours. It is not application code that could forget.",
+        },
+      },
+    },
+
+    close: {
+      heading: "Answer every customer from your real catalog — or admit you don’t know.",
+      body: "Connect your store, add the pages you already wrote, try it in the Playground, paste one line on your site. An afternoon, not a project.",
+      cta: "Start free",
+      note: "No card required. The trial comes with credits, so the conversations you test with are real ones.",
+    },
   },
 
   notFound: {

@@ -3,6 +3,13 @@ import Link from "next/link";
 
 import { DemoConsole } from "@/components/marketing/demo/demo-console";
 import { GroundingBand } from "@/components/marketing/grounding/grounding-band";
+import { CapabilityLedger } from "@/components/marketing/home/capability-ledger";
+import { CloseBand } from "@/components/marketing/home/close-band";
+import { FactRail } from "@/components/marketing/home/fact-rail";
+import { GeorgianBand } from "@/components/marketing/home/georgian-band";
+import { Objections } from "@/components/marketing/home/objections";
+import { PricingTeaser } from "@/components/marketing/home/pricing-teaser";
+import { SetupRail } from "@/components/marketing/home/setup-rail";
 import { Button } from "@/components/ui/button";
 import { DEFAULT_LOCALE, getDictionary } from "@/lib/marketing/i18n";
 import { findMarketingRoute } from "@/lib/marketing/routes";
@@ -20,11 +27,20 @@ export const metadata: Metadata = marketingMetadata({
 });
 
 /**
- * The homepage.
+ * The homepage — nine bands, each with its own topology, on the light/dark
+ * rhythm D·L·D·L·L·D·L·L·D (DESIGN.md §6: dark is the hero).
  *
- * Band 0 — masthead (rendered by the layout, sharing this dark band) + hero.
- * Band 2 — the grounding centrepiece. The capability ledger, the pricing teaser
- * and the close land in the following tasks.
+ *   0 masthead (from the layout) + hero      DARK   12-col split
+ *   1 fact rail                              LIGHT  hairline rail, inset
+ *   2 "It can't make things up"              DARK   sticky index + trace panels
+ *   3 capability ledger                      LIGHT  editorial masthead + table
+ *   4 setup rail                             LIGHT  horizontal rail, staggered
+ *   5 pricing teaser                         DARK   one block, shared borders
+ *   6 Georgian commerce                      LIGHT  convergence spine
+ *   7 objections                             LIGHT  left-set <details> list
+ *   8 close                                  DARK   oversized statement
+ *
+ * No two bands share a layout system and none is centred (DESIGN.md §8).
  *
  * Layout: 12 columns, copy in 1–5, the demo console in 6–12 bleeding ~48px past
  * the container at ≥xl so it reads as a real surface rather than a screenshot
@@ -42,12 +58,14 @@ export default function HomePage() {
   return (
     <>
       <HeroBand />
-      {/*
-        Band 2 — the differentiator. Band 1 (the LIGHT fact rail) lands between
-        these two in its own task; the dark band carries a top hairline so the
-        seam reads deliberately either way.
-      */}
+      <FactRail dict={dict.home.facts} />
       <GroundingBand dict={dict.home.grounding} />
+      <CapabilityLedger dict={dict.home.ledger} />
+      <SetupRail dict={dict.home.setup} />
+      <PricingTeaser dict={dict.home.pricing} />
+      <GeorgianBand dict={dict.home.georgian} />
+      <Objections dict={dict.home.objections} />
+      <CloseBand dict={dict.home.close} />
     </>
   );
 }

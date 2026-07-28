@@ -151,6 +151,122 @@ export interface Dictionary {
         answerLabel: string;
       };
     };
+
+    /**
+     * Band 1 — the fact rail. Every statement is a numeral followed by one of
+     * these terms; the numerals come from `lib/marketing/home.ts` (derived from
+     * the real platform lists), because dictionaries are digit-free by rule.
+     */
+    facts: {
+      /** Visually-hidden heading for the rail's <ul>. */
+      heading: string;
+      creditPerReply: string;
+      humanReply: string;
+      storeSyncs: string;
+      liveChannels: string;
+    };
+
+    /**
+     * Band 3 — the capability ledger. A spec sheet of what runs today. Row
+     * labels only: the surfaces each capability runs on are product nouns and
+     * live in `lib/marketing/home.ts`.
+     */
+    ledger: {
+      eyebrow: string;
+      heading: string;
+      lede: string;
+      aside: string;
+      columns: { capability: string; where: string; status: string };
+      statusLive: string;
+      /** The demoted group: built, dormant behind Meta App Review. */
+      pendingHeading: string;
+      pendingStatus: string;
+      pendingNote: string;
+      rows: {
+        grounded: string;
+        catalog: string;
+        orders: string;
+        takeover: string;
+        sync: string;
+        knowledge: string;
+        playground: string;
+      };
+    };
+
+    /** Band 4 — from a website to a live agent, in three real beats. */
+    setup: {
+      eyebrow: string;
+      heading: string;
+      lede: string;
+      beats: {
+        ingest: { title: string; body: string };
+        why: { title: string; body: string };
+        embed: { title: string; body: string };
+      };
+      /** Chrome on the three artifacts. */
+      ingestFieldLabel: string;
+      ingestAction: string;
+      ingestAlt: string;
+      whyPanelLabel: string;
+      whyQuestionLabel: string;
+      whyToolLabel: string;
+      whyRowsLabel: string;
+      whyGuardLabel: string;
+      copyLabel: string;
+      snippetNote: string;
+    };
+
+    /** Band 5 — the pricing teaser. Prices/credits/trial length come from PLANS. */
+    pricing: {
+      eyebrow: string;
+      heading: string;
+      subhead: string;
+      perMonth: string;
+      trialDays: string;
+      creditsPerMonth: string;
+      recommended: string;
+      /** Shown while PRICING_STATUS is "placeholder". */
+      indicative: string;
+      seeAll: string;
+      note: string;
+    };
+
+    /** Band 6 — Georgian commerce: the romanization proof. */
+    georgian: {
+      eyebrow: string;
+      heading: string;
+      lede: string;
+      catalogLabel: string;
+      indexedLabel: string;
+      typedLabel: string;
+      matchLabel: string;
+      georgianCatalogNote: string;
+      latinCatalogNote: string;
+      caveatHeading: string;
+      caveat: string;
+      footnote: string;
+    };
+
+    /** Band 7 — objections, as a native <details> list. */
+    objections: {
+      eyebrow: string;
+      heading: string;
+      items: {
+        unknown: { q: string; a: string };
+        invent: { q: string; a: string };
+        catalog: { q: string; a: string };
+        human: { q: string; a: string };
+        isolation: { q: string; a: string };
+      };
+    };
+
+    /** Band 8 — the close, running into the footer. */
+    close: {
+      heading: string;
+      body: string;
+      cta: string;
+      note: string;
+    };
   };
 
   notFound: {
