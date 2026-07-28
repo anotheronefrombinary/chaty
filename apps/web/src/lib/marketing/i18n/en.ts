@@ -71,6 +71,61 @@ const en: Dictionary = {
       footnote:
         "Real tool names, real guard checks. The last answer is the one we are proudest of: it says it doesn’t know.",
     },
+
+    grounding: {
+      eyebrow: "How the grounding works",
+      heading: "It can’t make things up.",
+      subhead:
+        "Not a promise written into a prompt — four mechanisms in the code path, shown in the order they run on a factual turn.",
+      indexLabel: "The four mechanisms",
+      mechanisms: {
+        boundary: {
+          name: "Your store isn’t in the model",
+          claim:
+            "The prompt carries rules and identity. Not one price, stock level, promotion or policy — those can only arrive as tool results, during this turn.",
+        },
+        retrieval: {
+          name: "It has to look before it answers",
+          claim:
+            "On a factual turn the first step is forced, not encouraged: the model cannot produce a reply until a retrieval tool has run.",
+        },
+        guards: {
+          name: "Every number is checked in code",
+          claim:
+            "Deterministic checks — pure functions, no model involved — trace each amount back to the row it came from. The draft is held until they pass.",
+        },
+        flywheel: {
+          name: "Every “I don’t know” becomes a draft",
+          claim:
+            "Honest misses cluster overnight into FAQ drafts your team answers once — so the same question is answered from your documents the next time.",
+        },
+      },
+      labels: {
+        contextHeading: "In the model’s context this turn",
+        notInContext: "Not in context",
+        classification: "Turn classified",
+        stepConstraint: "Constraint on the first step",
+        rewrittenQuery: "Rewritten search query",
+        toolCall: "Tool call",
+        rowsReturned: "Rows returned",
+        rawResult: "raw result",
+        rowsHeading: "Tool results this turn",
+        draftAccepted: "Draft — sent",
+        draftRejected: "Draft — refused",
+        tracesTo: "traces to",
+        tracesToNothing: "traces to nothing",
+        violation: "Violation",
+        traceListHeading: "Where each amount comes from",
+        alsoChecked: "The same pass also refuses",
+        outcomeHeading: "What happens to a refused draft",
+        missHeading: "The miss",
+        clusterHeading: "Overnight, the recurring misses cluster",
+        draftHeading: "FAQ draft, waiting for your team",
+        askedLabel: "Times asked",
+        statusLabel: "Status",
+        answerLabel: "Answer",
+      },
+    },
   },
 
   notFound: {

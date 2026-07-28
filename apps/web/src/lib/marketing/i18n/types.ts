@@ -99,6 +99,58 @@ export interface Dictionary {
       /** Caption under the console. */
       footnote: string;
     };
+
+    /**
+     * Band 2 — the grounding centrepiece. Chrome copy only: the mechanisms it
+     * traces (tool names, arguments, scored rows, drafts, §16.4 violation
+     * codes) are product data and live in `lib/marketing/grounding.ts`, which
+     * is CI-checked against the real agent sources.
+     */
+    grounding: {
+      eyebrow: string;
+      heading: string;
+      subhead: string;
+      /** aria-label on the sticky mechanism index. */
+      indexLabel: string;
+      /** Names + one-line claims, keyed by `MechanismKind`. */
+      mechanisms: {
+        boundary: { name: string; claim: string };
+        retrieval: { name: string; claim: string };
+        guards: { name: string; claim: string };
+        flywheel: { name: string; claim: string };
+      };
+      labels: {
+        /** Truth boundary. */
+        contextHeading: string;
+        notInContext: string;
+        /** Forced retrieval. */
+        classification: string;
+        stepConstraint: string;
+        rewrittenQuery: string;
+        toolCall: string;
+        rowsReturned: string;
+        rawResult: string;
+        /** The guards. */
+        rowsHeading: string;
+        draftAccepted: string;
+        draftRejected: string;
+        /** Visually-hidden prefixes on a traced amount. */
+        tracesTo: string;
+        tracesToNothing: string;
+        violation: string;
+        /** Visible, connector-free trace list below the large breakpoint. */
+        traceListHeading: string;
+        alsoChecked: string;
+        outcomeHeading: string;
+        /** The flywheel. */
+        missHeading: string;
+        clusterHeading: string;
+        draftHeading: string;
+        askedLabel: string;
+        statusLabel: string;
+        answerLabel: string;
+      };
+    };
   };
 
   notFound: {

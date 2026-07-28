@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 
 import { DemoConsole } from "@/components/marketing/demo/demo-console";
+import { GroundingBand } from "@/components/marketing/grounding/grounding-band";
 import { Button } from "@/components/ui/button";
 import { DEFAULT_LOCALE, getDictionary } from "@/lib/marketing/i18n";
 import { findMarketingRoute } from "@/lib/marketing/routes";
@@ -22,8 +23,8 @@ export const metadata: Metadata = marketingMetadata({
  * The homepage.
  *
  * Band 0 — masthead (rendered by the layout, sharing this dark band) + hero.
- * The grounding centrepiece, the capability ledger, the pricing teaser and the
- * close land in the following tasks.
+ * Band 2 — the grounding centrepiece. The capability ledger, the pricing teaser
+ * and the close land in the following tasks.
  *
  * Layout: 12 columns, copy in 1–5, the demo console in 6–12 bleeding ~48px past
  * the container at ≥xl so it reads as a real surface rather than a screenshot
@@ -38,6 +39,20 @@ export const metadata: Metadata = marketingMetadata({
  * masthead carries none, and the console's live control is `outline`.
  */
 export default function HomePage() {
+  return (
+    <>
+      <HeroBand />
+      {/*
+        Band 2 — the differentiator. Band 1 (the LIGHT fact rail) lands between
+        these two in its own task; the dark band carries a top hairline so the
+        seam reads deliberately either way.
+      */}
+      <GroundingBand dict={dict.home.grounding} />
+    </>
+  );
+}
+
+function HeroBand() {
   return (
     <section className="dark bg-background text-foreground">
       <div className="mx-auto w-full max-w-6xl px-6 py-20 sm:px-8 sm:py-24 lg:py-28">
