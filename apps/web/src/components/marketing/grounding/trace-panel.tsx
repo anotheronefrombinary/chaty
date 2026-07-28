@@ -92,7 +92,9 @@ function Section({
 function JsonBlock({ label, value }: { label: string; value: unknown }) {
   return (
     <details className="group border-border bg-muted/40 rounded-md border">
-      <summary className="text-foreground cursor-pointer list-none px-2.5 py-1.5 text-xs font-medium select-none">
+      {/* This sits on a forced-dark band, so the ring offsets against the
+          band's own --background, not the page's. */}
+      <summary className="text-foreground focus-visible:ring-ring focus-visible:ring-offset-background cursor-pointer list-none rounded-md px-2.5 py-1.5 text-xs font-medium outline-none select-none focus-visible:ring-2 focus-visible:ring-offset-2">
         <span className="text-muted-foreground group-open:hidden">▸ </span>
         <span className="text-muted-foreground hidden group-open:inline">▾ </span>
         {label}

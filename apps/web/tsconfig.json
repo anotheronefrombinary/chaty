@@ -16,6 +16,10 @@
     // react-hook-form's Partial-based APIs pass explicit `undefined`
     // pervasively — the flag produces noise, not safety, in UI code.
     "exactOptionalPropertyTypes": false,
+    // `scripts/og/render.mts` runs under Node 24's native type stripping, where
+    // relative specifiers must carry their real extension. noEmit is on, so
+    // this only affects what tsc will accept.
+    "allowImportingTsExtensions": true,
     "plugins": [{ "name": "next" }],
     "paths": {
       "@/*": ["./src/*"]
@@ -25,6 +29,7 @@
     "next-env.d.ts",
     "next.config.ts",
     "**/*.ts",
+    "**/*.mts",
     "**/*.tsx",
     ".next/types/**/*.ts"
   ],

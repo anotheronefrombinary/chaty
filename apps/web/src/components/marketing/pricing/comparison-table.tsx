@@ -77,11 +77,20 @@ export function ComparisonTable({
           </p>
         </div>
 
+        {/* The table is the one element on this page that cannot reflow: four
+            columns of entitlements have a real minimum width. So it scrolls
+            horizontally inside its own container (never the page body), and
+            the feature column pins to the left edge so a row never loses its
+            label. The pinned cells carry a 1px border, not a shadow
+            (DESIGN.md §4). */}
         <div className="border-border mt-12 rounded-xl border">
-          <Table>
+          <Table className="min-w-[44rem]">
             <TableHeader>
               <TableRow>
-                <TableHead scope="col" className="w-[40%] px-4">
+                <TableHead
+                  scope="col"
+                  className="bg-background border-border sticky left-0 z-10 w-[40%] border-r px-4"
+                >
                   {dict.featureColumn}
                 </TableHead>
                 {plans.map((plan) => (
@@ -108,7 +117,7 @@ export function ComparisonTable({
 
                   {groupRows.map((row) => (
                     <TableRow key={row.key}>
-                      <TableCell className="px-4 py-3 text-[0.95rem] text-pretty">
+                      <TableCell className="bg-background border-border sticky left-0 z-10 border-r px-4 py-3 text-[0.95rem] text-pretty">
                         {row.label}
                         {row.pendingMetaReview ? (
                           <Badge

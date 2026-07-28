@@ -1,5 +1,5 @@
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { Button, buttonLinkFocus } from "@/components/ui/button";
 import { CannedTranscript } from "@/components/marketing/demo/canned-transcript";
 import { EvidenceRail } from "@/components/marketing/demo/evidence-rail";
 import type { Dictionary } from "@/lib/marketing/i18n";
@@ -64,7 +64,7 @@ export function DemoConsole({
             href={widgetIframeUrl(liveKey)}
             target="_blank"
             rel="noreferrer noopener"
-            className="rounded-md focus-visible:outline-none"
+            className={cn("inline-block", buttonLinkFocus)}
           >
             <Button variant="outline" size="sm">
               {/* The single sanctioned use of the signature pulse (DESIGN.md

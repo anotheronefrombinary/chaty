@@ -37,8 +37,13 @@
   --border: oklch(0.922 0.004 var(--brand-hue));
   --input: oklch(0.922 0.004 var(--brand-hue));
 
-  /* Signature accent — derived from --brand-hue; only the base L/C is set here. */
-  --brand: oklch(0.56 0.14 var(--brand-hue));
+  /* Signature accent — derived from --brand-hue; only the base L/C is set here.
+     L is 0.53, not 0.56: at 0.56 the accent measured 4.17:1 against both
+     --background and --brand-foreground, so brand links, eyebrows and button
+     labels missed WCAG AA for normal text. 0.53 clears it at 4.69:1 with a
+     change that is barely perceptible (#008c57 → #00834e). Gated by
+     lib/marketing/contrast.test.ts. */
+  --brand: oklch(0.53 0.14 var(--brand-hue));
   --brand-strong: color-mix(in oklch, var(--brand), black 14%);
   --brand-soft: color-mix(in oklch, var(--brand) 12%, var(--card));
   --brand-foreground: oklch(0.99 0.01 var(--brand-hue));

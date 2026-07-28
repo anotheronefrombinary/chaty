@@ -1,7 +1,7 @@
 import Link from "next/link";
 
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { Button, buttonLinkFocus } from "@/components/ui/button";
 import { DORMANT_CHANNELS } from "@/lib/marketing/home";
 import type { Dictionary } from "@/lib/marketing/i18n";
 import type { PublicPlan } from "@/lib/marketing/pricing-source";
@@ -142,7 +142,7 @@ export function PlanColumns({
               </dl>
 
               <div className="mt-auto pt-2">
-                <Link href="/signup" className="inline-block">
+                <Link href="/signup" className={`inline-block ${buttonLinkFocus}`}>
                   <Button variant="outline" className="w-full sm:w-auto">
                     {dict.cta}
                     <span className="sr-only">

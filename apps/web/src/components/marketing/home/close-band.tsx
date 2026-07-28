@@ -1,6 +1,6 @@
 import Link from "next/link";
 
-import { Button } from "@/components/ui/button";
+import { Button, buttonLinkFocus } from "@/components/ui/button";
 import type { Dictionary } from "@/lib/marketing/i18n";
 
 /**
@@ -30,7 +30,7 @@ export function CloseBand({ dict }: { dict: Dictionary["home"]["close"] }) {
           {dict.body}
         </p>
         <div className="mt-10">
-          <Link href="/signup">
+          <Link href="/signup" className={`inline-block ${buttonLinkFocus}`}>
             <Button variant="brand" size="lg">
               {dict.cta}
             </Button>

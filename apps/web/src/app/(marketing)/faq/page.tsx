@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 
 import { FaqBand } from "@/components/marketing/faq/faq-band";
-import { Button } from "@/components/ui/button";
+import { Button, buttonLinkFocus } from "@/components/ui/button";
 import { faqJsonLd } from "@/lib/marketing/faq";
 import { DEFAULT_LOCALE, getDictionary } from "@/lib/marketing/i18n";
 import { findMarketingRoute } from "@/lib/marketing/routes";
@@ -98,7 +98,7 @@ function CloseBand() {
           {t.body}
         </p>
         <div className="mt-10">
-          <Link href="/signup">
+          <Link href="/signup" className={`inline-block ${buttonLinkFocus}`}>
             <Button variant="brand" size="lg">
               {t.cta}
             </Button>

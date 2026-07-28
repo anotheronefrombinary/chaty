@@ -6,7 +6,7 @@ import { CreditLedger } from "@/components/marketing/pricing/credit-ledger";
 import { CreditPacks } from "@/components/marketing/pricing/credit-packs";
 import { PlanColumns } from "@/components/marketing/pricing/plan-columns";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { Button, buttonLinkFocus } from "@/components/ui/button";
 import { DEFAULT_LOCALE, getDictionary } from "@/lib/marketing/i18n";
 import {
   comparisonRows,
@@ -107,7 +107,7 @@ function HeroBand() {
               {t.subhead}
             </p>
             <div className="mt-8 flex flex-wrap items-center gap-3">
-              <Link href="/signup">
+              <Link href="/signup" className={`inline-block ${buttonLinkFocus}`}>
                 <Button variant="brand" size="lg">
                   {t.ctaPrimary}
                 </Button>
@@ -117,7 +117,7 @@ function HeroBand() {
                 never a link, so it is wrapped exactly like the `next/link`
                 CTAs elsewhere on the site.
               */}
-              <a href="#compare">
+              <a href="#compare" className={`inline-block ${buttonLinkFocus}`}>
                 <Button variant="link" size="lg">
                   {t.ctaSecondary}
                 </Button>
@@ -154,7 +154,7 @@ function CloseBand() {
           {t.body}
         </p>
         <div className="mt-10">
-          <Link href="/signup">
+          <Link href="/signup" className={`inline-block ${buttonLinkFocus}`}>
             <Button variant="brand" size="lg">
               {t.cta}
             </Button>

@@ -1,6 +1,6 @@
 import Link from "next/link";
 
-import { Button } from "@/components/ui/button";
+import { Button, buttonLinkFocus } from "@/components/ui/button";
 import type { Dictionary, Locale } from "@/lib/marketing/i18n";
 import { navRoutes } from "@/lib/marketing/routes";
 
@@ -45,12 +45,12 @@ export function SiteHeader({
 
         <div className="ml-auto flex items-center gap-2">
           <LocaleToggle label={dict.header.localeSwitcher} className="mr-1" />
-          <Link href="/login" className="hidden sm:block">
+          <Link href="/login" className={`hidden sm:block ${buttonLinkFocus}`}>
             <Button variant="ghost" size="sm">
               {dict.header.logIn}
             </Button>
           </Link>
-          <Link href="/signup">
+          <Link href="/signup" className={`inline-block ${buttonLinkFocus}`}>
             <Button variant="outline" size="sm">
               {dict.header.startFree}
             </Button>

@@ -12,7 +12,6 @@ import {
   LayoutDashboard,
   LogOut,
   Menu,
-  MessageSquareText,
   MessagesSquare,
   Package,
   Plug,
@@ -24,6 +23,7 @@ import {
 import { useQuery } from "@tanstack/react-query";
 
 import { CompleteWorkspace } from "@/components/dashboard/complete-workspace";
+import { Wordmark } from "@/components/marketing/chrome/wordmark";
 import { WorkspaceSwitcher } from "@/components/dashboard/workspace-switcher";
 import { ThemeToggle } from "@/components/theme-toggle";
 import {
@@ -196,9 +196,8 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
     <div className="flex min-h-dvh">
       {/* Sidebar (≥ md) */}
       <aside className="sticky top-0 hidden h-dvh w-60 shrink-0 flex-col border-r border-border bg-card md:flex">
-        <div className="flex h-14 items-center gap-2 border-b border-border px-5 font-semibold">
-          <MessageSquareText className="size-5" aria-hidden />
-          chaty
+        <div className="flex h-14 items-center border-b border-border px-5">
+          <Wordmark />
         </div>
         <SidebarNav />
         <div className="border-t border-border p-4 text-xs text-muted-foreground">

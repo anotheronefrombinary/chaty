@@ -49,7 +49,11 @@ function Block({
 
   switch (node.kind) {
     case "heading": {
-      const Tag = (["h1", "h2", "h3", "h4"] as const)[node.level - 1]!;
+      // The page owns the only <h1> — `md.ts` lifts the document's `# Title`
+      // out of the body for exactly that reason. A stray in-body `#` demotes
+      // to <h2> instead of minting a second h1 (one h1 per page, no skipped
+      // levels), which also keeps the contents rail's h2/h3 outline honest.
+      const Tag = (["h2", "h2", "h3", "h4"] as const)[node.level - 1]!;
       return <Tag id={node.id}>{inline(node.children)}</Tag>;
     }
 

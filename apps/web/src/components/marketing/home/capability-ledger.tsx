@@ -60,8 +60,13 @@ export function CapabilityLedger({
           </p>
         </div>
 
+        {/* A three-column spec sheet has a real minimum width: below it the
+            rows stop being scannable. So it scrolls inside its own container
+            (never the page body). No pinned column here — unlike the pricing
+            comparison, the demoted group is a translucent tint, and a sticky
+            cell over it would show the scrolled rows through. */}
         <div className="border-border mt-12 rounded-xl border lg:mt-16">
-          <Table>
+          <Table className="min-w-[36rem]">
             <TableHeader>
               <TableRow>
                 <TableHead className="w-[52%] px-4">

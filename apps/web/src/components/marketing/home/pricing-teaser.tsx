@@ -2,7 +2,7 @@ import type { Route } from "next";
 import Link from "next/link";
 
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { Button, buttonLinkFocus } from "@/components/ui/button";
 import type { Dictionary } from "@/lib/marketing/i18n";
 import { PRICING_STATUS, publicPlans } from "@/lib/marketing/pricing-source";
 
@@ -97,7 +97,10 @@ export function PricingTeaser({
             exactly ONE place until its `page.tsx` lands, at which point the
             generated Route union covers it and the cast becomes a no-op.
           */}
-          <Link href={"/pricing" as Route} className="shrink-0">
+          <Link
+            href={"/pricing" as Route}
+            className={`inline-block shrink-0 ${buttonLinkFocus}`}
+          >
             <Button variant="link">{dict.seeAll}</Button>
           </Link>
         </div>

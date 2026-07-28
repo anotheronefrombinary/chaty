@@ -10,7 +10,7 @@ import { GeorgianBand } from "@/components/marketing/home/georgian-band";
 import { Objections } from "@/components/marketing/home/objections";
 import { PricingTeaser } from "@/components/marketing/home/pricing-teaser";
 import { SetupRail } from "@/components/marketing/home/setup-rail";
-import { Button } from "@/components/ui/button";
+import { Button, buttonLinkFocus } from "@/components/ui/button";
 import { DEFAULT_LOCALE, getDictionary } from "@/lib/marketing/i18n";
 import { findMarketingRoute } from "@/lib/marketing/routes";
 import { marketingMetadata } from "@/lib/marketing/seo";
@@ -90,12 +90,12 @@ function HeroBand() {
               {dict.home.subhead}
             </p>
             <div className="mt-8 flex flex-wrap items-center gap-3">
-              <Link href="/signup">
+              <Link href="/signup" className={`inline-block ${buttonLinkFocus}`}>
                 <Button variant="brand" size="lg">
                   {dict.home.ctaPrimary}
                 </Button>
               </Link>
-              <Link href="/login">
+              <Link href="/login" className={`inline-block ${buttonLinkFocus}`}>
                 <Button variant="outline" size="lg">
                   {dict.home.ctaSecondary}
                 </Button>

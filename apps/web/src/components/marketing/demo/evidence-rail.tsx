@@ -31,7 +31,10 @@ export function EvidenceRail({
 
   return (
     <div className="p-4 sm:p-5">
-      <h3 className="text-sm font-semibold">{dict.evidenceHeading}</h3>
+      {/* <h2>, not <h3>: the hero band's <h1> is the only heading above this
+          on the homepage, and a level-3 there would skip a level. Its size is
+          a typographic decision, not a structural one. */}
+      <h2 className="text-sm font-semibold">{dict.evidenceHeading}</h2>
       <p className="mt-1 max-w-[46ch] text-xs/5 text-muted-foreground">
         {dict.evidenceIntro}
       </p>

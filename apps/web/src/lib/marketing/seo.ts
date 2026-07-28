@@ -76,6 +76,23 @@ export interface MarketingMetadataInput {
   env?: Record<string, string | undefined>;
 }
 
+/**
+ * The link-preview card, rendered by `scripts/og/render.mts` and committed at
+ * `app/opengraph-image.png`.
+ *
+ * Next's file convention only fills `og:image` in for routes that do NOT set
+ * their own `openGraph` object — and every marketing page sets one, for the
+ * canonical url and the locale. So the same file is referenced explicitly here
+ * (resolved against `metadataBase` in the root layout). One card for the whole
+ * site is deliberate: per-page OG images were cut from the plan.
+ */
+const OG_IMAGE = {
+  url: "/opengraph-image.png",
+  width: 1200,
+  height: 630,
+  alt: "chaty — customer-support AI that answers from your store",
+} as const;
+
 /** The `metadata` export for a marketing page. */
 export function marketingMetadata({
   route,
@@ -102,7 +119,13 @@ export function marketingMetadata({
       description,
       url: canonical,
       locale: LOCALE_TAGS[locale],
+      images: [OG_IMAGE],
     },
-    twitter: { card: "summary_large_image", title, description },
+    twitter: {
+      card: "summary_large_image",
+      title,
+      description,
+      images: [OG_IMAGE],
+    },
   };
 }

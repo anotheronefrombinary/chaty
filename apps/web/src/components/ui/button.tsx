@@ -33,6 +33,18 @@ const sizeClasses: Record<ButtonSize, string> = {
   icon: "h-9 w-9",
 };
 
+/**
+ * The focus ring for an `<a>`/`<Link>` that WRAPS a `<Button>`.
+ *
+ * `Button` renders a `<button>` and is never a link — navigation is expressed
+ * by wrapping it in `<Link>`. That makes the ANCHOR the focusable element, so
+ * the button's own `focus-visible:` ring can never fire and a keyboard user
+ * gets no indicator (or, worse, the anchor also sets `outline-none`). Put this
+ * on the anchor; add a display utility alongside it.
+ */
+export const buttonLinkFocus =
+  "rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background";
+
 export interface ButtonProps extends React.ComponentProps<"button"> {
   variant?: ButtonVariant;
   size?: ButtonSize;
