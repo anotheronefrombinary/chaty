@@ -9,9 +9,19 @@
  * TRUTH RULES for anything edited here:
  *   - `tool.name` must be a real tool from `packages/agent/src/tools/index.ts`
  *     (unit-tested against that file — a renamed tool fails CI, not the page).
+ *   - `tool.args` may only use keys that tool's real `inputSchema` declares
+ *     (also unit-tested against that file). Inventing an argument here would
+ *     advertise a capability the product does not have — e.g. a delivery fee
+ *     that varies with the order subtotal: `computeDelivery(tenantId,
+ *     destination)` resolves a zone and nothing else.
  *   - Every number a turn quotes must appear in a row that turn `cites`. That
  *     mirrors the production guard: an amount with no backing row is
  *     `price_unbacked` and never reaches a customer.
+ *   - The agent NEVER speaks a coupon code. `listActivePromotionSummaries`
+ *     returns `{name, type, summary, hasCode}` — the code value never leaves
+ *     the server, and the sanctioned flow is the customer supplying the code
+ *     for `preview_order` to validate. The promo beat demonstrates exactly
+ *     that, because the demo has to be a behaviour the agent can actually do.
  *   - The transcript is a SCRIPTED EXAMPLE on an invented Demo Shop catalog. It
  *     is labelled as such in the console chrome. No chaty usage metric, uptime
  *     figure or customer count appears anywhere (DESIGN.md §8 bans fake metrics).
@@ -148,23 +158,25 @@ export const DEMO_SCRIPT: readonly DemoTurn[] = [
   },
   {
     role: "agent",
-    text: "Two dresses trigger buy two, get one at 50% — and SUMMER10 takes 10% off over 200.00 ₾.",
+    text:
+      "Two dresses trigger buy 2, get 1 at 50% off. There is also 10% off orders over " +
+      "200.00 ₾, but I never see its code — send me yours and I’ll check it on the order preview.",
     tool: {
       name: "get_active_promotions",
       args: "{ } · effective now",
       rows: [
         {
-          source: "promotions · P-14 · Buy two dresses, get one at 50%",
-          value: "auto-applied · ends 31 Aug",
+          source: "promotions · P-14 · Buy two dresses, get one half price",
+          value: "buy 2 get 1 at 50% off · auto-applied · until 2026-08-31",
         },
         {
-          source: "coupons · SUMMER10",
-          value: "10% off · minimum 200.00 ₾",
+          source: "promotions · P-22 · Summer cart deal",
+          value: "10% off orders over 200.00 ₾ · hasCode: true · code withheld",
         },
       ],
     },
     cites: [0, 1],
-    guard: "every discount percent backed by a promotion row",
+    guard: "discounts backed by promotion rows; coupon codes never leave the server",
   },
   {
     role: "customer",
@@ -175,7 +187,7 @@ export const DEMO_SCRIPT: readonly DemoTurn[] = [
     text: "Delivery to Batumi is 8.00 ₾, two to three working days.",
     tool: {
       name: "compute_delivery",
-      args: '{ city: "Batumi", subtotal: "258.00" }',
+      args: '{ destination: "Batumi" }',
       rows: [
         {
           source: "business_facts · delivery_zones · Adjara / Batumi",

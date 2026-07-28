@@ -34,14 +34,26 @@ const TOOLS_SOURCE = fileURLToPath(
   new URL("../../../../../packages/agent/src/tools/index.ts", import.meta.url),
 );
 
-/** Tool keys as declared in `makeTools()`: `    search_products: tool({`. */
-function realToolNames(): Set<string> {
+/**
+ * Each tool's source block, keyed by the tool name as declared in `makeTools()`:
+ * `    search_products: tool({` … up to the next such declaration.
+ */
+function realToolBlocks(): Map<string, string> {
   const source = readFileSync(TOOLS_SOURCE, "utf8");
-  const names = new Set<string>();
-  for (const match of source.matchAll(/^\s{4}([a-z_]+): tool\(/gm)) {
-    names.add(match[1]!);
+  const starts = [...source.matchAll(/^\s{4}([a-z_]+): tool\(/gm)];
+  const blocks = new Map<string, string>();
+  for (const [i, match] of starts.entries()) {
+    const end = starts[i + 1]?.index ?? source.length;
+    blocks.set(match[1]!, source.slice(match.index!, end));
   }
-  return names;
+  return blocks;
+}
+
+/** The `inputSchema: z.object({ … })` slice of one tool block. */
+function inputSchemaOf(block: string): string {
+  const start = block.indexOf("inputSchema:");
+  const end = block.indexOf("execute:", start);
+  return start === -1 ? "" : block.slice(start, end === -1 ? undefined : end);
 }
 
 describe("demo script — timing", () => {
@@ -116,7 +128,7 @@ describe("demo script — citation integrity", () => {
   });
 
   it("only calls tools the agent package actually defines", () => {
-    const real = realToolNames();
+    const real = realToolBlocks();
     // Sanity: the regex still matches the agent's source shape.
     expect(real.has("search_products")).toBe(true);
     expect(real.size).toBeGreaterThan(5);
@@ -127,6 +139,44 @@ describe("demo script — citation integrity", () => {
         real.has(turn.tool.name),
         `turn ${i} calls "${turn.tool.name}", which is not an agent tool`,
       ).toBe(true);
+    }
+  });
+
+  it("passes only arguments those tools actually accept", () => {
+    // A made-up argument advertises a capability the product lacks — the
+    // reason `compute_delivery` shows `destination` and not a subtotal: the
+    // real tool resolves a zone, it has no order-total input at all.
+    const real = realToolBlocks();
+    for (const [i, turn] of DEMO_SCRIPT.entries()) {
+      if (!turn.tool) continue;
+      const schema = inputSchemaOf(real.get(turn.tool.name)!);
+      const keys = [...turn.tool.args.matchAll(/([A-Za-z_][A-Za-z0-9_]*)\s*:/g)].map(
+        (m) => m[1]!,
+      );
+      for (const key of keys) {
+        expect(
+          new RegExp(`\\b${key}\\s*:`).test(schema),
+          `turn ${i}: ${turn.tool.name} has no "${key}" argument`,
+        ).toBe(true);
+      }
+    }
+  });
+
+  it("never puts a coupon code on screen", () => {
+    // `listActivePromotionSummaries` returns hasCode, never the code value, and
+    // the tool description forbids the agent inventing one. A demo that speaks
+    // a code shows a behaviour the product is built to prevent.
+    const codeLike = /\b[A-Z][A-Z0-9]{4,}\b/;
+    for (const [i, turn] of DEMO_SCRIPT.entries()) {
+      expect(codeLike.test(turn.text), `turn ${i} speaks a code-like token`).toBe(false);
+      for (const row of turn.tool?.rows ?? []) {
+        expect(row.source.startsWith("coupons"), `turn ${i} shows a coupons row`).toBe(
+          false,
+        );
+        expect(codeLike.test(row.value), `turn ${i} row prints a code-like token`).toBe(
+          false,
+        );
+      }
     }
   });
 
