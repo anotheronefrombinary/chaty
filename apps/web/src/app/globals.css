@@ -90,9 +90,13 @@
 }
 
 @theme inline {
+  /* Geist carries Latin; Noto Sans Georgian is appended for Georgian glyphs
+     only. next/font emits it with a `unicode-range`-scoped @font-face, so the
+     file is never downloaded unless a Georgian glyph actually renders — the
+     English site pays nothing for it. */
   --font-sans:
-    var(--font-geist-sans), ui-sans-serif, system-ui, -apple-system,
-    "Segoe UI", sans-serif;
+    var(--font-geist-sans), var(--font-noto-georgian), ui-sans-serif, system-ui,
+    -apple-system, "Segoe UI", sans-serif;
   --font-mono:
     var(--font-geist-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
 
@@ -178,6 +182,58 @@ body {
   }
 }
 
+/*
+ * Marketing display type (DESIGN.md §3) — scale + weight + tracking do the
+ * work; there is no separate display font. Pinned here so every band uses the
+ * same headline size instead of re-deriving a clamp per section.
+ */
+.display {
+  font-size: clamp(2.5rem, 5.5vw, 4.75rem);
+  line-height: 1.03;
+  letter-spacing: -0.035em;
+  font-weight: 600;
+  text-wrap: balance;
+}
+
+/*
+ * Staged reveal for the scripted demo transcript (marketing hero). Every turn
+ * is emitted server-side with its own `--turn-delay`, so the sequence needs no
+ * client JS: the transcript is complete in the DOM at first paint and CSS only
+ * stages its appearance. `both` keeps the pre-delay state applied, and the
+ * reduced-motion block below collapses the delay so nothing is ever hidden.
+ */
+.chaty-turn-in {
+  animation: chaty-turn-in 320ms cubic-bezier(0.2, 0.6, 0.2, 1) both;
+  animation-delay: var(--turn-delay, 0ms);
+}
+@keyframes chaty-turn-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* Marketing-only reveal (DESIGN.md §5: 12px rise, 60ms stagger via
+   `--reveal-delay`). Never used in the console — data appears instantly. */
+.chaty-reveal {
+  animation: chaty-reveal 420ms cubic-bezier(0.2, 0.6, 0.2, 1) both;
+  animation-delay: var(--reveal-delay, 0ms);
+}
+@keyframes chaty-reveal {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
 /* Thin, theme-aware scrollbars for data tables / dialogs. */
 * {
   scrollbar-width: thin;
@@ -185,12 +241,19 @@ body {
     transparent;
 }
 
-/* Honor reduced-motion globally — kill the pulse, keep state changes. */
+/*
+ * Honor reduced-motion globally — kill the pulse and the staged reveals, keep
+ * state changes. The DELAYS must collapse too: a staged transcript neutralises
+ * its `animation-duration` but would still sit invisible for its
+ * `animation-delay` (up to ~12s), which is worse than the motion itself.
+ */
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
   *::after {
     animation-duration: 0.001ms !important;
+    animation-delay: 0.001ms !important;
     animation-iteration-count: 1 !important;
+    transition-delay: 0ms !important;
   }
 }
