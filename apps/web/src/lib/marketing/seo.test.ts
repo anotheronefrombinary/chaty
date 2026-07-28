@@ -3,7 +3,8 @@ import { describe, expect, it } from "vitest";
 import robots, { DISALLOWED_PATHS } from "@/app/robots";
 import sitemap from "@/app/sitemap";
 
-import { ENABLED_LOCALES, KA_ENABLED } from "./i18n";
+import { DEFAULT_LOCALE, ENABLED_LOCALES, KA_ENABLED } from "./i18n";
+import { isLegalPublished } from "./legal";
 import { MARKETING_ROUTES, findMarketingRoute, localePath } from "./routes";
 import {
   absoluteUrl,
@@ -125,12 +126,26 @@ describe("robots.txt", () => {
 });
 
 describe("sitemap.xml", () => {
-  it("lists exactly the manifest × the enabled locales", () => {
+  /** The legal set is listed only once counsel has cleared it. */
+  const listable = MARKETING_ROUTES.filter(
+    (route) => route.group !== "legal" || isLegalPublished(),
+  );
+
+  it("lists exactly the listable manifest × the enabled locales", () => {
     const urls = sitemap().map((entry) => entry.url);
     const expected = ENABLED_LOCALES.flatMap((locale) =>
-      MARKETING_ROUTES.map((route) => canonicalUrl(route, locale)),
+      listable.map((route) => canonicalUrl(route, locale)),
     );
     expect(urls.sort()).toEqual(expected.sort());
+  });
+
+  it("omits the draft legal documents (docs/legal/README.md)", () => {
+    const urls = sitemap().map((entry) => entry.url);
+    for (const route of MARKETING_ROUTES.filter((r) => r.group === "legal")) {
+      expect(urls.includes(canonicalUrl(route, DEFAULT_LOCALE)), route.key).toBe(
+        isLegalPublished(),
+      );
+    }
   });
 
   it("lists no authenticated path", () => {

@@ -16,6 +16,13 @@ const en: Dictionary = {
   routes: {
     home: "Home",
     pricing: "Pricing",
+    faq: "FAQ",
+    legal: "Legal",
+    legalTerms: "Terms of Service",
+    legalPrivacy: "Privacy Policy",
+    legalDpa: "Data Processing Addendum",
+    legalAiDisclosure: "AI disclosure",
+    legalCredits: "Credits & refunds",
   },
 
   meta: {
@@ -28,6 +35,16 @@ const en: Dictionary = {
       title: "chaty pricing — pay for replies, not for seats",
       description:
         "A plan opens the channels and store syncs; credits meter the replies. One credit is one AI reply — testing is free, and a reply your team writes costs nothing.",
+    },
+    faq: {
+      title: "chaty FAQ — straight answers about what it does today",
+      description:
+        "How the agent learns your store, why it cannot invent a price, what happens when it does not know, which channels are live, and how credits work.",
+    },
+    legal: {
+      title: "chaty legal — terms, privacy, DPA and AI disclosure",
+      description:
+        "The document set kept in the repository and rendered here: terms of service, privacy policy, data processing addendum, AI disclosure, and the credit and refund policy.",
     },
   },
 
@@ -43,6 +60,7 @@ const en: Dictionary = {
     tagline:
       "Customer-support AI for online stores. It answers from your catalog and your policies — and says so when it doesn’t know.",
     siteHeading: "Site",
+    legalHeading: "Legal",
     accountHeading: "Account",
     logIn: "Log in",
     startFree: "Start free",
@@ -359,6 +377,152 @@ const en: Dictionary = {
       cta: "Start free",
       note: "Bigger than Pro, or a custom arrangement? Start free and tell us in the dashboard — we’ll sort it.",
     },
+  },
+
+  faq: {
+    eyebrow: "Questions we actually get",
+    headline: "What chaty does today — and what it deliberately will not do.",
+    subhead:
+      "Every answer below describes something that ships right now. Where a surface is built but switched off, it says so in those words.",
+    note: "Written for merchants, not for a search engine. If an answer here is wrong, the product is wrong — tell us and we will fix one of the two.",
+    contentsLabel: "Sections",
+
+    groups: {
+      start: {
+        heading: "Getting started",
+        items: {
+          whatIsIt: {
+            q: "What is chaty, in one sentence?",
+            a: "An AI customer-support agent for online stores: it learns your products and your policies, answers your customers around the clock in their own language, and hands off to your team the moment it is unsure — without making anything up.",
+          },
+          learn: {
+            q: "How does it learn about my store?",
+            a: "From the knowledge you already have. On WooCommerce, Shopify or CS-Cart, connect the store and your products, variants, categories, brands, images and prices sync straight in and stay in sync. Otherwise, point it at your website and it reads your pages, import a CSV, upload documents, paste text, or add products by hand. Whatever you give it becomes the only thing it is allowed to answer from.",
+          },
+          setup: {
+            q: "How long does setup take, and do I need a developer?",
+            a: "About a quarter of an hour to a working agent, and no. The onboarding wizard walks through your business name and website (it starts reading the site in the background), the about-text and tone, the key facts — hours, delivery zones, payment methods — then your catalog, a test, and the embed snippet. Going live is one line of code you paste into your site, and there is a button that emails it to whoever maintains the site for you.",
+          },
+          test: {
+            q: "Can I test it before real customers see it?",
+            a: "Yes, and you should. The Playground lets you chat with your own agent privately, and every answer shows exactly which product or document it came from — so you can find the gaps in your content before a customer does. Playground replies cost no credits.",
+          },
+        },
+      },
+
+      behaviour: {
+        heading: "How the agent behaves",
+        items: {
+          invent: {
+            q: "Will it make up prices or answers?",
+            a: "No, and that is the core of how chaty is built. The model is never allowed to state a price, a stock status or a product detail from its own memory — those come only from a live lookup in your catalog, and policies are quoted from your documents. Then, before a factual reply is sent, plain code checks the draft against the exact data the agent was allowed to see in that conversation: every amount has to trace back to a real catalog row, every link has to be one of yours, and an invented discount or refund is rejected. Factual replies are held until that check passes, so an unverified number never reaches a customer mid-sentence.",
+          },
+          unknown: {
+            q: "What happens when it does not know the answer?",
+            a: "It says so, honestly, and offers to connect the customer with a human — taking an email or phone number first so you can follow up. It will not guess. Every one of those misses also lands on your dashboard as a knowledge gap, so you can see the real questions your content does not cover yet and close them.",
+          },
+          languages: {
+            q: "What languages does it handle?",
+            a: "The agent replies in whatever language the customer writes in — Georgian, Russian, English, or a mix of them in one sentence. Search works across scripts too: a customer who types “kaba” still matches your “კაბა” listing, and the other way round, because Georgian and Latin are romanized character by character in retrieval and tested on every build. That is script matching, not translation: an English word will not match an unrelated Georgian one.",
+          },
+          disclosure: {
+            q: "Does it tell customers they are talking to an AI?",
+            a: "Yes, by default — a short line in the widget says so. It is honest, it builds trust, and it is what the EU AI Act's transparency rules expect of a system people interact with. You can adjust the wording; the disclosure itself stays.",
+          },
+        },
+      },
+
+      channels: {
+        heading: "Channels, orders and integrations",
+        items: {
+          channels: {
+            q: "Where does the agent work — which channels?",
+            a: "Live today: the chat widget on your website, and Telegram through your own BotFather bot. Same agent, same knowledge, one inbox. WhatsApp, Instagram and Messenger are built and merged — the connect flow, the webhooks and the send path all exist — and stay dormant until Meta App Review clears our app. Where your plan includes them, they switch on with no work on your side.",
+          },
+          orders: {
+            q: "Can it take orders?",
+            a: "Yes, this ships today. The agent confirms the items, quantities and address, then previews the order with every line total, discount, coupon and delivery fee recomputed on our server from your real catalog — never from the model's arithmetic. Only after the customer confirms, against a signed single-use token bound to exactly the preview they saw, is the order created. It lands in your dashboard and in your Telegram with confirm and ship actions.",
+          },
+          stores: {
+            q: "Can it connect to my Shopify or WooCommerce store?",
+            a: "Yes. Catalog sync for WooCommerce, Shopify and CS-Cart is live: products, variants, prices, stock, categories, brands and images stay in sync, and a re-sync updates in place instead of duplicating. The catalog also carries a real category tree, brands, galleries, tags, customer price tiers, promotions with coupon codes, and per-language product translations. CSV import and manual entry still work if your store runs on something else.",
+          },
+          takeover: {
+            q: "Can a human on my team take over a conversation?",
+            a: "Yes. Your team can step into a live chat from the shared inbox or straight from the Telegram thread; the AI pauses the moment a human speaks and resumes on your word. When the agent hands off by itself, you get an alert with the customer's contact and the last few messages. Replies your team writes never cost credits.",
+          },
+        },
+      },
+
+      billing: {
+        heading: "Credits and billing",
+        items: {
+          pricing: {
+            q: "How does pricing work?",
+            a: "Two parts. Your plan is the access layer — which channels and store syncs you can connect, how many seats and products you get, whether you have the shared inbox — and it includes a monthly allowance of replies. Credits are the meter: one credit is one AI reply to a customer, on any channel. If a busy month outruns the allowance, a prepaid pack tops up the same balance. The pricing page carries the current figures, read live from the same configuration the server bills against.",
+          },
+          outOfCredits: {
+            q: "What happens when I run out of credits?",
+            a: "Your customers never see an error. The widget switches to a short “leave your details and we will get back to you” form and captures the contact for you. Low-balance warnings go out well before that, and again when the balance hits zero, so topping up is one click.",
+          },
+          expiry: {
+            q: "Do credits expire?",
+            a: "Not at the end of the month — unused allowance stays in your balance. Every credit, whether it came from your plan or from a pack you bought, lasts a year from the day it landed, and the balance is always spent oldest first. Almost nobody reaches that mark, and you are warned before anything lapses.",
+          },
+        },
+      },
+
+      data: {
+        heading: "Data, privacy and security",
+        items: {
+          training: {
+            q: "Do you train models on my data or my customers' conversations?",
+            a: "No. Your content and your conversations run your agent; they do not train models. We use AI providers under no-training terms, and customer emails and phone numbers are masked before anything reaches the model, except where an order flow genuinely needs them.",
+          },
+          isolation: {
+            q: "Is my data separated from other businesses?",
+            a: "Yes — at the database level. Every business's rows are isolated by row-level security, so one account can never read another's, and every request runs bound to its own tenant. It is enforced structurally and tested on every change rather than left to careful queries.",
+          },
+          dpa: {
+            q: "Will you sign a data processing agreement?",
+            a: "Yes. When chaty handles your customers' data we act as your processor and you remain the controller, which is exactly what a written processing agreement is for. Ours covers processing on your instructions only, confidentiality, the security measures, sub-processors, and return or deletion of data when you leave. You can read the draft in the legal set — it is marked as a draft until counsel has cleared it.",
+          },
+        },
+      },
+    },
+
+    close: {
+      heading: "Ask it yourself.",
+      body: "The trial comes with real credits and no card, so the questions you put to your own agent are the ones your customers will ask.",
+      cta: "Start free",
+      note: "Something here unclear or missing? Tell us in the dashboard — an unanswered question is a knowledge gap, and closing those is the whole product.",
+    },
+  },
+
+  legal: {
+    eyebrow: "Legal",
+    heading: "The contract set, rendered from the repository.",
+    lede: "These documents live as markdown in the codebase and are rendered here, so the text you read is the same artefact that gets reviewed and versioned — not a separate web copy that quietly drifts from it.",
+    draftBadge: "Draft — not yet in effect",
+    draftHeading: "These documents are not in force yet",
+    draftBody:
+      "They are engineering-drafted templates, published for transparency and not legal advice. They bind nobody until a qualified lawyer has reviewed them and the outstanding details are settled, and nothing here is presented as an acceptance step at sign-up while it still says this.",
+    placeholderPrefix: "to be confirmed:",
+    placeholderNote:
+      "Marked fields — the legal entity, its registered address and the contact addresses — have not been settled yet. They are shown unresolved on purpose: guessing them on a public page would be worse than an obvious gap.",
+    contentsHeading: "On this page",
+    contentsLabel: "Document contents",
+    versionLabel: "Version",
+    backToIndex: "All legal documents",
+    readDocument: "Read",
+    docs: {
+      terms: "The client contract: what the service is, acceptable use, the prepaid-credit terms, the AI liability guardrail, service availability, and termination.",
+      privacy: "What data is collected and why, who processes it, how long it is kept, and how to exercise your rights over it.",
+      dpa: "The processor agreement for your end customers' personal data: scope, sub-processors, security measures, breach notice, deletion, return and audit.",
+      aiDisclosure: "The line the widget shows so a customer knows they are talking to an AI, and the transparency reasoning behind it.",
+      credits: "When credits are and are not refundable, how long they last, and how to ask.",
+    },
+    note: "Something in here that would stop you signing? Say so before it is final — we would rather fix the document than argue about it later.",
   },
 
   notFound: {

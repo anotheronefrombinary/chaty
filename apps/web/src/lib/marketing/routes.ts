@@ -22,12 +22,20 @@ import type { Dictionary } from "./i18n/types";
 /** Route keys are exactly the nav labels a dictionary must provide. */
 export type MarketingRouteKey = keyof Dictionary["routes"];
 
+/**
+ * Footer column. `legal` also decides sitemap eligibility: while
+ * `LEGAL_PUBLISH_STATE` is "draft" those routes are served but never listed
+ * (see `app/sitemap.ts`).
+ */
+export type MarketingRouteGroup = "site" | "legal";
+
 export interface MarketingRoute {
   key: MarketingRouteKey;
   /** Canonical English path. `/` is the homepage. */
   path: Route;
   /** Show in the header's primary nav (the footer lists everything). */
   nav: boolean;
+  group: MarketingRouteGroup;
   /** sitemap.xml hints. */
   changeFrequency: "daily" | "weekly" | "monthly" | "yearly";
   priority: number;
@@ -44,6 +52,7 @@ export const MARKETING_ROUTES: readonly MarketingRoute[] = [
     path: "/",
     // The wordmark already links home; a "Home" nav item next to it is noise.
     nav: false,
+    group: "site",
     changeFrequency: "weekly",
     priority: 1,
   },
@@ -51,8 +60,65 @@ export const MARKETING_ROUTES: readonly MarketingRoute[] = [
     key: "pricing",
     path: "/pricing",
     nav: true,
+    group: "site",
     changeFrequency: "monthly",
     priority: 0.9,
+  },
+  {
+    key: "faq",
+    path: "/faq",
+    nav: true,
+    group: "site",
+    changeFrequency: "monthly",
+    priority: 0.8,
+  },
+  {
+    key: "legal",
+    path: "/legal",
+    nav: false,
+    group: "legal",
+    changeFrequency: "yearly",
+    priority: 0.3,
+  },
+  {
+    key: "legalTerms",
+    path: "/legal/terms",
+    nav: false,
+    group: "legal",
+    changeFrequency: "yearly",
+    priority: 0.3,
+  },
+  {
+    key: "legalPrivacy",
+    path: "/legal/privacy",
+    nav: false,
+    group: "legal",
+    changeFrequency: "yearly",
+    priority: 0.3,
+  },
+  {
+    key: "legalDpa",
+    path: "/legal/dpa",
+    nav: false,
+    group: "legal",
+    changeFrequency: "yearly",
+    priority: 0.3,
+  },
+  {
+    key: "legalAiDisclosure",
+    path: "/legal/ai-disclosure",
+    nav: false,
+    group: "legal",
+    changeFrequency: "yearly",
+    priority: 0.3,
+  },
+  {
+    key: "legalCredits",
+    path: "/legal/credits",
+    nav: false,
+    group: "legal",
+    changeFrequency: "yearly",
+    priority: 0.3,
   },
 ] as const;
 
@@ -88,4 +154,9 @@ export function pageFileFor(route: MarketingRoute, locale: Locale): string {
 
 export function navRoutes(): readonly MarketingRoute[] {
   return MARKETING_ROUTES.filter((route) => route.nav);
+}
+
+/** Footer columns — the site list and the legal list, in manifest order. */
+export function routesInGroup(group: MarketingRouteGroup): readonly MarketingRoute[] {
+  return MARKETING_ROUTES.filter((route) => route.group === group);
 }

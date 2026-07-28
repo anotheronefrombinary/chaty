@@ -27,6 +27,12 @@ export const LOCALE_TAGS: Record<Locale, string> = {
   ka: "ka",
 };
 
+/** One question and its answer. Plain text — the FAQ renders no markup. */
+export interface FaqEntry {
+  q: string;
+  a: string;
+}
+
 export interface Dictionary {
   /**
    * Nav labels, keyed by marketing route. The routes manifest keys itself off
@@ -35,11 +41,25 @@ export interface Dictionary {
   routes: {
     home: string;
     pricing: string;
+    faq: string;
+    legal: string;
+    legalTerms: string;
+    legalPrivacy: string;
+    legalDpa: string;
+    legalAiDisclosure: string;
+    legalCredits: string;
   };
 
+  /**
+   * Page metadata. The five legal documents have none of their own: their
+   * titles are the nav labels above and their descriptions are the summaries in
+   * `legal.docs`, so a document cannot be described two different ways.
+   */
   meta: {
     home: { title: string; description: string };
     pricing: { title: string; description: string };
+    faq: { title: string; description: string };
+    legal: { title: string; description: string };
   };
 
   header: {
@@ -56,6 +76,7 @@ export interface Dictionary {
   footer: {
     tagline: string;
     siteHeading: string;
+    legalHeading: string;
     accountHeading: string;
     logIn: string;
     startFree: string;
@@ -372,6 +393,102 @@ export interface Dictionary {
       cta: string;
       note: string;
     };
+  };
+
+  /**
+   * `/faq`. The runtime source is THIS — typed content, not markdown — so the
+   * questions participate in the same build-time translation guarantee as the
+   * rest of the site and can be emitted as `FAQPage` JSON-LD.
+   * `docs/marketing/faq.md` stays the drafting source.
+   *
+   * Every answer describes what runs TODAY. WhatsApp / Messenger / Instagram
+   * are "built — waiting on Meta App Review", never "coming soon".
+   */
+  faq: {
+    eyebrow: string;
+    headline: string;
+    subhead: string;
+    note: string;
+    /** aria-label on the in-page section index. */
+    contentsLabel: string;
+    groups: {
+      start: {
+        heading: string;
+        items: {
+          whatIsIt: FaqEntry;
+          learn: FaqEntry;
+          setup: FaqEntry;
+          test: FaqEntry;
+        };
+      };
+      behaviour: {
+        heading: string;
+        items: {
+          invent: FaqEntry;
+          unknown: FaqEntry;
+          languages: FaqEntry;
+          disclosure: FaqEntry;
+        };
+      };
+      channels: {
+        heading: string;
+        items: {
+          channels: FaqEntry;
+          orders: FaqEntry;
+          stores: FaqEntry;
+          takeover: FaqEntry;
+        };
+      };
+      billing: {
+        heading: string;
+        items: {
+          pricing: FaqEntry;
+          outOfCredits: FaqEntry;
+          expiry: FaqEntry;
+        };
+      };
+      data: {
+        heading: string;
+        items: {
+          training: FaqEntry;
+          isolation: FaqEntry;
+          dpa: FaqEntry;
+        };
+      };
+    };
+    close: { heading: string; body: string; cta: string; note: string };
+  };
+
+  /**
+   * `/legal` and the five documents. Chrome only — the documents themselves are
+   * rendered from `docs/legal/*.md`, because the text counsel reviews and the
+   * text a client is shown must be the same artefact (SPEC §14.6).
+   */
+  legal: {
+    eyebrow: string;
+    heading: string;
+    lede: string;
+    /** The publish-state notice: these are drafts, and say so. */
+    draftBadge: string;
+    draftHeading: string;
+    draftBody: string;
+    /** Visually-hidden prefix on an unresolved `{{PLACEHOLDER}}`. */
+    placeholderPrefix: string;
+    placeholderNote: string;
+    contentsHeading: string;
+    contentsLabel: string;
+    versionLabel: string;
+    backToIndex: string;
+    readDocument: string;
+    /** One-line summaries — also each document page's meta description. */
+    docs: {
+      terms: string;
+      privacy: string;
+      dpa: string;
+      aiDisclosure: string;
+      credits: string;
+    };
+    note: string;
   };
 
   notFound: {

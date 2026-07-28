@@ -2,7 +2,7 @@ import Link from "next/link";
 
 import { ThemeToggle } from "@/components/theme-toggle";
 import type { Dictionary, Locale } from "@/lib/marketing/i18n";
-import { MARKETING_ROUTES } from "@/lib/marketing/routes";
+import { routesInGroup } from "@/lib/marketing/routes";
 
 import { LocaleToggle } from "./locale-toggle";
 import { NavLinks } from "./nav-links";
@@ -30,7 +30,7 @@ export function SiteFooter({
     <footer className="dark border-t border-border bg-background text-foreground">
       <div className="mx-auto w-full max-w-6xl px-6 py-16 sm:px-8">
         <div className="grid gap-12 md:grid-cols-12">
-          <div className="md:col-span-5">
+          <div className="md:col-span-4">
             <Wordmark className="text-lg" />
             <p className="mt-4 max-w-[42ch] text-sm text-muted-foreground text-pretty">
               {dict.footer.tagline}
@@ -42,14 +42,29 @@ export function SiteFooter({
               {dict.footer.siteHeading}
             </h2>
             <NavLinks
-              routes={MARKETING_ROUTES}
+              routes={routesInGroup("site")}
               locale={locale}
               dict={dict}
               className="mt-4 flex-col items-start gap-3"
             />
           </div>
 
-          <div className="md:col-span-4">
+          {/* The legal set gets its own column rather than swelling the site
+              list — it is a different kind of link, and it is where a visitor
+              looks for it. */}
+          <div className="md:col-span-3">
+            <h2 className="text-xs font-medium tracking-wide text-muted-foreground">
+              {dict.footer.legalHeading}
+            </h2>
+            <NavLinks
+              routes={routesInGroup("legal")}
+              locale={locale}
+              dict={dict}
+              className="mt-4 flex-col items-start gap-3"
+            />
+          </div>
+
+          <div className="md:col-span-2">
             <h2 className="text-xs font-medium tracking-wide text-muted-foreground">
               {dict.footer.accountHeading}
             </h2>
