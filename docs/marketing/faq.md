@@ -83,8 +83,9 @@ facts.
 ### What languages does it support?
 The agent replies in whatever language the customer writes in — Georgian, Russian, English, or a mix
 of them in the same sentence. There's nothing to configure per language. Search works across scripts
-too: a customer typing `ჩექმები` still matches a catalog row named "Chelsea Boots", because we
-transliterate Georgian↔Latin in retrieval and test it on every build. You can also translate product
+too: a customer who types `kaba` still matches your `კაბა` listing (and vice versa), because we
+romanize Georgian↔Latin in retrieval and test it on every build. That's script matching, not
+translation — an English query won't match an unrelated Georgian word. You can also translate product
 names and descriptions per language. You manage everything from one dashboard, which is in English.
 
 ### Can I control its tone and brand?
@@ -106,7 +107,7 @@ requires that people be told when they're interacting with an AI). You can adjus
 Live today: a fast, branded chat widget on your website, and Telegram through your own BotFather bot.
 Same agent brain, same knowledge, one inbox. WhatsApp, Instagram DMs and Messenger are **built and
 merged but waiting on Meta App Review** — we're not going to switch them on for you until Meta says
-we may. Your plan already grants them, and they'll appear without any work on your side.
+we may. Where your plan includes them, they'll switch on without any work on your side.
 
 ### Can it take orders?
 Yes — this ships today. A customer places an order right in the chat: Chaty confirms the items,

@@ -11,7 +11,7 @@
 > **Single sources of truth — do not retype numbers here without changing them there:**
 > plans live in `packages/core/src/plans/config.ts` (`PLANS`), packs in
 > `packages/core/src/billing/packs.ts` (`CREDIT_PACKS`). The live page reads them server-side via
-> `lib/marketing/pricing-source.ts` and formats with the unit-tested `formatPlanPrice()`, so the
+> `lib/marketing/pricing-source.ts` (planned) and formats with the unit-tested `formatPlanPrice()`, so the
 > published page cannot drift from actual entitlements.
 >
 > **All prices below are still stamped PLACEHOLDER in config and MUST be signed off before
@@ -63,7 +63,7 @@ answer.
 
 ---
 
-### Starter ⭐ *Most popular*
+### Starter ⭐ *Recommended*
 **$29 / month** · 2,000 replies included
 
 The everyday plan for a working shop. Sync WooCommerce or Shopify so your prices and stock stay
@@ -134,9 +134,9 @@ wins.)*
 | Team seats | 1 | 3 | 10 |
 
 **Footnote under the table:** WhatsApp, Instagram and Messenger are **built and merged** — the
-connections are held dormant until Meta App Review clears. Your plan already grants them; the day
-review passes they switch on with no work on your side, and they never cost you a channel slot in
-the meantime.
+connections are held dormant until Meta App Review clears. Where your plan shows ✓, the day review
+passes they switch on with no work on your side. A connection you set up in the meantime does count
+against your channel limit while it waits.
 
 ---
 

@@ -177,8 +177,9 @@ have promised them.
 **Three quick points (icon + line):**
 
 - **Speaks your customer's language.** Georgian, Russian, English, or a mix in one sentence — Chaty
-  replies in whatever the customer writes. It even matches Georgian words to Latin-script product
-  names (`ჩექმები` finds your "Chelsea Boots" row) — transliteration search we test on every build.
+  replies in whatever the customer writes. Search works across scripts: a customer who types
+  `kaba` still finds your `კაბა` listing, and one who types `კაბა` finds it spelled either way —
+  Georgian↔Latin romanization we test on every build.
   You manage everything from one clean English dashboard, and you can translate product names and
   descriptions per language.
 - **Your brand, your voice.** Set the color, the welcome message, and the tone. Customers see your
