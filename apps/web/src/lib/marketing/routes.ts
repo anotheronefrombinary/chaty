@@ -47,6 +47,13 @@ export const MARKETING_ROUTES: readonly MarketingRoute[] = [
     changeFrequency: "weekly",
     priority: 1,
   },
+  {
+    key: "pricing",
+    path: "/pricing",
+    nav: true,
+    changeFrequency: "monthly",
+    priority: 0.9,
+  },
 ] as const;
 
 export const KA_PREFIX = "/ka";

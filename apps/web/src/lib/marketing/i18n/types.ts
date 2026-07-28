@@ -34,10 +34,12 @@ export interface Dictionary {
    */
   routes: {
     home: string;
+    pricing: string;
   };
 
   meta: {
     home: { title: string; description: string };
+    pricing: { title: string; description: string };
   };
 
   header: {
@@ -261,6 +263,109 @@ export interface Dictionary {
     };
 
     /** Band 8 — the close, running into the footer. */
+    close: {
+      heading: string;
+      body: string;
+      cta: string;
+      note: string;
+    };
+  };
+
+  /**
+   * The `/pricing` page. Chrome and prose only — every price, allowance, limit
+   * and per-reply figure is projected from `PLANS` / `CREDIT_PACKS` through
+   * `lib/marketing/pricing-source.ts`, and the comparison table's row labels
+   * come from the shared `lib/plan.ts` maps, so a translated page cannot state
+   * an entitlement the config does not grant.
+   */
+  pricing: {
+    eyebrow: string;
+    headline: string;
+    subhead: string;
+    ctaPrimary: string;
+    /** Anchors down to the generated comparison table. */
+    ctaSecondary: string;
+    /** Rendered in a `warning` Badge while PRICING_STATUS is "placeholder". */
+    indicative: string;
+    note: string;
+
+    /** The plan ladder — one bordered block, three columns. */
+    plans: {
+      heading: string;
+      perMonth: string;
+      /** Follows the trial length numeral. */
+      trialDays: string;
+      creditsPerMonth: string;
+      recommended: string;
+      /** Every plan CTA — routes to signup, never to a checkout session. */
+      cta: string;
+      /** Visually-hidden suffix so each CTA names its own plan. */
+      ctaFor: string;
+      channelsLabel: string;
+      integrationsLabel: string;
+      noIntegrations: string;
+      seatsLabel: string;
+      productsLabel: string;
+    };
+
+    /** The generated comparison table. */
+    compare: {
+      heading: string;
+      lede: string;
+      /** Header of the leftmost (row-label) column. */
+      featureColumn: string;
+      /** The three rows with no label map of their own. */
+      rows: { price: string; allowance: string; trial: string };
+      groups: {
+        plan: string;
+        channels: string;
+        integrations: string;
+        features: string;
+        limits: string;
+      };
+      /** Visually-hidden readings of the ✓ / — glyphs. */
+      included: string;
+      notIncluded: string;
+      /** Marker on the three dormant Meta channels + the footnote under it. */
+      pendingMeta: string;
+      pendingNote: string;
+    };
+
+    /** Top-up credit packs. */
+    packs: {
+      heading: string;
+      lede: string;
+      columns: {
+        pack: string;
+        credits: string;
+        price: string;
+        perReply: string;
+      };
+      note: string;
+    };
+
+    /** "Exactly what you're charged for" — the credit ledger. */
+    ledger: {
+      heading: string;
+      lede: string;
+      columns: { action: string; cost: string };
+      rows: {
+        aiReply: string;
+        playground: string;
+        takeover: string;
+        failed: string;
+        contactForm: string;
+        catalog: string;
+        order: string;
+      };
+      /** Cost cells: the numeral comes from the code, the unit from here. */
+      creditUnit: string;
+      creditUnitPlural: string;
+      free: string;
+      refunded: string;
+      note: string;
+    };
+
     close: {
       heading: string;
       body: string;

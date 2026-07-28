@@ -15,6 +15,7 @@ import type { Dictionary } from "./types";
 const en: Dictionary = {
   routes: {
     home: "Home",
+    pricing: "Pricing",
   },
 
   meta: {
@@ -22,6 +23,11 @@ const en: Dictionary = {
       title: "chaty — AI support that answers from your store",
       description:
         "chaty answers your customers from your own catalog and knowledge — real prices, real stock, and an honest “I don’t know” instead of a guess.",
+    },
+    pricing: {
+      title: "chaty pricing — pay for replies, not for seats",
+      description:
+        "A plan opens the channels and store syncs; credits meter the replies. One credit is one AI reply — testing is free, and a reply your team writes costs nothing.",
     },
   },
 
@@ -264,6 +270,94 @@ const en: Dictionary = {
       body: "Connect your store, add the pages you already wrote, try it in the Playground, paste one line on your site. An afternoon, not a project.",
       cta: "Start free",
       note: "No card required. The trial comes with credits, so the conversations you test with are real ones.",
+    },
+  },
+
+  pricing: {
+    eyebrow: "Pricing",
+    headline: "Pay for replies. Nothing you can’t understand.",
+    subhead:
+      "No per-seat tax, no per-agent fee, no token math. A plan decides what you can connect and comes with a monthly allowance of replies — and one credit is one AI reply to one of your customers. Testing is free, human replies are free.",
+    ctaPrimary: "Start free",
+    ctaSecondary: "Compare every plan",
+    indicative: "Indicative — confirming before launch",
+    note: "Prices in US dollars, billed monthly. Change plan whenever you like; credits you have already bought stay yours.",
+
+    plans: {
+      heading: "Three plans, one ladder",
+      perMonth: "per month",
+      trialDays: "days, no card",
+      creditsPerMonth: "replies included each month",
+      recommended: "Where most stores start",
+      cta: "Start free",
+      ctaFor: "on the plan",
+      channelsLabel: "Channels",
+      integrationsLabel: "Store sync",
+      noIntegrations: "No store sync — CSV and manual products",
+      seatsLabel: "seats",
+      productsLabel: "products",
+    },
+
+    compare: {
+      heading: "Compare the plans",
+      lede: "This table is generated from the same configuration the server checks a request against, so it always says exactly what a plan grants — not what a page once claimed it did.",
+      featureColumn: "What you get",
+      rows: {
+        price: "Monthly price",
+        allowance: "Replies included each month",
+        trial: "Free days",
+      },
+      groups: {
+        plan: "The plan",
+        channels: "Channels",
+        integrations: "Store sync",
+        features: "Product features",
+        limits: "Limits",
+      },
+      included: "Included",
+      notIncluded: "Not included",
+      pendingMeta: "pending Meta review",
+      pendingNote:
+        "WhatsApp, Messenger and Instagram are built and merged — the connect flow, the webhooks and the send path all exist. They stay dormant until Meta App Review clears our app. Where your plan shows a tick, they switch on with no work on your side.",
+    },
+
+    packs: {
+      heading: "Busy month? Top up. Credits stack.",
+      lede: "Your allowance refreshes every billing month. If your customers arrive faster than that, buy a prepaid pack — it lands in the same balance and adds to it. No separate buckets, no plan change, no renegotiation.",
+      columns: {
+        pack: "Pack",
+        credits: "Replies",
+        price: "Price",
+        perReply: "Per reply",
+      },
+      note: "The server always re-derives the amount and the credits from the pack you picked — a browser never names a price. Credits are spent oldest first.",
+    },
+
+    ledger: {
+      heading: "Exactly what you’re charged for",
+      lede: "You are charged per reply — not per conversation, and not per message a customer sends. A Telegram reply and a website reply cost the same.",
+      columns: { action: "What happens", cost: "What it costs" },
+      rows: {
+        aiReply: "chaty replies to a customer",
+        playground: "You test the agent in the Playground",
+        takeover: "Someone on your team takes over the chat",
+        failed: "A reply fails before the customer sees it",
+        contactForm: "The “leave your details” form when you’re out of credits",
+        catalog: "Adding products, syncing your store, re-crawling your site",
+        order: "An order previewed or created in the chat",
+      },
+      creditUnit: "credit",
+      creditUnitPlural: "credits",
+      free: "Free",
+      refunded: "Refunded automatically",
+      note: "Run out and nothing breaks: the widget switches to the contact form and captures the customer for you, after a low-balance warning and a second one at zero.",
+    },
+
+    close: {
+      heading: "Try it free. Pay when it starts working for you.",
+      body: "The trial comes with real credits and no card, so the conversations you test with are the ones your customers will have.",
+      cta: "Start free",
+      note: "Bigger than Pro, or a custom arrangement? Start free and tell us in the dashboard — we’ll sort it.",
     },
   },
 
