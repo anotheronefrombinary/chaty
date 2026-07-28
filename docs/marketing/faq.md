@@ -2,12 +2,20 @@
 
 > Real prospect questions with honest, specific answers. On the live site this page is itself
 > answered by the Chaty agent reading our own docs (SPEC §15.1) — so these answers double as the
-> source content the demo agent is grounded in. Keep them factual: anything not yet shipped is
-> labelled *(coming)*, never implied as live.
+> source content the demo agent is grounded in. Keep them factual: never imply something ships that
+> doesn't.
 >
-> What's live today: the grounded RAG agent (answers, real prices from your catalog, "I don't know"
-> + human handoff, free test playground), the website widget, and prepaid credit billing. Orders,
-> extra channels, store sync, and human takeover are on the roadmap and marked as such.
+> **What's live today (refreshed 2026-07-28):** the grounded RAG agent (answers, real prices from
+> your catalog, "I don't know" + human handoff, free playground), the website widget, the **Telegram
+> channel**, **in-chat orders**, **human takeover in a shared inbox**, **catalog sync for
+> WooCommerce / Shopify / CS-Cart**, the **v1.3 catalog** (category tree, brands, galleries, tags,
+> price tiers, six promotion types + coupons, translations), plans, and prepaid credits.
+>
+> The **only** unshipped surface is WhatsApp / Instagram / Messenger: built and merged, held dormant
+> until Meta App Review clears. Say **"built — waiting on Meta App Review"**, never "coming soon".
+>
+> This file is the **drafting source**; the runtime FAQ is typed i18n content so it participates in
+> the build-time translation guarantee and can emit `FAQPage` JSON-LD.
 
 ---
 
@@ -19,15 +27,17 @@ customers 24/7 in their own language, and hands off to your team the moment it's
 making anything up.
 
 ### How does it learn about my store?
-You give it your knowledge in whatever form you have it. Point it at your website and it reads your
-pages. Upload PDFs, paste text, add an FAQ, and add your products by CSV or by hand. All of that
-becomes the agent's source of truth — the only thing it's allowed to answer from.
+You give it your knowledge in whatever form you have it. If you're on WooCommerce, Shopify or
+CS-Cart, connect the store and your products, variants, categories, brands, images and prices sync
+straight in and stay in sync. Otherwise: point it at your website and it reads your pages, import a
+CSV, upload PDFs, paste text, add an FAQ, or add products by hand. All of that becomes the agent's
+source of truth — the only thing it's allowed to answer from.
 
 ### How long does setup take?
 About 15 minutes for a working agent. An onboarding wizard walks you through it: enter your business
 name and website (we start reading it in the background), confirm the about-text and tone, fill in the
-key facts (hours, delivery zones, payment methods), add your products, test it, and copy the embed
-snippet.
+key facts (hours, delivery zones, payment methods), connect your store or add your products, test it,
+and copy the embed snippet.
 
 ### Do I need a developer?
 No. Going live is a single line of code you paste into your site — and if you'd rather not touch it,
@@ -46,10 +56,14 @@ content, and fix them before you embed. Testing is free and doesn't cost credits
 ### Will it make up prices or answers?
 No — this is the core of how Chaty is built. The AI is never allowed to state a price, stock status,
 or product detail from its own memory; those come only from a live lookup in your catalog. For
-policies, it quotes your documents. And before any factual reply is sent, plain code checks it — every
-price has to match a real product, every link has to be one of yours, and it can't invent a discount
-or refund. If a draft breaks a rule, it's rewritten or replaced with a handoff. (More in "Is it really
-safe to put in front of customers?" below.)
+policies, it quotes your documents. And before any factual reply is sent, plain code checks it — in
+about a millisecond — against the exact data the agent was allowed to see in that conversation: every
+price has to trace back to a real catalog row (a number nothing backs is caught as `price_unbacked`,
+and a real price quietly rounded into a different one as `price_laundered`), every link has to be one
+of yours, and it can't invent a discount or refund. Factual replies are buffered until the check
+passes, so an unverified number never reaches a customer mid-stream; a draft that breaks a rule is
+rewritten or replaced with a handoff. (More in "Is it really safe to put in front of customers?"
+below.)
 
 ### What happens when it doesn't know the answer?
 It says so — honestly — and offers to connect the customer with a human, collecting their email or
@@ -68,8 +82,10 @@ facts.
 
 ### What languages does it support?
 The agent replies in whatever language the customer writes in — Georgian, Russian, English, or a mix
-of them in the same sentence. There's nothing to configure per language. You manage everything from
-one dashboard, which is in English.
+of them in the same sentence. There's nothing to configure per language. Search works across scripts
+too: a customer typing `ჩექმები` still matches a catalog row named "Chelsea Boots", because we
+transliterate Georgian↔Latin in retrieval and test it on every build. You can also translate product
+names and descriptions per language. You manage everything from one dashboard, which is in English.
 
 ### Can I control its tone and brand?
 Yes. Set the brand color, the welcome message, the launcher icon, and the tone (friendly, formal,
@@ -87,27 +103,39 @@ requires that people be told when they're interacting with an AI). You can adjus
 ## Channels, orders, and integrations
 
 ### Where does the agent work — what channels?
-Today: a fast, branded chat widget on your website. On the roadmap: the same agent answering on
-Telegram, WhatsApp, Instagram DMs, and Messenger — one agent brain across every channel, feeding one
-inbox. If a specific channel is critical for you, tell us; it helps us prioritize.
+Live today: a fast, branded chat widget on your website, and Telegram through your own BotFather bot.
+Same agent brain, same knowledge, one inbox. WhatsApp, Instagram DMs and Messenger are **built and
+merged but waiting on Meta App Review** — we're not going to switch them on for you until Meta says
+we may. Your plan already grants them, and they'll appear without any work on your side.
 
 ### Can it take orders?
-That's on the roadmap. When it ships, customers will be able to place an order right in the chat —
-Chaty confirms the items, quantities, and address, computes the total from your real prices (never
-from the model's arithmetic), and posts the order into your Telegram with Confirm / Ship buttons.
-Today the agent answers questions and captures leads/contacts via handoff; it doesn't yet complete
-checkout.
+Yes — this ships today. A customer places an order right in the chat: Chaty confirms the items,
+quantities and address, then **previews** the order with every line total, discount, coupon and
+delivery fee recomputed on our server from your real catalog (never from the model's arithmetic).
+Only after the customer confirms — against a signed, single-use token that binds the confirmation to
+exactly the preview they saw — is the order actually **created**. It lands in your dashboard and in
+your Telegram with Confirm / Ship buttons. Payment capture happens the way it does today in your
+store; Chaty owns the conversation and the order record, not the card.
 
 ### Can it connect to my Shopify or WooCommerce store?
-Direct catalog sync for WooCommerce, Shopify, and CS-Cart is on the roadmap — it'll keep your products
-and prices in sync automatically. Today you can bring your catalog in by CSV import or add products
-manually, and re-imports update in place rather than duplicating.
+Yes. Direct catalog sync for **WooCommerce, Shopify and CS-Cart** is live — products, variants,
+prices, stock, categories, brands and images stay in sync automatically, and re-syncs update in place
+rather than duplicating. CSV import and manual entry still work if you're not on one of those
+platforms. Store sync is on the Starter plan (WooCommerce or Shopify) and Pro (all three).
+
+### Does it understand my categories, brands and discounts?
+Yes. The catalog carries a real category tree, brands, image galleries, tags, related products,
+customer price tiers, and six kinds of promotion — percent off, amount off, buy-X-get-Y, cart
+percent, cart amount and free shipping — plus coupon codes. The pricing engine computes the price,
+and the code-level guards then re-verify that whatever the agent said traces back to it, so the agent
+can neither invent a discount nor forget a real one. Product names and descriptions can be translated
+per language.
 
 ### Can a human on my team take over a conversation?
-Live human takeover inside a shared inbox is on the roadmap. Today, when the agent hands off, you get
-an alert (by email, and Telegram notifications are coming) with the customer's contact and the last
-few messages, so you can reply directly. When takeover ships, you'll be able to jump into the live
-chat and hand it back to the AI when you're done — and human replies never cost credits.
+Yes. Your team can jump into a live conversation from the shared inbox or straight from the Telegram
+thread; the AI pauses the moment a human speaks and resumes on your word. When the agent hands off on
+its own, you also get an alert with the customer's contact and the last few messages. **Human replies
+never cost credits.** The shared inbox is on the Starter and Pro plans.
 
 ### What AI model does it use? Can I choose?
 The default is a fast, cost-effective model (currently GPT-4o mini) served through our own gateway,
@@ -120,9 +148,19 @@ we're not exposing a frontier-model toggle that would blow up the per-reply econ
 ## Credits and billing
 
 ### How does pricing work?
-You buy prepaid packs of credits, and one credit is one AI reply to a customer. No subscriptions, no
-per-seat fees, no token math. See the [pricing page](./pricing.md) for packs. Human replies and
-playground testing are free.
+Two parts. Your **plan** is the access layer — which channels and store syncs you can connect, how
+many seats and products you get, whether you have the shared inbox — and it includes a monthly
+allowance of replies (Trial $0 for 14 days / 200 replies · Starter $29 / 2,000 · Pro $99 / 10,000).
+**Credits** are the meter: one credit is one AI reply to a customer. If a busy month outruns your
+allowance, top up with a prepaid pack ($10 / 500, $30 / 2,000, $120 / 10,000) — credits stack. No
+per-seat fees, no token math. See the [pricing page](./pricing.md). Human replies and playground
+testing are free. *(Prices are indicative until launch sign-off.)*
+
+### Which plan do I need for Telegram, or for store sync?
+Telegram is on every plan, Trial included. Store sync starts at Starter (WooCommerce or Shopify, one
+connection); Pro adds CS-Cart and up to five connections. The shared inbox with human takeover is
+Starter and up. WhatsApp is granted from Starter and Instagram/Messenger from Pro — all three switch
+on when Meta App Review clears.
 
 ### What happens when I run out of credits?
 Your customers never see an error. The widget switches to a polite "leave your contact and we'll get
@@ -130,11 +168,13 @@ back to you" form and captures the details for you. You'll have already received
 emails at 10% remaining and at zero, so topping up is one click.
 
 ### Do credits expire?
-After 12 months. Almost no one reaches it, and we warn you before anything lapses.
+Your plan's monthly allowance is for that month. Purchased top-up credits last 12 months from
+purchase — almost no one reaches it, and we warn you before anything lapses.
 
 ### Am I billed per message or per reply?
-Per AI reply. A typical customer chat is a handful of replies, not one. Replies that fail before
-reaching the customer are refunded automatically.
+Per AI reply, on every channel — a Telegram reply and a website reply each cost exactly one credit. A
+typical customer chat is a handful of replies, not one. Replies that fail before reaching the
+customer are refunded automatically, and human takeover replies are free.
 
 ---
 
@@ -175,8 +215,9 @@ A generic chatbot answers from a giant general model and will confidently invent
 policies — which is a liability, not a feature. Chaty is the inverse: it can only tell customers
 what's true about *your* store, it refuses to guess and hands off instead, it checks every factual
 reply in code before sending, and it's built for e-commerce specifically — real product lookups, real
-prices, order-taking, and channels. It's the difference between a clever intern who bluffs and one who
-says "let me check with the team."
+prices, real promotions, orders taken in the chat with server-recomputed totals, store sync, and a
+shared inbox your team can step into. It's the difference between a clever intern who bluffs and one
+who says "let me check with the team."
 
 ### Who is Chaty for?
 Online stores and e-commerce SMBs — especially in Georgia and the region — that field the same
@@ -184,6 +225,6 @@ customer questions all day (price, stock, delivery, returns) and want them answe
 customer's language, without hiring a night shift.
 
 ### What if I get stuck?
-Email support is included on every pack, the playground doubles as a self-serve debugging tool (it
+Email support is included on every plan, the playground doubles as a self-serve debugging tool (it
 shows you exactly why the agent answered the way it did), and early customers get hands-on onboarding —
 see our design-partner program.

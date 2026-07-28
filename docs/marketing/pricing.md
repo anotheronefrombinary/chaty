@@ -2,12 +2,23 @@
 
 > Customer-facing pricing. The unit is deliberately **replies, not tokens** (SPEC §5: "Businesses
 > understand replies; nobody understands tokens"). Positioning anchors to value — replies handled,
-> orders captured, hours saved — never to model internals (SPEC §17.1). Three prepaid packs map to
-> the 500 / 2,000 / 10,000-credit packs in §5.
+> orders captured, hours saved — never to model internals (SPEC §17.1).
 >
-> **All prices below are placeholders and MUST be signed off before publishing** — willingness-to-pay
-> is an open question the pilots exist to answer, and prices live in config, not code (SPEC §17.1).
-> Currency is shown in USD; whether to also show GEL/EUR is a business decision. Both flagged.
+> **The real model has two parts** (SPEC §5.1 + §11.5): a **plan** is the access layer (which
+> channels and store syncs you may connect, seats, catalog size, shared inbox) and carries a monthly
+> credit allowance; **prepaid credit packs** are the usage meter on top. This page publishes both.
+>
+> **Single sources of truth — do not retype numbers here without changing them there:**
+> plans live in `packages/core/src/plans/config.ts` (`PLANS`), packs in
+> `packages/core/src/billing/packs.ts` (`CREDIT_PACKS`). The live page reads them server-side via
+> `lib/marketing/pricing-source.ts` and formats with the unit-tested `formatPlanPrice()`, so the
+> published page cannot drift from actual entitlements.
+>
+> **All prices below are still stamped PLACEHOLDER in config and MUST be signed off before
+> publishing** — willingness-to-pay is an open question the pilots exist to answer. Until sign-off
+> the page renders an "Indicative — confirming before launch" badge and emits **no** offers JSON-LD,
+> so no placeholder price is ever cached by a search engine. Currency is USD; whether to also show
+> GEL/EUR is an open business decision (flagged — `PLANS.currency` is `"usd"` for a Georgian market).
 
 ---
 
@@ -19,74 +30,136 @@
 # Pay for replies. Nothing you can't understand.
 
 **Subhead:**
-No per-seat fees. No per-agent tax. No token math. You buy a pack of credits, and **one credit is one
-AI reply to one of your customers.** That's the whole model. Testing is free, human replies are free,
-and credits are yours to use as your customers arrive — not on a monthly use-it-or-lose-it clock.
+No per-seat tax, no per-agent fee, no token math. Pick a plan for what you want to connect — it comes
+with a monthly allowance of replies — and **one credit is one AI reply to one of your customers.**
+That's the whole model. Testing is free, human replies are free, and top-up credits are yours to use
+as your customers arrive, not on a use-it-or-lose-it clock.
 
 **Primary CTA:** `Start free`
 **Secondary CTA:** `Talk to us about volume`
 
 ---
 
-## The three packs
+## The three plans
 
-*(Prices are placeholders — confirm before publish. Per-reply price shown to make the volume value
-obvious; the customer still buys a whole pack.)*
+*(Prices are indicative — confirming before launch. Every plan includes the website widget, the free
+playground, the grounding guards, and unlimited products' worth of documents; what changes is what
+you can connect and how much of it.)*
 
-### Starter
-**$9** · 500 replies
-*(≈ $0.018 / reply)*
+### Trial
+**$0** · 14 days · 200 replies included
 
-For trying Chaty on a smaller store or a quieter month. Enough to handle a few hundred real customer
-questions and see the agent earn its keep before you scale up.
+Everything you need to see whether the agent earns its keep, before a card is involved. Bring up to
+50 products by CSV or by hand, put the widget on your site, connect your Telegram bot, and watch it
+answer.
 
-- 500 AI replies
-- Everything included — no feature gates
-- Free testing playground
-- Email support
-- Credits valid 12 months
+- 200 AI replies over 14 days
+- Website widget + Telegram
+- Up to 50 products · 1 seat
+- Free playground testing
+- No store sync, no shared inbox
 
-`Buy Starter`
-
----
-
-### Growth ⭐ *Most popular*
-**$29** · 2,000 replies
-*(≈ $0.0145 / reply)*
-
-The everyday pack for a busy shop. Two thousand replies covers a store fielding steady questions about
-prices, delivery, and stock all day — the volume where the agent quietly saves you real hours every
-week.
-
-- 2,000 AI replies
-- Everything in Starter
-- Priority email support
-- Best value for a store answering customers daily
-- Credits valid 12 months
-
-`Buy Growth`
+`Start free`
 
 ---
 
-### Scale
-**$89** · 10,000 replies
-*(≈ $0.0089 / reply)*
+### Starter ⭐ *Most popular*
+**$29 / month** · 2,000 replies included
 
-For high-volume stores and multi-channel support. The lowest per-reply price, built for when the agent
-is a genuine part of your front line across your website and (soon) your messaging channels.
+The everyday plan for a working shop. Sync WooCommerce or Shopify so your prices and stock stay
+right without you touching anything, and put your team in the shared inbox to take over a chat when
+it matters.
 
-- 10,000 AI replies
-- Everything in Growth
-- Lowest per-reply price
-- Ready for high traffic and multiple channels
-- Credits valid 12 months
+- 2,000 AI replies every month
+- Website widget + Telegram + WhatsApp *(WhatsApp waiting on Meta App Review)*
+- WooCommerce **or** Shopify catalog sync — 1 connection
+- Shared inbox with human takeover — human replies cost 0 credits
+- Up to 1,000 products · 3 channels · 3 seats
 
-`Buy Scale`
+`Choose Starter`
 
 ---
 
-**Under-packs line:**
-Need more than 10,000 or a custom arrangement? `Contact us` — we'll sort it.
+### Pro
+**$99 / month** · 10,000 replies included
+
+For high-volume stores and multi-channel support. Every store platform, every channel we run, and
+room for a real team.
+
+- 10,000 AI replies every month
+- Every channel: website, Telegram, WhatsApp, Instagram, Messenger *(the three Meta channels are
+  built and waiting on Meta App Review)*
+- WooCommerce, Shopify **and** CS-Cart — up to 5 catalog connections
+- Shared inbox with human takeover
+- Up to 100,000 products · 10 channels · 10 seats
+
+`Choose Pro`
+
+---
+
+**Under-plans line:**
+Bigger than Pro, or a custom arrangement? `Contact us` — we'll sort it.
+
+**CTA behaviour note (build):** plan buttons route to **signup**, not to a checkout session — the
+payment gateway isn't wired yet and `/api/admin/plan/change` can legitimately answer
+`gateway_pending`. Never render a Buy button that dead-ends.
+
+---
+
+## Compare plans
+
+*(This table is **generated** on the live page by iterating `PLAN_CHANNELS`,
+`INTEGRATION_PLATFORMS`, `PLAN_BOOLEAN_FEATURES` and `PLAN_LIMIT_KEYS` and labelling with the
+existing `CHANNEL_LABELS` / `INTEGRATION_LABELS` / `FEATURE_LABELS` / `LIMIT_LABELS` maps in
+`lib/plan.ts`. The copy below is the drafting mirror — if it disagrees with the render, config
+wins.)*
+
+| | Trial | Starter | Pro |
+|---|---|---|---|
+| Monthly price | $0 (14 days) | $29 | $99 |
+| Included replies / month | 200 | 2,000 | 10,000 |
+| Website widget | ✓ | ✓ | ✓ |
+| Telegram | ✓ | ✓ | ✓ |
+| WhatsApp | — | ✓ *pending Meta review* | ✓ *pending Meta review* |
+| Instagram | — | — | ✓ *pending Meta review* |
+| Messenger | — | — | ✓ *pending Meta review* |
+| WooCommerce sync | — | ✓ | ✓ |
+| Shopify sync | — | ✓ | ✓ |
+| CS-Cart sync | — | — | ✓ |
+| Playground | ✓ | ✓ | ✓ |
+| Shared inbox / human takeover | — | ✓ | ✓ |
+| Connected channels | 1 | 3 | 10 |
+| Catalog connections | 0 | 1 | 5 |
+| Products | 50 | 1,000 | 100,000 |
+| Team seats | 1 | 3 | 10 |
+
+**Footnote under the table:** WhatsApp, Instagram and Messenger are **built and merged** — the
+connections are held dormant until Meta App Review clears. Your plan already grants them; the day
+review passes they switch on with no work on your side, and they never cost you a channel slot in
+the meantime.
+
+---
+
+## Top-up credit packs
+
+**Section heading:** Busy month? Top up. Credits stack.
+
+**Body:**
+Your plan's allowance refreshes every billing month. If your customers turn up faster than that, buy
+a prepaid pack — the credits are added to your balance, they stack with your allowance, and they're
+used only after it. No plan change, no renegotiation.
+
+| Pack | Credits | Price | Per reply |
+|---|---|---|---|
+| **500 credits** | 500 | **$10** | $0.020 |
+| **2,000 credits** ⭐ | 2,000 | **$30** | $0.015 |
+| **10,000 credits** | 10,000 | **$120** | $0.012 |
+
+*(Indicative — confirming before launch. Prices come from `CREDIT_PACKS`; the server always
+re-derives the amount and the granted credits from a pack id, never from anything the browser sends.)*
+
+**Micro:** Buy any pack whenever you like. There's no lock-in on packs and no expiry surprise — see
+"Do credits expire?" below.
 
 ---
 
@@ -102,9 +175,10 @@ Think in outcomes, not units:
 - **Hours saved.** The repetitive "how much is delivery to Batumi?" / "is this in stock?" / "what's
   your return policy?" questions are most of a support day. Chaty takes those off your plate so your
   people handle the conversations that actually need a human.
-- **Leads and orders captured.** When Chaty can't answer, it captures the customer's contact details
-  and alerts you — instead of losing them to a dead-end chat. And once order-taking ships, it'll close
-  sales right inside the conversation.
+- **Orders closed.** Chaty doesn't just answer — it takes the order in the chat, with every total
+  recomputed on our server from your real catalog and confirmed against a signed token. And when it
+  genuinely can't help, it captures the contact and alerts you instead of losing the customer to a
+  dead-end chat.
 
 **Callout:**
 A single missed customer costs more than a whole pack of replies. Chaty is the cheapest full-time
@@ -120,21 +194,30 @@ member of your team.
 |---|---|
 | An AI reply to a customer | **1 credit** |
 | Testing in the playground | **Free** |
-| A human on your team replying (takeover) | **Free** *(when takeover ships)* |
+| A human on your team replying (takeover) | **Free** |
 | A reply that fails before it reaches the customer | **Free** — automatically refunded |
 | The "leave your contact" form when you're out of credits | **Free** |
-| Adding products, documents, re-crawling your site | **Free** |
+| Adding products, syncing your store, re-crawling your site | **Free** |
+| An order previewed or created in chat | **Free** — you pay for the reply, not the order |
 
 **Note:** You're charged per *reply*, not per conversation and not per message the customer sends. One
-customer chat is usually a handful of replies, not one.
+customer chat is usually a handful of replies, not one. The same rule holds on every channel — a
+Telegram reply and a website reply cost exactly the same one credit.
 
 ---
 
 ## Pricing FAQ
 
+**How do plans and credits fit together?**
+The plan is the access layer: which channels and store syncs you can connect, how many seats and
+products you get, whether you have the shared inbox — plus a monthly allowance of replies. Credits
+are the meter that allowance is denominated in. Most stores never buy a pack; packs exist so a good
+month doesn't force a plan change.
+
 **Do credits expire?**
-Yes — 12 months from purchase. In practice almost no one hits this; it exists so unused balances don't
-sit on our books forever. We'll always warn you before anything expires.
+Your plan's monthly allowance is for that month. Purchased top-up credits last 12 months from
+purchase — in practice almost nobody hits this; it exists so unused balances don't sit on our books
+forever, and we'll always warn you before anything expires.
 
 **What happens when I run out of credits?**
 Nothing breaks and your customers never see an error. The widget switches to a polite "leave your
@@ -146,31 +229,29 @@ Per **AI reply**. If a customer sends three messages and the agent answers three
 credits. A back-and-forth chat is typically a handful of credits, not one.
 
 **Are human replies charged?**
-No. When your team takes over a conversation, those replies are free. You only pay for AI replies.
-*(Human takeover ships with the shared inbox — on the roadmap.)*
+No. When someone on your team takes over a conversation — from the shared inbox or straight from
+Telegram — the AI pauses and those replies are free. You only pay for AI replies. The shared inbox is
+on Starter and Pro.
+
+**Does a Telegram conversation cost more than a website one?**
+No. One AI reply is one credit on every channel.
 
 **What if the AI gives a bad answer — do I still pay?**
 If a reply fails before it's ever sent to the customer, it's refunded automatically — you're never
 billed for a reply that didn't land. If a reply is sent but you're unhappy with its quality, tell us:
-every reply is logged with the exact data it used, so we can debug it, and there's a "report bad
-answer" button to make that one click.
+every reply is logged with the exact data it used and which guard verified each number, so we can
+debug it, and there's a "report bad answer" button to make that one click.
 
-**Can I change packs or buy more anytime?**
-Yes. Buy any pack whenever you like; credits stack. There's no subscription and no lock-in — you top
-up when you need to.
+**Can I change plans or buy more credits anytime?**
+Yes. Move up or down a plan whenever you like, and buy any pack whenever you like — credits stack.
 
 **Do you offer a free trial?**
-You can build your agent and test it in the playground for free, as much as you need, before spending
-a credit. To go live in front of real customers, buy any pack. *(Whether new accounts also get a
-small free starter grant of live credits is a launch decision — see flags.)*
+Yes: 14 days and 200 replies on the Trial plan, no card. On top of that, playground testing is always
+free on every plan, so you can keep refining your agent without spending a credit.
 
 **What currency do you charge in, and is there VAT?**
 Prices are shown in USD. Tax handling and any GEL/EUR display depend on our payment setup — see the
 current checkout for exact totals. *(Flagged for finalization.)*
-
-**Subscriptions and plans?**
-Prepaid credits are the model today. Monthly plans with included allowances and feature tiers are on
-the roadmap for larger teams — prepaid packs will always stay available.
 
 ---
 
