@@ -25,6 +25,7 @@ import {
   notificationRoutes,
   orderEvents,
   orders,
+  telegramGroups,
   withTenant,
 } from "@chaty/db";
 
@@ -433,15 +434,32 @@ export async function updateOrderStatus(
 export async function getOrderConnections(
   tenantId: string,
 ): Promise<OrderConnections> {
-  const rows = await withTenant(tenantId, async (tx) => {
-    const { eq } = drizzleOperators();
-    return tx
+  const { rows, telegramOrdersReady } = await withTenant(tenantId, async (tx) => {
+    const { and, eq, isNotNull } = drizzleOperators();
+    const routeRows = await tx
       .select({
         channel: notificationRoutes.channel,
         event: notificationRoutes.event,
       })
       .from(notificationRoutes)
       .where(eq(notificationRoutes.tenantId, tenantId));
+    // New group-inbox model (Telegram inbox): order alerts post into the
+    // tenant's OWN pinned "Orders" forum topic via notifyOrdersTopic, which is
+    // independent of notification_routes. Telegram is "linked" for orders once a
+    // pool group has an Orders topic provisioned — exactly notifyOrdersTopic's
+    // delivery precondition. Belt-and-suspenders tenant_id predicate rides along.
+    const poolRows = await tx
+      .select({ id: telegramGroups.id })
+      .from(telegramGroups)
+      .where(
+        and(
+          eq(telegramGroups.tenantId, tenantId),
+          eq(telegramGroups.inPool, true),
+          isNotNull(telegramGroups.ordersTopicId),
+        ),
+      )
+      .limit(1);
+    return { rows: routeRows, telegramOrdersReady: poolRows.length > 0 };
   });
 
   const byChannel: Record<string, Set<string>> = {};
@@ -453,8 +471,14 @@ export async function getOrderConnections(
     events: [...(byChannel[channel] ?? [])].sort(),
   });
 
+  const telegram = pack("telegram");
   return {
-    telegram: pack("telegram"),
+    // Linked when EITHER the group-inbox Orders topic exists (current model) OR
+    // a legacy platform-bot route is configured. `events` stays route-derived.
+    telegram: {
+      linked: telegram.linked || telegramOrdersReady,
+      events: telegram.events,
+    },
     sheets: pack("sheets"),
     email: pack("email"),
   };

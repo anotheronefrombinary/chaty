@@ -9,8 +9,9 @@ import { getOrderConnections, type OrderConnections } from "./api";
 
 /**
  * The §15.2 "connection banners" strip above the orders table: shows whether the
- * tenant's Telegram topic and Google Sheet are linked for order sync. Reads
- * /api/admin/orders/connections (notification_routes). Silent while loading; a
+ * tenant's Telegram inbox and Google Sheet are linked for order sync. Reads
+ * /api/admin/orders/connections — Telegram is "linked" once the group-inbox has a
+ * pinned Orders topic (new order alerts post there). Silent while loading; a
  * failed fetch simply renders nothing (the table is still fully usable).
  */
 export function ConnectionBanners() {
@@ -29,8 +30,8 @@ export function ConnectionBanners() {
         icon={<Send className="size-4" aria-hidden />}
         label="Telegram"
         linked={telegram.linked}
-        linkedHint="Order updates post to your group topic"
-        unlinkedHint="Add @YourPlatformBot to a group to get order alerts"
+        linkedHint="New orders post to your Orders topic"
+        unlinkedHint="Set up your Telegram inbox in Integrations to get order alerts"
       />
       <ConnectionChip
         icon={<Sheet className="size-4" aria-hidden />}

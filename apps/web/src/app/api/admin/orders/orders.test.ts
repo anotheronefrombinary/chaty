@@ -16,6 +16,7 @@ import {
   getAppDb,
   notificationRoutes,
   orders,
+  telegramGroups,
   tenants,
   withTenant,
 } from "@chaty/db";
@@ -265,5 +266,39 @@ describe("getOrderConnections", () => {
     const conn = await getOrderConnections(tenantB);
     expect(conn.telegram.linked).toBe(false);
     expect(conn.sheets.linked).toBe(false);
+  });
+
+  it("marks Telegram linked from the group-inbox Orders topic (no route)", async () => {
+    // The new model: a pool group with a provisioned Orders topic means order
+    // alerts post to Telegram, with no notification_routes row at all.
+    const tenantC = await createTenant("ConnC");
+    await withTenant(tenantC, async (tx) => {
+      await tx.insert(telegramGroups).values({
+        tenantId: tenantC,
+        chatId: "-1009876543210",
+        inPool: true,
+        ordersTopicId: 42,
+      });
+    });
+    const conn = await getOrderConnections(tenantC);
+    expect(conn.telegram.linked).toBe(true);
+    // events stays route-derived (empty here — nothing in notification_routes).
+    expect(conn.telegram.events).toEqual([]);
+  });
+
+  it("does not mark Telegram linked for a pool group with no Orders topic yet", async () => {
+    // Group is in the pool but the Orders topic hasn't been provisioned (e.g.
+    // the bot lacks Manage Topics) → alerts can't land → not linked.
+    const tenantD = await createTenant("ConnD");
+    await withTenant(tenantD, async (tx) => {
+      await tx.insert(telegramGroups).values({
+        tenantId: tenantD,
+        chatId: "-1005555555555",
+        inPool: true,
+        ordersTopicId: null,
+      });
+    });
+    const conn = await getOrderConnections(tenantD);
+    expect(conn.telegram.linked).toBe(false);
   });
 });

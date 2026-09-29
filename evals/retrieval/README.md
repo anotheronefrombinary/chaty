@@ -72,3 +72,12 @@ Product search has its own recall tests at
 misspelled-name `word_similarity` arm, blended ranking, `inStockOnly` EXISTS
 guard). A standalone product-recall eval file per tenant lands with the agent
 tool (week 3), same shape as above.
+
+### v1.3 translated-name search parity (§5/§8)
+
+The "translated-name golden" — a product found by searching its per-locale
+**translated** name — is pinned as a core test in
+`packages/core/src/translations/service.test.ts` (case (f): seed a `ka` name
+translation, then `listProducts({ search: <translated name> })` returns the
+product via the `catalog_translations` EXISTS arm). The retrieval evals here
+cover the knowledge base, not products, so run-retrieval stays untouched.
