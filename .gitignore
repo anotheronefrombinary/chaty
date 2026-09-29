@@ -9,6 +9,11 @@ coverage/
 !.env.example
 .DS_Store
 pgdata/
-data/          # tenant uploads (UPLOADS_DIR) — PII, never committed
+# tenant uploads (UPLOADS_DIR) — PII, never committed.
+# NOTE: git does not support trailing comments on a pattern line; keeping the
+# comment above the pattern is what makes this actually match.
+data/
+# pg_dump output — billing ledger + all tenant PII (backups/.gitignore repeats this).
+backups/
 *.log
 .turbo/
