@@ -2,6 +2,7 @@
 
 Multi-tenant AI customer service & sales agent for e-commerce SMBs. Businesses add their catalog and knowledge, embed a chat widget, and buy prepaid credits (1 credit = 1 AI reply). RAG-grounded: the agent never states a price, stock level, or policy that didn't come from a tool.
 
+- **Status & resume guide:** [`docs/PROJECT-STATUS.md`](docs/PROJECT-STATUS.md) — what stage this is, what works, what's left, and what to do first after a clone. **Start here.**
 - **Spec:** [`docs/SPEC.md`](docs/SPEC.md) (v1.1 — frozen)
 - **Conventions:** [`CLAUDE.md`](CLAUDE.md)
 - **Domain:** chaty.ge (Cloudflare-proxied → this host)
