@@ -1,7 +1,5 @@
 # chaty
 
-[![ci](https://github.com/anotheronefrombinary/chaty/actions/workflows/ci.yml/badge.svg)](https://github.com/anotheronefrombinary/chaty/actions/workflows/ci.yml)
-
 A multi-tenant AI customer service and sales agent for online stores.
 
 A business signs up, adds its product catalog and company knowledge, embeds a chat widget on its site, and buys prepaid credits. The agent answers the store's customers, takes orders, and hands off to a human when it should. One credit is one AI reply.
